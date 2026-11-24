@@ -3956,7 +3956,40 @@ public class MainActivity extends Activity {
         }, BUSY_PLATE_DELAY_MS);
     }
 
+    /**
+     * Hold the screen on while the busy plate is up, and only then.
+     *
+     * <p>Window flags are `ViewRootImpl` work: a call from a worker thread is a
+     * `CalledFromWrongThreadException` (caught, logged, and then the flag never
+     * clears -- the screen stays on until the activity is recreated). Both
+     * `showBusy` and `hideBusy` are called from the export and import threads
+     * as well as the UI thread, so the hop is made here, once.
+     */
+    private void keepAwake(final boolean on) {
+        final Runnable flip = () -> {
+            try {
+                if (on) {
+                    getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            } catch (Throwable t) {
+                DebugSink.text("ui", "keep-awake " + on + ": " + t);
+            }
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) flip.run();
+        else runOnUiThread(flip);
+    }
+
     private void showBusy(String word) {
+        // **The screen stays on while this is up.** A 26 MP fotufilm export is
+        // twenty to forty seconds of a CPU the ROM would like to reclaim, and
+        // the cheapest way for it to get its way is the screen going off: the
+        // activity pauses, the OEM cleaner sends SIGKILL, and the next launch
+        // finds a trail that ends at 「export:begin」. That is exactly the shape
+        // of SL-261124-8CF3 (Maleoon 920, 1.7.4t). Clearing it is `hideBusy`'s
+        // job, and every path that raises the plate takes it down.
+        keepAwake(true);
         if (busyLabel == null) return;
         // **No word.** The plate carries the wave and nothing else: 「READING」
         // printed over the old 'RAW LOADED' read as two labels disagreeing, and
@@ -4064,6 +4097,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideBusy() {
+        keepAwake(false);
         if (busyLabel == null) return;
         busyLabel.setVisibility(android.view.View.GONE);
         busyLabel.setText("RENDERING");
@@ -39812,12 +39846,22 @@ public class MainActivity extends Activity {
             showBusy("EXPORTING");
             setStep(3);
         });
-        CrashTrail.mark(this, "export:fotu " + id + "/" + medium + " tier=" + tier);
+        CrashTrail.markNow(this, "export:fotu " + id + "/" + medium + " tier=" + tier);
         // **The file's own size, as far as this phone can develop it.** A hundred megapixels
         // is a gigabyte and a half of float frame before a kernel runs; asking for that on a
         // phone which cannot hold it was an abort, and would now be an error. The budget is
         // the same twenty bytes a pixel the host uses, so the two agree on where the line is.
         final int edge = fotuExportEdge();
+        // **What this is about to ask the kernel for.** Measured on the host:
+        // 96 B per pixel (20.7 MP peaks at 1979 MB, 7.7 s). A number in the log
+        // is what tells the next report apart from an OEM cleaner kill --
+        // `SL-261124-8CF3` died with an empty `desc` and no size line, because
+        // the mark after this one was eaten by `mark`'s 100 ms throttle.
+        final long wantPx = (long) (importedWidth > 0 ? importedWidth : sourceWidth)
+                * (importedHeight > 0 ? importedHeight : sourceHeight);
+        CrashTrail.markNow(this, "export:fotu-plan edge=" + edge
+                + " px=" + wantPx + " est=" + (wantPx * 96L >> 20) + "MB"
+                + " avail=" + (availableMemoryBytes() >> 20) + "MB");
         final String geo = fotuGeoSlot();
         // **Which clip, decided on the caller's thread** -- the same rule the
         // first engine's path uses. `liveExportWanted` is consumed here so it
@@ -39842,8 +39886,25 @@ public class MainActivity extends Activity {
                 // 「相册写入失败」 with a `fotu-x-*.png: ENOENT` cause, three
                 // layers away from the truth. Bug since the host took over the
                 // strip; reported against 1.6.5q on a 120 6x12 frame.
+                // **Give back what this export does not need.** The first
+                // engine's pool is idle during a fotufilm export (the host is
+                // pure CPU and keeps its own frames), and its idle blocks are
+                // the only hundreds of megabytes on this process that can go.
+                // Under the render lock, like every other trim: destroying a
+                // buffer while a render is starting hands the GPU memory that
+                // is being freed.
+                if (engine != null) {
+                    try {
+                        long freed;
+                        synchronized (renderMutex) { freed = engine.trimPool(); }
+                        CrashTrail.markNow(this, "export:trim " + (freed >> 20) + "MB");
+                    } catch (Throwable t) {
+                        DebugSink.text("export", "trim: " + t);
+                    }
+                }
                 file = fotuDevelopPrint(id, medium, edge, "x", true, tiff ? "tif" : "jpg",
                         withSlot(geo, tiff ? fotuExifSlot() : ""));
+                CrashTrail.markNow(this, "export:fotu-size " + file.length() + "B");
                 verifyFotuExport(file, tiff);
                 // 胶片强度, the same dial the first engine uses. A TIFF master is
                 // not a picture to dilute -- it stays at 100, like DNG and HDR.
@@ -44319,7 +44380,7 @@ public class MainActivity extends Activity {
     }
 
     private void exportImage(String format, String tier, final Runnable onDone) {
-        CrashTrail.mark(this, "export:begin");
+        CrashTrail.markNow(this, "export:begin");
         // **Read once, at the door**, for the same reason the live clip is: every
         // return below leaves the export unstarted, and a fix left over from the
         // last one would label the next file with another photograph's position.
