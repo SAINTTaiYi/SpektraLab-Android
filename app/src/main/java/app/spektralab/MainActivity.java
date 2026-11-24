@@ -149,6 +149,8 @@ public class MainActivity extends Activity {
     // it looks like film rather than like noise. Off by default -- laying a stock's tiles is
     // fifteen seconds the first time, and the clump model costs nothing.
     private boolean fotuFilmGrain;
+    private volatile Thread grainWarmThread;
+    private android.widget.TextView fotuGrainBankNote;
     // The grain model's own geometry: how coarse the crystals read (`size`), how much
     // colour separation the three records keep (`colour`), and how wide a piece of film each
     // pixel averages (`softness`). 1 is the coating as measured.
@@ -706,6 +708,8 @@ public class MainActivity extends Activity {
         syncCanvasOverflow();
         uiReady = true;
         pushGlow();
+        // The window is up; whatever a cold start can warm, warm now.
+        uiHandler.postDelayed(this::warmStart, 900);
         // The strip and the look come back on the next frame, not inside
         // onCreate: re-decoding a 50 MP RAW here would hold the first layout
         // for seconds and read as a hung launch. One empty frame first, then
@@ -2299,6 +2303,13 @@ public class MainActivity extends Activity {
         float hueCorrection = 1f;
         /** 胶片强度: 1 = the print alone, 0 = the frame it came from. */
         float filmStrength = 1f;
+        /** Decode-time deconvolution. 0 is off and costs nothing. */
+        float captureSharpen = 0f;
+        float captureSharpenRadius = 0f;
+        /** vkdt's wavelet denoiser, as a soft threshold in band sigmas. */
+        float denoiseStrength = 0f;
+        /** Filmulator's developer depletion: the negative's bath runs out. */
+        float developerDepletion = 0f;
         /** RFC-023's remaining curve shape. */
         float shadowRolloff = 2f, maxLift = 4f;
         /** Choices: lens filter, the norm, and the rebate/date layout. */
@@ -2455,6 +2466,10 @@ public class MainActivity extends Activity {
             o.put("hmig", 1);            // see the one-time lift in `lookFromJson`
             putNum(o, "shadow", l.shadowRoom);
             putNum(o, "fs", l.filmStrength);
+            putNum(o, "cs", l.captureSharpen);
+            putNum(o, "csr", l.captureSharpenRadius);
+            putNum(o, "dn", l.denoiseStrength);
+            putNum(o, "dd", l.developerDepletion);
             o.put("hlm", l.hlManual ? 1 : 0);
             putNum(o, "hlk", l.hlKnee);
             putNum(o, "hlro", l.hlRolloff);
@@ -2661,7 +2676,16 @@ public class MainActivity extends Activity {
         l.highlightRoom = (float) o.optDouble("highlight", 0.0);
         l.shadowRoom = (float) o.optDouble("shadow", 0.0);
         l.filmStrength = (float) o.optDouble("fs", 1.0);
+        l.captureSharpen = (float) o.optDouble("cs", 0.0);
+        if (!(l.captureSharpen >= 0f && l.captureSharpen <= 1f)) l.captureSharpen = 0f;
+        l.captureSharpenRadius = (float) o.optDouble("csr", 0.0);
+        if (!(l.captureSharpenRadius >= 0f && l.captureSharpenRadius <= 1.5)) l.captureSharpenRadius = 0f;
+        l.denoiseStrength = (float) o.optDouble("dn", 0.0);
+        if (!(l.denoiseStrength >= 0f && l.denoiseStrength <= 2f)) l.denoiseStrength = 0f;
         if (!(l.filmStrength >= 0f && l.filmStrength <= 1f)) l.filmStrength = 1f;
+        l.developerDepletion = (float) o.optDouble("dd", 0.0);
+        if (!(l.developerDepletion >= 0f && l.developerDepletion <= 4f))
+            l.developerDepletion = 0f;
         l.hlManual = o.optInt("hlm", 0) != 0;
         l.hlKnee = (float) o.optDouble("hlk", 2.0);
         l.hlRolloff = (float) o.optDouble("hlro", 2.0);
@@ -3185,6 +3209,31 @@ public class MainActivity extends Activity {
      * source's own skin tones in exactly that proportion.
      */
     private float filmStrength = 1.0f;
+    /** Decode-time deconvolution: strength 0..1, radius 0 = measured. */
+    private float captureSharpen = 0f;
+    private float captureSharpenRadius = 0f;
+    private static final float CAPTURE_SHARPEN_THRESHOLD = 0.35f;
+    private float denoiseStrength = 0f;
+    /** vkdt's own default: keep 40 % of the original luma, or texture goes plastic. */
+    private static final float DENOISE_LUMA = 0.6f;
+    /**
+     * Filmulator's filmulation, as the engine's closed form: the negative's
+     * three dye layers share one developer bath, so a patch that developed
+     * far enough to spend its share leaves less for the rest of the frame.
+     *
+     * Pointwise on the summed CMY density and the **same** factor for all
+     * three channels, so it compresses density without moving saturation --
+     * which is what `层间抑制` cannot do, and why asking it for a weaker film
+     * gave pale skin. Measured on a 20.7 MP NEF through xtra 400:
+     * strength 1 puts the mean density 5 % down and the brightest few
+     * percent 12 % down (shadow p5 -0.1, highlight p95 -10.8 on an 8-bit
+     * luma of 155), so the picture darkens at the top and holds at the
+     * bottom. That is the shape Filmulator describes as "large bright
+     * regions become darker, saturation rises in bright regions".
+     *
+     * A shoot-layer field: dragging it re-develops the film side.
+     */
+    private float developerDepletion = 0f;
     /** The developed frame and the source it came from, for the strength dial. */
     /** The row's own bar, so the release path can tell the mix from a render. */
     private SeekBar strengthBar;
@@ -5082,8 +5131,29 @@ public class MainActivity extends Activity {
             // **A floor of NaN is `pow(2, NaN)` on every pixel**, which is a
             // black rectangle with no error anywhere. Preferences are a file;
             // a file can hold a NaN.
-            hdrFloorCache = finite(getSharedPreferences("ui", MODE_PRIVATE)
-                    .getFloat("hdr_floor", 0.8f), 0.8f);
+            // **Migrated twice.** `hdr_floor` held 1.2 ("everything glows"), then
+            // `hdr_floor2` held 0 -- and 0 turned out to read as "HDR does
+            // nothing": the curve alone only lifts what sits near the paper
+            // white, so a frame without a big highlight showed no change at all.
+            // 0.5 puts the paper white at 1.41x SDR white, which is what a print
+            // looks like in a lit room, and leaves the shadows alone (20 -> 26).
+            // **0.8, and the three measurements that decided it.** Decoded with
+            // libultrahdr, three of my own exports read: floor 1.2 -> 2.31x
+            // ("very visible"), floor 0 -> 1.00x ("nothing"), floor 0.5 -> 1.43x
+            // ("looks unchanged" on its own). 1.43x is under the threshold where a
+            // single picture reads as brighter, so anything below ~0.7 is money
+            // spent for nothing. 0.8 = 1.74x, which is what the 1.6.14 build
+            // shipped and nobody called "a light bulb".
+            final android.content.SharedPreferences ui = getSharedPreferences("ui", MODE_PRIVATE);
+            if (!ui.contains("hdr_floor4")) {
+                float v = ui.contains("hdr_floor3") ? finite(ui.getFloat("hdr_floor3", 0.8f), 0.8f)
+                        : (ui.contains("hdr_floor2") ? finite(ui.getFloat("hdr_floor2", 0.8f), 0.8f) : 0.8f);
+                if (v < 0.25f || Math.abs(v - 0.5f) < 0.01f) v = 0.8f;   // the two defaults that read as broken
+                if (v > 3.0f) v = 3.0f;
+                ui.edit().putFloat("hdr_floor4", v).putFloat("hdr_floor3", v).apply();
+                DebugSink.text("hdr", "floor migrated to " + v);
+            }
+            hdrFloorCache = finite(ui.getFloat("hdr_floor4", 0.8f), 0.8f);
         }
         return hdrFloorCache;
     }
@@ -5100,7 +5170,7 @@ public class MainActivity extends Activity {
     private void setHdrFloor(float stops) {
         hdrFloorCache = stops;
         getSharedPreferences("ui", MODE_PRIVATE).edit()
-                .putFloat("hdr_floor", stops).apply();
+                .putFloat("hdr_floor4", stops).putFloat("hdr_floor3", stops).apply();
         pushHdrFloor();
         // The copy already on the canvas was made at the old floor.
         hdrPreviewGen++;
@@ -5134,6 +5204,7 @@ public class MainActivity extends Activity {
     /** The switch's own row, and what this screen can actually do. */
     private String hdrPreviewRowText() {
         if (!hdrDisplaySupported()) return "HDR 屏幕预览：这台屏幕不支持";
+        if (hdrPreviewBroken) return "HDR 屏幕预览：这张图被设备拒绝了 · 换一张会重试";
         if (android.os.Build.VERSION.SDK_INT < 26) return "HDR 屏幕预览：系统版本不支持";
         return hdrPreviewPref()
                 ? String.format(java.util.Locale.US,
@@ -5212,6 +5283,8 @@ public class MainActivity extends Activity {
      * RGBA_F16 allocation on every render and every export.
      */
     private static volatile boolean hdrPreviewBroken;
+    /** One line in boot.txt is enough: every render would spam it. */
+    private boolean hdrPreviewLogged;
 
     private boolean hdrPreviewWanted() {
         return hdrDisplaySupported() && hdrPreviewPref() && !hdrPreviewBroken
@@ -5250,14 +5323,34 @@ public class MainActivity extends Activity {
                 if (curve == null || curve.length < 3 || gen != hdrPreviewGen) return;
                 final float capacity = Math.max(0.35f, curve[curve.length - 1]);
                 final float weight = Math.min(1f, headroom / capacity);
-                f16 = Bitmap.createBitmap(w, h, Bitmap.Config.RGBA_F16);
-                f16.setColorSpace(android.graphics.ColorSpace.get(
-                        android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB));
-                final int rc = SpektraLabEngine.hdrPreview(sdr, f16, curve, weight);
+                // **Created in the extended space, not converted into it.**
+                // `setColorSpace` runs a conversion, and the framework refuses any
+                // that would raise a component's minimum -- which is exactly the
+                // IllegalArgumentException on this phone's canvas (1.7.5k boot.txt:
+                // "The new ColorSpace cannot increase the minimum value"). The
+                // five-argument factory sets the space at allocation, so nothing
+                // is converted and nothing can be refused.
+                f16 = Bitmap.createBitmap(w, h, Bitmap.Config.RGBA_F16, false,
+                        android.graphics.ColorSpace.get(
+                                android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB));
+                // **Did the copy actually lift anything?** A gain map that only
+                // holds the curve can still come back flat if the medium had no
+                // shoulder -- and a flat copy on screen is indistinguishable
+                // from "HDR does nothing". One float back says so.
+                final float[] stats = new float[1];
+                final int rc = SpektraLabEngine.hdrPreview(sdr, f16, curve, weight, stats);
                 if (rc != 1) {
                     DebugSink.text("hdr", "preview refused at step " + rc);
                     f16.recycle();
                     return;
+                }
+                if (!hdrPreviewLogged) {
+                    hdrPreviewLogged = true;
+                    final String line = String.format(java.util.Locale.US,
+                            "hdr: preview ok %dx%d top=%.3f weight=%.3f maxLift=%.3f",
+                            w, h, curve[curve.length - 1], weight, stats[0]);
+                    markFile(line);
+                    DebugSink.text("hdr", line);
                 }
                 final Bitmap out = f16;
                 runOnUiThread(() -> {
@@ -5269,6 +5362,9 @@ public class MainActivity extends Activity {
                 if (t instanceof IllegalArgumentException) hdrPreviewBroken = true;
                 DebugSink.text("hdr", "preview: " + t + (hdrPreviewBroken
                         ? " (this panel cannot show it; the SDR canvas stays)" : ""));
+                // boot.txt, so a report of "the badge never shows" carries the
+                // actual exception instead of a guess.
+                markFile("hdr: preview refused: " + t);
             }
         }, "SpektraLab-hdr").start();
     }
@@ -16131,6 +16227,20 @@ public class MainActivity extends Activity {
         meterMethod = sanitizeMeter(look.meterMethod);
         refreshMeterChip();
         grainAmount = look.grainAmount;
+        // **This line was missing until now.** `filmStrength` has been
+        // persisted and mixed into the canvas since 1.7.4j, but the look's
+        // copy was never written back to the field, so switching frames
+        // silently reset the strength to 100 %.
+        filmStrength = look.filmStrength;
+        developerDepletion = look.developerDepletion;
+        // **Decode-time state follows the frame as well.** The native side is
+        // process-wide, so a look that carries 0.6 has to re-arm it before the
+        // next decode, or frame A's sharpening would leak into frame B.
+        captureSharpen = look.captureSharpen;
+        captureSharpenRadius = look.captureSharpenRadius;
+        denoiseStrength = look.denoiseStrength;
+        applyCaptureSharpen(false);
+        applyDenoise(false);
         halationAmount = look.halationAmount;
         glareAmount = look.glareAmount;
         highlightRoom = look.highlightRoom;
@@ -16918,22 +17028,27 @@ public class MainActivity extends Activity {
                     throw new IllegalStateException("copy short at row " + y);
                 bmp.setPixels(dev, 0, w, 0, y, w, n);
             }
-            // The source replaces the result slot, so it is read after the print
-            // is safely in the bitmap -- see `spkSourcePixels`.
-            final int[] sd = s.exportSource(tier);
-            if (sd != null && sd[0] == w && sd[1] == h) {
-                for (int y = 0; y < h; y += band) {
-                    final int n = Math.min(band, h - y);
-                    if (s.copyArgbRange(src, y, n) != w * n) break;
-                    bmp.getPixels(dev, 0, w, 0, y, w, n);
-                    mixTowardSource(dev, src, filmStrength);
-                    bmp.setPixels(dev, 0, w, 0, y, w, n);
+            // **The same picture 「原图」 shows, not the engine's source export.**
+            // That export is working numbers; turning it into a picture needs a
+            // display transform that only a raw decode can supply, and a JPEG
+            // went through it twice and came back white (`sourcePixelsForMix`).
+            final android.graphics.Bitmap mixSrc = sourceBitmapForMix(w, h, false);
+            if (mixSrc != null) {
+                try {
+                    for (int y = 0; y < h; y += band) {
+                        final int n = Math.min(band, h - y);
+                        bmp.getPixels(dev, 0, w, 0, y, w, n);
+                        mixSrc.getPixels(src, 0, w, 0, y, w, n);
+                        mixTowardSource(dev, src, filmStrength);
+                        bmp.setPixels(dev, 0, w, 0, y, w, n);
+                    }
+                } finally {
+                    if (mixSrc != beforeBitmap && !mixSrc.isRecycled()) mixSrc.recycle();
                 }
             } else {
                 try {
-                    DebugSink.text("strength", "export source is "
-                            + (sd == null ? "none" : sd[0] + "x" + sd[1])
-                            + ", frame is " + w + "x" + h + " -- exported at full strength");
+                    DebugSink.text("strength", "no source at " + w + "x" + h
+                            + " -- exported at full strength");
                 } catch (Throwable ignored) { }
             }
             if (!SpektraLabEngine.writeBitmapJpeg(bmp, path, quality))
@@ -16948,8 +17063,8 @@ public class MainActivity extends Activity {
     private int[] fetchStrengthSource(int w, int h, String tier) {
         final long t0 = nowMs();
         try {
-            final int[] px = isFotuStock(filmStock) ? fotuSourcePixels(w, h)
-                    : spkSourcePixels(w, h, tier);
+            // Both engines: the picture 「原图」 shows (see `sourcePixelsForMix`).
+            final int[] px = sourcePixelsForMix(w, h, isFotuStock(filmStock));
             try {
                 DebugSink.text("strength", "source " + w + "x" + h
                         + (px == null ? " unavailable" : " in " + (nowMs() - t0) + " ms"));
@@ -16962,29 +17077,64 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The engine's own 「原图」 at this tier.
+     * 「原图」 as pixels, at `w x h` -- the picture the strength mix dilutes toward.
      *
-     * <p>`spk_export_source` writes into the same result slot a render does, so
-     * it must be asked for **after** the print has been copied out -- which is
-     * exactly the order {@link #keepStrengthPair} runs in. It also drops the
-     * tier's cache entry (the plane it borrowed must not be reused under it), so
-     * the render *after* this one rebuilds the tier once. That is the price of
-     * one source, paid once per photograph and tier.
+     * <p>**Not the engine's source export.** `spk_export_source` hands back the
+     * working numbers (ProPhoto, linear), and `copyArgbRange` turns those into a
+     * picture with a transform tuned for a *raw* decode: ProPhoto→sRGB, the
+     * vendor tone curve, an sRGB OETF. Handed a JPEG -- whose values are already
+     * display-encoded -- the same transform encodes them a second time, so the
+     * source came back washed out to near-white, and 胶片强度 at 40 % looked
+     * like a white veil rather than a weaker film. Both engines now mix toward
+     * the bitmap 「原图」 shows, which is the same picture at every input.
+     *
+     * <p>A raw has no other faithful source: `BitmapFactory` on a raw file
+     * returns the camera's embedded JPEG (seventy per cent of the frame, already
+     * carrying the camera's own look). So the canvas' own preview is used, exactly
+     * as fotufilm has always done it.
      */
-    private int[] spkSourcePixels(int w, int h, String tier) {
-        final SpektraLabEngine.Session s = session;
-        if (s == null) return null;
-        final int[] dims = s.exportSource(tier);
-        if (dims == null || dims[0] != w || dims[1] != h) {
-            try {
-                DebugSink.text("strength", "source is "
-                        + (dims == null ? "none" : dims[0] + "x" + dims[1])
-                        + ", frame is " + w + "x" + h + " -- no mix");
-            } catch (Throwable ignored) { }
-            return null;
+    private int[] sourcePixelsForMix(int w, int h, boolean p3) {
+        final android.graphics.Bitmap b = sourceBitmapForMix(w, h, p3);
+        if (b == null) return null;
+        try {
+            final int[] px = new int[w * h];
+            b.getPixels(px, 0, w, 0, 0, w, h);
+            return px;
+        } finally {
+            if (b != beforeBitmap && !b.isRecycled()) b.recycle();
         }
-        final int[] px = new int[w * h];
-        return s.copyArgbRange(px, 0, h) == w * h ? px : null;
+    }
+
+    /** The same picture as a bitmap of exactly `w x h`; the caller owns it unless it is `beforeBitmap`. */
+    private android.graphics.Bitmap sourceBitmapForMix(int w, int h, boolean p3) {
+        android.graphics.Bitmap base = beforeBitmap;
+        if (base == null || base.isRecycled()) {
+            if (isRawFile || sourceUri == null) return null;
+            final android.graphics.BitmapFactory.Options o =
+                    new android.graphics.BitmapFactory.Options();
+            o.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+            if (p3) {
+                try {
+                    o.inPreferredColorSpace = android.graphics.ColorSpace.get(
+                            android.graphics.ColorSpace.Named.DISPLAY_P3);
+                } catch (Throwable ignored) { }
+            }
+            try {
+                final String path = getFilePathFromUri(sourceUri);
+                if (path == null) return null;
+                base = android.graphics.BitmapFactory.decodeFile(path, o);
+            } catch (Throwable t) {
+                DebugSink.text("strength", "source decode: " + t);
+                return null;
+            }
+            if (base == null) return null;
+            final android.graphics.Bitmap turned = applyExifRotation(sourceUri, base);
+            if (turned != base && turned != null) { base.recycle(); base = turned; }
+        }
+        final android.graphics.Bitmap fit = liveTailFrame(base, w, h);
+        if (fit == null) return base;
+        if (fit != base && base != beforeBitmap) base.recycle();
+        return fit;
     }
 
     /** The second engine has no source output: the file it developed from is the source. */
@@ -21218,7 +21368,7 @@ public class MainActivity extends Activity {
                                    java.util.function.Consumer<Float> set,
                                    boolean redecode, String hint, float def) {
         return adjustRow(parent, title, lo, hi, get, set, redecode, hint,
-                viewRefreshers, false, def);
+                viewRefreshers, false, def, null);
     }
 
     /** Progress 0..1000 for a ratio control: 0.25 / 1.0 / 4.0 are equal stops. */
@@ -21244,6 +21394,20 @@ public class MainActivity extends Activity {
                                    java.util.function.Consumer<Float> set,
                                    boolean redecode, String hint,
                                    java.util.List<Runnable> sink, boolean log, float def) {
+        return adjustRow(parent, title, lo, hi, get, set, redecode, hint, sink, log, def, null);
+    }
+
+    /**
+     * With a release hook: `commit` runs where a release would, and takes over
+     * from the generic re-render. Decode-time controls use it because their
+     * only honest response is to decode again.
+     */
+    private LinearLayout adjustRow(LinearLayout parent, String title, float lo, float hi,
+                                   java.util.function.Supplier<Float> get,
+                                   java.util.function.Consumer<Float> set,
+                                   boolean redecode, String hint,
+                                   java.util.List<Runnable> sink, boolean log, float def,
+                                   Runnable commit) {
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         final LinearLayout line = new LinearLayout(this);
@@ -21337,6 +21501,13 @@ public class MainActivity extends Activity {
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
+                // **A row that owns its release path runs it and stops.**
+                // Decode-time settings (capture sharpening) have to re-read the
+                // file; rendering the old one first would only queue behind it.
+                if (commit != null) {
+                    commit.run();
+                    return;
+                }
                 if (redecode) {
                     // The file is about to be read again; rendering the old one
                     // first would only queue behind the decode.
@@ -21529,6 +21700,25 @@ public class MainActivity extends Activity {
      * where Lightroom keeps it.
      */
     private void buildDetailPage(LinearLayout page) {
+        // **Before the display-domain sharpening, because it is not one.** This
+        // is deconvolution of the camera's own blur, run once at decode time on
+        // the linear negative; the group below it sharpens the finished print.
+        page.addView(label("镜头去卷积 / DECONVOLUTION", 8, UI_INK, tfHan),
+                new LinearLayout.LayoutParams(-1, dp(24)));
+        adjustRow(page, "强度", 0f, 1f, () -> captureSharpen, v -> captureSharpen = v, false,
+                "把镜头衍射与低通滤镜造成的模糊算回（Richardson-Lucy）。它恢复被抹掉的细节，"
+                + "不是给边缘加光晕。只对第一引擎的 RAW 生效；改一次要重新解码一次",
+                viewRefreshers, false, 0f, () -> applyCaptureSharpen(true));
+        adjustRow(page, "模糊半径", 0f, 1.5f, () -> captureSharpenRadius,
+                v -> captureSharpenRadius = v, false,
+                "镜头模糊的宽度（像素）。0 = 从这张照片本身的马赛克测出来（实测 Z50 NEF 约 0.88）",
+                viewRefreshers, false, 0f, () -> applyCaptureSharpen(true));
+        page.addView(label("降噪 / DENOISE", 8, UI_INK, tfHan),
+                new LinearLayout.LayoutParams(-1, dp(24)));
+        adjustRow(page, "强度", 0f, 2f, () -> denoiseStrength, v -> denoiseStrength = v, false,
+                "小波降噪（vkdt 的 a-trous）。1.0 是默认：噪点去掉约三分之一，干净片也会抹掉约 3 级"
+                + "（/255）—— 只在噪点明显时用；2.0 以上是糊。只对第一引擎 RAW 生效",
+                viewRefreshers, false, 0f, () -> applyDenoise(true));
         page.addView(label("锐化 / SHARPEN", 8, UI_INK, tfHan),
                 new LinearLayout.LayoutParams(-1, dp(24)));
         adjustRow(page, "数量", 0f, 150f, () -> viewSharpen, v -> viewSharpen = v, false,
@@ -21541,6 +21731,62 @@ public class MainActivity extends Activity {
         page.addView(label("这一组吃的是成片的像素：预览按预览尺寸算，导出按原尺寸算。"
                 + "预览里看到的是「大概」，导出的才是最终。",
                 7.5f, UI_MUTED, tfHan), new LinearLayout.LayoutParams(-1, dp(44)));
+    }
+
+    /**
+     * Hands the two deconvolution numbers to the decoder, and re-decodes when
+     * the user asked for it.
+     *
+     * <p>**The decode is the only place this can act.** Richardson-Lucy runs on
+     * the linear negative, before any tone mapping or downscale, so a JPEG has
+     * already lost the signal it works on and a new value cannot be shown
+     * without a new decode. That is why this is the one control in the app
+     * whose commit costs seconds, and why `adjustRow` grew a `commit` runnable
+     * instead of letting it ride the ordinary re-render path.
+     */
+    private void applyCaptureSharpen(boolean redevelop) {
+        try {
+            SpektraLabEngine.setCaptureSharpen(captureSharpen, captureSharpenRadius,
+                    CAPTURE_SHARPEN_THRESHOLD);
+        } catch (Throwable t) {
+            DebugSink.text("deconv", "set failed: " + t);
+            return;
+        }
+        if (!redevelop) return;
+        schedulePersist();
+        if (isFotuStock(filmStock)) {
+            showInAppToast("fotufilm 的解码在另一条链上，没有镜头去卷积");
+            return;
+        }
+        if (!isRawFile || rawFilePath == null) {
+            showInAppToast("镜头去卷积在解码那一步 —— JPEG 里已经没有可恢复的传感器数据");
+            return;
+        }
+        redecodeWithWhiteBalance();
+    }
+
+    /**
+     * The same contract as {@link #applyCaptureSharpen}: the decoder is the only
+     * place a denoiser can act, so a change costs one decode.
+     */
+    private void applyDenoise(boolean redevelop) {
+        try {
+            SpektraLabEngine.setDenoise(denoiseStrength, DENOISE_LUMA);
+        } catch (Throwable t) {
+            DebugSink.text("denoise", "set failed: " + t);
+            return;
+        }
+        if (!redevelop) return;
+        schedulePersist();
+        if (isFotuStock(filmStock)) {
+            showInAppToast("fotufilm 的解码在另一条链上，没有这一步降噪");
+            return;
+        }
+        if (!isRawFile || rawFilePath == null) {
+            showInAppToast("降噪在解码那一步 —— 只对第一引擎的 RAW 生效");
+            return;
+        }
+        redecodeWithWhiteBalance();
     }
 
     private void buildGradingPage(LinearLayout page) {
@@ -22037,6 +22283,7 @@ public class MainActivity extends Activity {
      */
     private void resetViewPanel() {
         boolean wbReset = false;
+        boolean decodeReset = false;
         // **重置的是「眼前这一页」，曲线和分级也是页 —— 只是它们不在 strip 里。**
         // 这三个工具屏打开时只改 `toolPage`，`viewPage` 还停在 strip 的 0..3
         // 上；照 `viewPage` 分派的话，在曲线屏上按重置，清的是亮度那几根。
@@ -22062,6 +22309,10 @@ public class MainActivity extends Activity {
             case 3:   // 细节
                 viewSharpen = viewSharpenMask = viewTexture = 0f;
                 viewSharpenRadius = 1.0f;
+                // 解码期的两项（去卷积 / 降噪）也在这张页上。只清字段是不够的：
+                // 像素还停在旧设置上，和颜色页的白平衡同一条规矩。
+                decodeReset = captureSharpen != 0f || denoiseStrength != 0f;
+                captureSharpen = captureSharpenRadius = denoiseStrength = 0f;
                 break;
             case 4:   // 曲线
                 for (int i = 0; i < curvePoints.length; ++i) {
@@ -22085,7 +22336,11 @@ public class MainActivity extends Activity {
         refreshViewPanel();
         pushViewAdjust();
         pushViewCurves();
-        if (wbReset && isRawFile && rawFilePath != null) {
+        if (decodeReset) {
+            applyCaptureSharpen(false);
+            applyDenoise(false);
+        }
+        if ((wbReset || decodeReset) && isRawFile && rawFilePath != null) {
             // 重解码那条路自己会 `applyParams(); renderImage();`，而且先渲染旧
             // 会话只会排在几秒的解码后面 —— 所以这里不要再渲染一次。
             redecodeWithWhiteBalance();
@@ -22653,6 +22908,8 @@ public class MainActivity extends Activity {
                 knob("局部 · 位置 Y", "LY", 0.0f, 1.0f, v -> spotY = v, () -> spotY, false, 0.5f);
                 knob("局部 · 大小",   "LR", 0.05f, 0.60f, v -> spotR = v, () -> spotR, false, 0.25f);
                 knob("局部 · 曝光",   "LE", -2.0f, 2.0f, v -> spotEv = v, () -> spotEv, false, -0.6f);
+        knob("显影耗尽 亮部先压暗", "", 0.0f, 4.0f,
+                v -> developerDepletion = v, () -> developerDepletion, true, 0f);
         knob("颗粒",       "G",  0.0f,  2.0f,   v -> grainAmount = v,     () -> grainAmount, true, 1.0f);
         knob("光晕",       "○",  0.0f,  4.0f,   v -> halationAmount = v,  () -> halationAmount, true, 1.0f);
         knob("光晕增强",   "+",  0.0f,  8.0f,   v -> halationBoost = v,   () -> halationBoost, true, 0f);
@@ -22847,6 +23104,7 @@ public class MainActivity extends Activity {
                             applyStrengthToCanvas();
                             schedulePersist();
                         }, 1f);
+                printRow("显影耗尽 亮部先压暗");
                 printRow("放大曝光 越右越暗");
                 printRow("高光保护");
                 printRow("暗部保护");
@@ -29309,6 +29567,7 @@ public class MainActivity extends Activity {
         hueCorrection = 1f;
         filmStrength = 1f;
         setBarProgress(strengthBar, 0f, 1f, filmStrength);
+        developerDepletion = 0f;
         refreshKnob();
         if (session != null) { applyParams(); renderImage(); }
     }
@@ -31699,7 +31958,12 @@ public class MainActivity extends Activity {
         if (exportBatchSel) return "jpeg".equals(id);
         final boolean fotu = isFotuStock(filmStock);
         switch (id) {
-            case "uhdr":    return !fotu && !PAPER_SCAN.equals(printStock);
+            // **A slide carries its own headroom.** Since 1.7.5h the map is made
+            // per pixel from the rendition before the clamp, so a reversal film
+            // needs no paper curve -- and 「无相纸」 is the default paper since
+            // 1.6.15n, which is exactly the state the card used to grey out in.
+            case "uhdr":    return !fotu && (!PAPER_SCAN.equals(printStock)
+                                              || isPositiveStock(filmStock));
             case "live":    return exportHasClip;
             case "dev":     return developLiveAvailable();
             case "tiff":    return !fotu;             // fotufilm writes linear only
@@ -31717,9 +31981,10 @@ public class MainActivity extends Activity {
         if ("live".equals(id)) return "这一帧没有可导出的动图（不是实况照片，或动图已丢失）";
         if ("dev".equals(id)) return "这一帧没有可显影的负片（无相纸 / 反转片 / 画框）";
         if ("uhdr".equals(id)) {
-            return PAPER_SCAN.equals(printStock)
-                    ? "无相纸的负片没有相纸肩部，没有可还的高光"
-                    : "Ultra HDR 要第一引擎的相纸曲线";
+            if (isFotuStock(filmStock)) return "fotufilm 不写 Ultra HDR · 换第一引擎的胶片";
+            if (PAPER_SCAN.equals(printStock))
+                return "无相纸的负片没有相纸肩部可还 · 换一张相纸，或改用反转片";
+            return "Ultra HDR 要第一引擎的相纸曲线";
         }
         if (isFotuStock(filmStock)) return "fotufilm 只写 JPEG 与 16 位线性 TIFF";
         return "这一版没有这个写出路径";
@@ -35300,6 +35565,110 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- a very large decode, off the UI thread -----------------------------
+    //
+    // The decode is the long part of an import: 200 MP is about five seconds of
+    // pure CPU, and until now all five of them ran on the main thread. That is
+    // the "Input dispatching timed out ... Waited 5000ms for FocusEvent" the
+    // exit panel reported three times for 12288x16320 files, and it is why the
+    // plate never appeared -- the window could not draw it.
+    //
+    // **Only above WORKER_DECODE_MIN_PX.** Every smaller photograph keeps the
+    // synchronous path it has always had, so a defect in here can only reach
+    // files that are already unusable on this thread. The body below is
+    // unchanged: it takes the bitmap from `takeWorkerDecoded` where it used to
+    // decode one, and every mark, budget question and early return happens in
+    // the same order as before.
+    private final Object decodeLock = new Object();
+    private boolean decodeInFlight;
+    private Uri decodeInFlightUri;
+    private Bitmap pendingDecodedBitmap;
+    private Uri pendingDecodedUri;
+
+    private static final long WORKER_DECODE_MIN_PX = 30_000_000L;
+
+    /** The bitmap a worker decoded for this very photo, or null. */
+    private Bitmap takeWorkerDecoded(Uri uri) {
+        synchronized (decodeLock) {
+            if (pendingDecodedBitmap == null || pendingDecodedUri == null
+                    || !pendingDecodedUri.equals(uri)) return null;
+            final Bitmap b = pendingDecodedBitmap;
+            pendingDecodedBitmap = null;
+            pendingDecodedUri = null;
+            CrashTrail.mark(this, "import:worker-decoded " + b.getWidth() + "x" + b.getHeight());
+            return b;
+        }
+    }
+
+    /**
+     * Starts the decode for a large file and returns true when the caller must
+     * return: the worker posts {@code loadImage(uri, reopenIndex)} again and the
+     * second entry finds the bitmap waiting.
+     */
+    private boolean startWorkerDecodeIfBig(final Uri uri, final int reopenIndex) {
+        synchronized (decodeLock) {
+            if (pendingDecodedBitmap != null) {
+                // Same photo: this is the re-entry, and the body below takes it.
+                if (pendingDecodedUri != null && pendingDecodedUri.equals(uri)) return false;
+                // A different photo: the body of that earlier import returned
+                // before it reached the decode (the size sheet does that), so
+                // nothing will ever take this one. A 200 MP bitmap is 800 MB --
+                // drop it here rather than wait for a collection that may not
+                // come before the next allocation.
+                pendingDecodedBitmap.recycle();
+                pendingDecodedBitmap = null;
+                pendingDecodedUri = null;
+            }
+            if (decodeInFlight && uri.equals(decodeInFlightUri)) return true;
+        }
+        final int[] sz = sniffImageSize(uri);
+        if (sz == null || (long) sz[0] * sz[1] <= WORKER_DECODE_MIN_PX) return false;
+        synchronized (decodeLock) {
+            decodeInFlight = true;
+            decodeInFlightUri = uri;
+        }
+        // The same two numbers the body will use. `pendingCapPixels` is read, not
+        // consumed: only the body takes it, so a decode that fails here cannot
+        // swallow a "render smaller" the failure sheet asked for.
+        final int cap = pendingCapPixels > 0 ? pendingCapPixels : maxImportPixels();
+        showBusy("READING");
+        CrashTrail.mark(this, "import:decode-off-thread " + sz[0] + "x" + sz[1]);
+        new Thread(() -> {
+            Bitmap b = null;
+            try {
+                b = decodeImport(uri, cap, IMPORT_LONG_EDGE);
+            } catch (Throwable t) {
+                // Logging must not be the thing that loses the bitmap: if the sink
+                // itself fails, the trail still records that the decode threw.
+                try { DebugSink.text("import", "worker decode " + t); }
+                catch (Throwable log) { CrashTrail.mark(MainActivity.this, "import:worker-decode"); }
+            }
+            final Bitmap fb = b;
+            runOnUiThread(() -> {
+                synchronized (decodeLock) {
+                    decodeInFlight = false;
+                    decodeInFlightUri = null;
+                }
+                if (fb == null) {
+                    showActionSheet("[E-1107] 这张图本机解不开",
+                            "多半是 HEIC/HEIF 或 10-bit 的图（三星、iPhone 默认存这种）。\n"
+                                    + "换「从文件选择」再试一次，读不到的话请先另存为 JPEG。",
+                            new String[]{"从文件选择", "取消"}, which -> {
+                                if (which == 0) pickRawFile();
+                            });
+                    hideBusy();
+                    return;
+                }
+                synchronized (decodeLock) {
+                    pendingDecodedBitmap = fb;
+                    pendingDecodedUri = uri;
+                }
+                loadImage(uri, reopenIndex);
+            });
+        }, "import-decode").start();
+        return true;
+    }
+
     private void loadImage(Uri uri) {
         loadImage(uri, -1);
     }
@@ -35318,6 +35687,7 @@ public class MainActivity extends Activity {
      */
     private void loadImage(Uri uri, int reopenIndex) {
         CrashTrail.mark(this, "import:load " + uri);
+        if (startWorkerDecodeIfBig(uri, reopenIndex)) return;
         // **The plate waits for the decode, not for the picker.** It used to go
         // up here, before the two questions this method can ask -- the size
         // sheet and "this file will not open" -- and both of those `return`.
@@ -35332,6 +35702,11 @@ public class MainActivity extends Activity {
         fotuSourceDead = null;
         fotuGeneration++;
         forgetStrengthPair();
+        // **A refusal belongs to the copy that was refused, not to the session.**
+        // One `IllegalArgumentException` from a panel used to disable the HDR
+        // canvas for the rest of the process, so the badge never came back and
+        // "HDR 没起效" was indistinguishable from "the switch is off".
+        hdrPreviewBroken = false;
         // Whatever is rendering belongs to the photograph being replaced.
         renderEpoch++;
         // **The previous photograph's dimensions are not this one's.**
@@ -35607,7 +35982,10 @@ public class MainActivity extends Activity {
             // as `import:look` and blamed on the decoder.
             showBusy("READING");
             CrashTrail.mark(this, "import:decoding");
-            sourceBitmap = decodeImport(uri, capPixels, edgeCap);
+            // Decoded off the thread when the file is big (see above); null
+            // for everything else, which is the synchronous path unchanged.
+            sourceBitmap = takeWorkerDecoded(uri);
+            if (sourceBitmap == null) sourceBitmap = decodeImport(uri, capPixels, edgeCap);
             if (sourceBitmap == null) {
                 // The old message here was "无法解码图片", which gave the user
                 // nothing to act on. A HEIC/HEIF this phone's decoder refuses is
@@ -36238,6 +36616,10 @@ public class MainActivity extends Activity {
         fotuSourceDead = null;
         fotuGeneration++;
         forgetStrengthPair();
+        // Before `openRawSession`, because the deconvolution happens inside the
+        // decode: the native side must already hold this frame's numbers.
+        applyCaptureSharpen(false);
+        applyDenoise(false);
         // **This decode has a serial number.** A RAW takes three to five seconds, and the strip
         // is right there: tap chip A, tap chip B before A finishes, and A's worker woke up last
         // -- closed B's session, installed A's pixels and drew A under B's chip. That is the
@@ -37750,10 +38132,18 @@ public class MainActivity extends Activity {
         // while a reversal film is loaded.
         final boolean scannedPositive = isPositiveStock(stock) || scanMedium;
         kv.put("scan_film", b(scannedPositive));
+        // **The slide's HDR scan -- off, and why.** `scan_hdr` lifts the clear base
+        // `headroom` times above itself, and it is not local to the highlights: on
+        // a lit subject in a dark room (1.7.5i report) the lift also fed the
+        // exposure halation reads, and the whole subject grew a wide glow. Until
+        // halation is computed from the unlifted exposure, 0 is the only honest
+        // value; the per-pixel map below is wired and switches on with this one.
+        kv.put("scan_hdr_headroom", scannedPositive ? scanHdrHeadroom() : "0.0");
         kv.put("output_color_space", q(space == null ? "sRGB" : space));
         kv.put("preview_long_edge", Integer.toString(longEdge));
         kv.put("print_exposure", f("%.2f", printExposure));
         kv.put("grain_amount", f("%.3f", wireGrain(stock)));
+        kv.put("developer_depletion", f("%.3f", developerDepletion));
         kv.put("grain_sublayers_active", b(!isMonochromeStock(stock)));
         kv.put("halation_amount", f("%.3f", halationAmount));
         kv.put("halation_boost_ev", f("%.2f", halationBoost));
@@ -38570,7 +38960,7 @@ public class MainActivity extends Activity {
             if (fotuRoot != null) return fotuRoot;
             final java.io.File dir = new java.io.File(getFilesDir(), "fotufilm");
             final long t0 = nowMs();
-            FotuFilm.unpack(this, dir, bundleVersion() + "-e");
+            FotuFilm.unpack(this, dir, assetsId("fotufilm") + "-e");
             fotuRoot = dir.getAbsolutePath();
             fotuAssetsReady = true;
             try {
@@ -38579,6 +38969,44 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) { }
             return fotuRoot;
         }
+    }
+
+    // ---- what a cold start can warm ----------------------------------------
+    //
+    // Not a splash screen, because there is nothing at launch worth hiding.
+    // Measured on this device: the engine's own tables are 108 ms at create and
+    // the catalog is a 40 KB asset read. The one thing that really costs is the
+    // fotufilm asset tree -- 48 MB, 2,290 files, about 0.3 s as a plain copy
+    // and a few seconds through the per-file Java loop -- and today it is paid
+    // on the *first tap* of a fotufilm stock, inside the render that asked for
+    // it ("准备 fotufilm 资源（首次约 32 MB）…"). Moving it here spends the same
+    // I/O on a thread nobody is waiting on.
+    //
+    // **Nothing per-photograph or per-stock is warmed, and that is the whole
+    // point.** A film grain bank is 13.5 MB and seventeen seconds to lay
+    // (measured: 17.45 s cold against 1.36 s from the cache); the spectral
+    // tables are 212-479 ms per stock *and medium*; "all of them" is 633 MB and
+    // the best part of a quarter of an hour. A launch screen that waited for
+    // those would never open, and one that warmed them in the background would
+    // fight every render the user starts in the meantime.
+    private boolean warmStarted;
+
+    private void warmStart() {
+        if (warmStarted) return;
+        warmStarted = true;
+        if (fotuAssetsReady) return;                  // already unpacked for this version
+        new Thread(() -> {
+            final long t0 = nowMs();
+            try {
+                ensureFotuRoot();
+                CrashTrail.mark(this, "warm: fotu assets " + (nowMs() - t0) + " ms");
+            } catch (Throwable t) {
+                // A failure here is not the user's problem: the first tap on a
+                // fotufilm stock retries the same call and reports it there.
+                try { DebugSink.text("warm", "assets " + t); }
+                catch (Throwable log) { CrashTrail.mark(this, "warm: assets failed"); }
+            }
+        }, "warm-start").start();
     }
 
     /** A quiet unpack for the first tap on a fotufilm stock. */
@@ -38729,6 +39157,21 @@ public class MainActivity extends Activity {
      * <p>Empty at rest, so a frame nobody touched sends nothing and the engine's own calibration
      * stands. Grammar: `N=v` writes, `mul:N=v` multiplies, `add:N=v` offsets.
      */
+    /**
+     * The slide's HDR scan, in linear headroom. <b>0 while this is unresolved.</b>
+     *
+     * <p>At 4 the rendition does carry real headroom -- peak 1.477, 5.74 % of the
+     * frame past white on a Z50 frame -- but the lift is applied per dye layer
+     * before the scan integrates, so it multiplies everything that sits near the
+     * base, and the print's halation is derived from that same energy. A lit
+     * figurine against a dark shop bloomed across a third of the frame. The
+     * per-pixel gain map is wired end to end (`exportUltraHdrPixels`); it turns on
+     * with this constant once halation reads the exposure before the lift.
+     */
+    static final float HDR_SCAN_HEADROOM = 0f;
+
+    private String scanHdrHeadroom() { return f("%.1f", HDR_SCAN_HEADROOM); }
+
     private String fotuSlots(String stockId, String root) {
         return fotuSlots(stockId, root, true, "");
     }
@@ -40832,15 +41275,148 @@ public class MainActivity extends Activity {
         fotuBody.addView(pushRow, new LinearLayout.LayoutParams(-1, dp(34)));
     }
 
+    /**
+     * **The grain bank, laid before it is needed.**
+     *
+     * <p>Sixteen seconds of crystal laying stand between a user and the first
+     * frame with the film-grain model on, and they used to happen inside that
+     * render. The bank is a pure function of one records file, so it can be laid
+     * on its own thread while the canvas still shows the last frame -- no photo,
+     * no session, no host lock (see `fh_prewarm_grain`). Four cores, so a render
+     * running beside it keeps most of the machine.
+     *
+     * @return true when a build was started; the caller must then render from the
+     *         completion callback instead, or two threads would lay the same bank
+     */
+    /**
+     * Whether this stock's bank is already in the cache.
+     *
+     * <p>The file name is not a guess: the host writes
+     * `film_tiles_<tag>_<records bytes>.f32` under `cacheDir/fotu-tables/tiles`,
+     * and the tag is the stock id. So the question can be answered without
+     * laying anything -- which is the difference between 「已经备好了，你这一下
+     * 不会有任何'准备'过程」 and a user tapping a switch that looks dead.
+     */
+    private void refreshGrainBankNote() {
+        if (fotuGrainBankNote == null) return;
+        if (filmStock == null || !isFotuStock(filmStock)) {
+            fotuGrainBankNote.setText("颗粒库：这一帧不是 fotufilm 胶片");
+            return;
+        }
+        final String id = FotuFilm.idOf(filmStock);
+        if (id == null) {
+            fotuGrainBankNote.setText("颗粒库：找不到这支胶片");
+            return;
+        }
+        boolean ready = false;
+        try {
+            final java.io.File records = new java.io.File(ensureFotuRoot(), "records-" + id + ".txt");
+            final java.io.File bank = new java.io.File(
+                    new java.io.File(getCacheDir(), "fotu-tables/tiles"),
+                    "film_tiles_" + id + "_" + (records.isFile() ? records.length() : 0) + ".f32");
+            ready = bank.isFile() && bank.length() > 13000000L;
+        } catch (Throwable e) {
+            DebugSink.text("grain", "note: " + e);
+        }
+        fotuGrainBankNote.setText(ready
+                ? "颗粒库：已备好（本机缓存）· 拨开关就是一次普通渲染，没有可等的准备"
+                : "颗粒库：还没备 · 拨上面的开关会先铺，约十秒");
+    }
+
+    private boolean prewarmGrainTiles() {
+        if (!fotuFilmGrain || filmStock == null || !isFotuStock(filmStock)) {
+            markFile("grain: skip, model " + (fotuFilmGrain ? "on" : "off") + " film " + filmStock);
+            return false;
+        }
+        if (grainWarmThread != null && grainWarmThread.isAlive()) {
+            markFile("grain: skip, already laying");
+            return false;
+        }
+        final String fotuId = FotuFilm.idOf(filmStock);
+        if (fotuId == null) {
+            markFile("grain: skip, no fotu id for " + filmStock);
+            return false;
+        }
+        final java.io.File tables = new java.io.File(getCacheDir(), "fotu-tables");
+        // **Said before the work starts, and said again every half second.** The
+        // status line is the only thing between the tap and the picture; if it
+        // does not move, the tap reads as broken -- and a build that ends in a
+        // silent `rc=2` reads as broken for ever.
+        final long shownAt = nowMs();
+        statusText.setText("正在备好颗粒库 · " + fotuId + " · 0 s");
+        showInAppToast("正在备好颗粒库 · " + fotuId + "（约十秒，可以继续操作）");
+        markFile("grain: lay " + fotuId);
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (grainWarmThread == null || !grainWarmThread.isAlive()) return;
+                final long secs = (nowMs() - shownAt) / 1000;
+                statusText.setText("正在备好颗粒库 · " + fotuId + " · " + secs + " s");
+                if (fotuGrainBankNote != null) {
+                    fotuGrainBankNote.setText("颗粒库：正在铺 · " + fotuId + " · " + secs + " s");
+                }
+                uiHandler.postDelayed(this, 500);
+            }
+        }, 400);
+        final Thread t = new Thread(() -> {
+            final long started = nowMs();
+            int rc = 2;
+            String why = "";
+            try {
+                final java.io.File records =
+                        new java.io.File(ensureFotuRoot(), "records-" + fotuId + ".txt");
+                if (!records.isFile()) why = "没有 records 文件";
+                else rc = FotuFilm.prewarmGrain(records.getAbsolutePath(),
+                                                tables.getAbsolutePath(), 4);
+            } catch (Throwable e) {
+                why = String.valueOf(e);
+            }
+            final String reason = why;
+            final long took = nowMs() - started;
+            DebugSink.text("grain", "prewarm " + fotuId + " rc=" + rc + " " + took + " ms " + why);
+            markFile("grain: done " + fotuId + " rc=" + rc + " " + took + "ms " + why);
+            final int code = rc;
+            runOnUiThread(() -> {
+                if (code == 0) {
+                    statusText.setText("颗粒库已备好 · " + fotuId + " · " + (took / 1000) + " s");
+                    showInAppToast("颗粒库已备好 · 下一次上颗粒不用等");
+                } else if (code == 1) {
+                    statusText.setText("颗粒库已在缓存 · " + fotuId);
+                    showInAppToast("颗粒库本来就在缓存里 · 这次只花了一次普通渲染");
+                } else {
+                    statusText.setText("颗粒库没备好：" + reason);
+                    showInAppToast("颗粒库没备好：" + reason);
+                }
+                refreshGrainBankNote();
+                renderImage();
+            });
+        }, "grain-prewarm");
+        t.setPriority(Thread.MIN_PRIORITY);
+        grainWarmThread = t;
+        t.start();
+        return true;
+    }
+
     /** 颗粒: the emulsion's crystals, both models. */
     private void buildFotuGrainGroup() {
         fotuFilmGrainMark = new Square(this, UI_BLUE, uiToggleOff());
-        fotuBody.addView(toggleRow("胶片颗粒模型（真胶片颗粒，首次约 15 秒）", fotuFilmGrainMark,
+        fotuBody.addView(toggleRow("胶片颗粒模型（真胶片颗粒，首次几秒，会先在后台备好）", fotuFilmGrainMark,
                 () -> fotuFilmGrain, on -> {
                     fotuFilmGrain = on;
                     refreshGrainGates();
-                    renderImage();
+                    // **One builder.** If the bank is not on disk yet the prewarm
+                    // lays it and renders when it is done; rendering here as well
+                    // would have two threads laying the same thirteen megabytes.
+                    if (!(on && prewarmGrainTiles())) renderImage();
                 }));
+        // **A line that cannot be missed and cannot be overwritten.** The status
+        // line is where a render writes 「渲染中…」, so a message about the bank
+        // that lives there disappears in the same millisecond. This one sits in
+        // the panel the switch is in, and answers 「is it laid?」 before anything
+        // is tapped.
+        fotuGrainBankNote = label("", 7.5f, UI_MUTED, tfHan);
+        fotuGrainBankNote.setPadding(dp(2), dp(1), dp(2), dp(6));
+        fotuBody.addView(fotuGrainBankNote, new LinearLayout.LayoutParams(-1, -2));
+        refreshGrainBankNote();
         grainGated.clear();
         fotuGrainNote = label("", 7.5f, UI_MUTED, tfHan);
         fotuGrainNote.setPadding(dp(2), dp(2), dp(2), dp(8));
@@ -45199,7 +45775,9 @@ public class MainActivity extends Activity {
                                         : tiff
                                         ? exportSession.exportTiff(tmp.getAbsolutePath(), tier)
                                         : uhdr
-                                        ? exportSession.exportUltraHdr(tmp.getAbsolutePath(), SPK_JPEG_Q, 512, tier)
+                                        ? exportSession.exportUltraHdrPixels(tmp.getAbsolutePath(), SPK_JPEG_Q, 512, tier,
+                                                isPositiveStock(filmStock) && HDR_SCAN_HEADROOM > 1f
+                                                        ? hdrFloor() : -1f)
                                         // **The dial, applied where the file is written.** A mix
                                         // below 100 cannot go through the engine's own encoder --
                                         // it renders and encodes in one native call, and the two
@@ -45655,7 +46233,7 @@ public class MainActivity extends Activity {
     private String getResourcesDir() throws java.io.IOException {
         java.io.File dir = new java.io.File(getFilesDir(), "resources");
         java.io.File marker = new java.io.File(dir, ".bundle");
-        final String want = bundleVersion();
+        final String want = assetsId("resources");
         if (marker.isFile() && want.equals(readSmallFile(marker))) return dir.getAbsolutePath();
         synchronized (RESOURCE_LOCK) {
             if (marker.isFile() && want.equals(readSmallFile(marker))) return dir.getAbsolutePath();
@@ -45669,6 +46247,33 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {}
         }
         return dir.getAbsolutePath();
+    }
+
+    /**
+     * An asset tree's own identity, written into `assets/<tree>/assets.id` by
+     * `build-apk.sh`.
+     *
+     * <p>Both trees used to be keyed on the version code, which meant every
+     * release -- including the ones that changed nothing but Java -- threw away
+     * 48 MB of fotufilm resources and 30 MB of engine resources and copied them
+     * again on the next launch. The hash changes when a file in the tree
+     * changes, and only then.
+     *
+     * <p>A build that did not go through `build-apk.sh` has no id file; the
+     * version code is the answer there, i.e. exactly the old behaviour.
+     */
+    private String assetsId(String tree) {
+        try (java.io.InputStream in = getAssets().open(tree + "/assets.id")) {
+            final byte[] b = new byte[64];
+            int off = 0, n;
+            while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+            final String id = new String(b, 0, off, java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (!id.isEmpty()) return id;
+        } catch (Throwable t) {
+            try { DebugSink.text("assets", "no assets.id for " + tree + ": " + t); }
+            catch (Throwable log) { CrashTrail.mark(this, "assets: id missing " + tree); }
+        }
+        return bundleVersion();
     }
 
     private String bundleVersion() {

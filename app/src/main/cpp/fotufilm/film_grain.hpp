@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -53,6 +54,21 @@ struct Random {
     /// Uniform in (0, 1).
     float uniform() { return (float(next() >> 8) + 0.5f) * (1.0f / 16777216.0f); }
 };
+
+/// How many cores `build_tiles` may take. 0 = all of them.
+inline std::atomic<int> &thread_limit() {
+    static std::atomic<int> v{0};
+    return v;
+}
+
+/// The `index`-th draw of a `Random` with this key, without walking to it.
+/// `next()` is `pcg_hash(key ^ (counter * GOLDEN))`, so the draws are a function
+/// of (key, counter) alone -- which makes them readable in any order, and makes
+/// the ones a level does not need free.
+inline float uniform_at(uint32_t key, uint32_t index) {
+    const uint32_t h = pcg_hash(key ^ (index * 0x9E3779B9u));
+    return (float(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+}
 
 constexpr int kMaxCount = 48;
 
@@ -103,6 +119,21 @@ constexpr CloudTerm kDyeCloudTerms[4] = {
 };
 
 constexpr int kTableSamples = 129;
+// --- profiling hooks (GRAIN_PROFILE=1) --------------------------------------
+struct GrainProf {
+    double cell = 0, rng = 0, splat = 0, rest = 0;
+    ~GrainProf() {
+        if (!std::getenv("GRAIN_PROFILE")) return;
+        std::fprintf(stderr, "[gprof] cell-loop %.2f s  rng+mark %.2f s  splat %.2f s  rest %.2f s\n",
+                     cell, rng, splat, rest);
+    }
+};
+inline GrainProf &grain_prof() { static GrainProf p; return p; }
+inline double grain_now() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 constexpr int kTileSide = 256;
 constexpr int kTileLevels = 17;
 constexpr float kTileTexelMM = 0.001f;
@@ -324,6 +355,9 @@ inline void render_tile_const(const Record &record, int record_index, int x0, in
     const float fx0 = float(x0) * pitch, fy0 = float(y0) * pitch;
     const float ln10 = 2.302585093f;
 
+    const char *forced_env = std::getenv("GRAIN_FRAC");
+    const float forced_fraction = forced_env ? float(std::atof(forced_env)) : -1.0f;
+    const double loop_t0 = grain_now();
     std::vector<float> log_transmit(size_t(sw) * size_t(sh), 0.0f);
     std::vector<float> density(size_t(sw) * size_t(sh), 0.0f);
     std::vector<float> demand(size_t(sw) * size_t(sh), 0.0f);
@@ -344,6 +378,16 @@ inline void render_tile_const(const Record &record, int record_index, int x0, in
         float resolved_share = (sigma / h - 0.5f) / 1.5f;
         if (resolved_share < 0) resolved_share = 0;
         if (resolved_share > 1) resolved_share = 1;
+        // Constant for the whole sublayer at this level, so it is computed once.
+        float t = (gross - record.d_min) * table_scale;
+        if (t < 0) t = 0;
+        if (t > float(kTableSamples - 1)) t = float(kTableSamples - 1);
+        int ti = int(t);
+        if (ti > kTableSamples - 2) ti = kTableSamples - 2;
+        const float tf = t - float(ti);
+        const float fraction = forced_fraction >= 0 ? forced_fraction
+            : layer.forming[size_t(ti)] * (1 - tf)
+                             + layer.forming[size_t(ti) + 1] * tf;
         const bool dye = layer.profile == kDyeCloud;
         const int margin = dye
             ? int(std::ceil(3.5f * kDyeCloudTerms[3].sigma * sigma / h)) + 1 : 0;
@@ -378,23 +422,22 @@ inline void render_tile_const(const Record &record, int record_index, int x0, in
                 const int crystals = count_of(counter.uniform(), thresholds);
                 Random rng(seed, record_index, int(b), 0, hx, hy);
                 for (int k = 0; k < crystals; ++k) {
-                    const float px = (float(cx) + rng.uniform()) * cell;
-                    const float py = (float(cy) + rng.uniform()) * cell;
-                    const float develop = rng.uniform();
+                    // **Only the draw the decision needs.** A crystal at this level is
+                    // decided by its third draw (`develop`) alone; the position and the
+                    // mark are only wanted by the ones that develop, and `Random` is
+                    // counter-based, so reading draw 2 and then draws 0/1/3.. costs
+                    // exactly what it costs -- nothing has to be "consumed".
+                    const uint32_t at = uint32_t(k) * uint32_t(3 + kMarkShape);
+                    const float develop = uniform_at(rng.key, at + 2);
+                    if (!(develop < fraction)) continue;
+                    const float px = (float(cx) + uniform_at(rng.key, at + 0)) * cell;
+                    const float py = (float(cy) + uniform_at(rng.key, at + 1)) * cell;
                     float mark = 0;
                     for (int m = 0; m < kMarkShape; ++m) {
-                        const float u = rng.uniform();
+                        const float u = uniform_at(rng.key, at + uint32_t(3 + m));
                         mark -= std::log(u > 1e-7f ? u : 1e-7f);
                     }
                     mark /= float(kMarkShape);
-                    float t = (gross - record.d_min) * table_scale;
-                    if (t < 0) t = 0;
-                    if (t > float(kTableSamples - 1)) t = float(kTableSamples - 1);
-                    int ti = int(t);
-                    if (ti > kTableSamples - 2) ti = kTableSamples - 2;
-                    const float tf = t - float(ti);
-                    const float fraction = layer.forming[size_t(ti)] * (1 - tf)
-                                         + layer.forming[size_t(ti) + 1] * tf;
                     if (!(develop < fraction)) continue;
 
                     const float lx = (px - fx0) / h, ly = (py - fy0) / h;
@@ -468,6 +511,7 @@ inline void render_tile_const(const Record &record, int record_index, int x0, in
                 }
             }
         }
+        grain_prof().cell += grain_now() - loop_t0;
         if (dye) {
             for (const CloudTerm &term : kDyeCloudTerms) {
                 lay_cloud_term(deposits.data(), gw, gh, margin, demand.data(), sw, sh,
@@ -572,6 +616,7 @@ inline std::vector<float> tile_light(const Record &record, int record_index, flo
 inline std::vector<float> build_tiles(const std::vector<Record> &records, bool monochrome,
                                       std::vector<TileLevel> *levels_out = nullptr) {
     const size_t entries = size_t(kTileSide + 1) * size_t(kTileSide + 1);
+    const double build_t0 = grain_now();
     std::vector<float> out(entries * size_t(kTileLevels) * 3, 0.0f);
     std::vector<int> active;
     if (monochrome) { if (!records[1].sublayers.empty()) active.push_back(1); }
@@ -605,12 +650,19 @@ inline std::vector<float> build_tiles(const std::vector<Record> &records, bool m
     };
     unsigned threads = std::thread::hardware_concurrency();
     if (threads == 0) threads = 1;
+    // A prewarm runs beside a render, so it may be asked to leave cores for it.
+    const int limit = thread_limit().load();
+    if (limit > 0 && int(threads) > limit) threads = unsigned(limit);
     if (threads > jobs.size()) threads = unsigned(jobs.size());
     if (threads <= 1) { work(); return out; }
     std::vector<std::thread> pool;
     pool.reserve(threads);
     for (unsigned i = 0; i < threads; ++i) pool.emplace_back(work);
     for (std::thread &thread : pool) thread.join();
+    if (std::getenv("GRAIN_PROFILE")) {
+        std::fprintf(stderr, "[gprof] crystal loops %.2f s (wall of the whole build %.2f s)\n",
+                     grain_prof().cell, grain_now() - build_t0);
+    }
     return out;
 }
 

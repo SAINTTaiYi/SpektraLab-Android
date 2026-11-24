@@ -33,7 +33,7 @@ echo "$HEADERS_NOW" > "$HEADER_STAMP"
 for src in \
   core/blob core/cam16 core/colour core/curves core/digital_intermediate core/hanatos \
   core/json core/latitude_fit core/numeric core/params core/print_lut core/printing \
-  core/profile core/setup_cache core/spectral \
+  core/profile core/scan_hdr core/setup_cache core/spectral \
   io/image_writer io/raw_decoder io/raw_headroom \
   pipeline/blur pipeline/contrast_mask pipeline/engine pipeline/imprint_raster pipeline/overscan \
   pipeline/pipeline pipeline/scene_latitude pipeline/view_process pipeline/windows_unported \

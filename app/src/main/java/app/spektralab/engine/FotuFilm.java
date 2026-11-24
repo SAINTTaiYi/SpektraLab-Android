@@ -250,12 +250,66 @@ public final class FotuFilm {
      */
     public static File unpack(Context context, File root, String version) throws IOException {
         final File stamp = new File(root, ".unpacked-" + version);
-        if (stamp.isFile() && intact(root)) return root;
+        if (stamp.isFile() && intact(root)) {
+            forgetOldStamps(root, stamp);
+            return root;
+        }
+        // **A tree that already carries this id was laid from these very
+        // assets** -- by a build that keyed its stamp on the version code, or by
+        // this one before its stamp was written. Verifying the id costs one
+        // 16-byte read and saves 48 MB of copying, which is what an upgrade
+        // that changed no asset at all used to pay.
+        if (intact(root) && sameId(new File(root, "assets.id"), version)) {
+            stamp.createNewFile();
+            forgetOldStamps(root, stamp);
+            return root;
+        }
         copyTree(context, "fotufilm", root);
         // Not fatal if the marker cannot be written: the tree is complete, the
         // marker only saves the copy on the next launch.
         stamp.createNewFile();
+        forgetOldStamps(root, stamp);
         return root;
+    }
+
+    /**
+     * Does the unpacked tree carry the id these assets hash to?
+     *
+     * <p>`version` is `<id>-e`; the copied `assets.id` holds the bare id.
+     */
+    private static boolean sameId(File proof, String version) {
+        try {
+            if (!proof.isFile()) return false;
+            final String want = version.endsWith("-e")
+                    ? version.substring(0, version.length() - 2) : version;
+            final byte[] b = new byte[64];
+            int off = 0, n;
+            try (java.io.InputStream in = new java.io.FileInputStream(proof)) {
+                while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+            }
+            final String have = new String(b, 0, off, java.nio.charset.StandardCharsets.UTF_8).trim();
+            return !have.isEmpty() && have.equals(want);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * One marker per upgrade, each one a 48 MB re-copy.
+     *
+     * <p>The marker is keyed on the asset tree's own hash now, so a release
+     * that changes nothing but Java keeps the tree it already has. The markers
+     * left by the builds that keyed it on the version code would otherwise sit
+     * in `filesDir` forever; they are tiny, but one per release is litter.
+     */
+    private static void forgetOldStamps(File root, File keep) {
+        final File[] all = root.listFiles();
+        if (all == null) return;
+        for (File f : all) {
+            if (!f.getName().startsWith(".unpacked-")) continue;
+            if (f.getName().equals(keep.getName())) continue;
+            try { f.delete(); } catch (Throwable t) { /* litter, not a failure */ }
+        }
     }
 
     /**

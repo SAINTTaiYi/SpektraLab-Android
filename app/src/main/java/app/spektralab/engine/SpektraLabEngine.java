@@ -190,6 +190,45 @@ public class SpektraLabEngine implements AutoCloseable {
      */
     public static void clearRawCache() { nativeClearRawCache(); }
 
+    /**
+     * Capture sharpening: Richardson-Lucy deconvolution of the camera's own
+     * blur, run at decode time on the mosaic's linear frame (see
+     * io/capture_sharpen.hpp). It applies to the NEXT {@link #openRawSession}:
+     * the current session keeps whatever it was decoded with, and the native
+     * decode cache is dropped when a parameter actually changes, so the caller
+     * re-opens after moving a control.
+     *
+     * Strength 0 is the structural bypass -- nothing is allocated and no pixel
+     * moves. Radius 0 means "measure the blur from this frame's mosaic".
+     * Threshold is the local-contrast gate; higher is more conservative.
+     */
+    public static void setCaptureSharpen(float strength, float radius, float threshold) {
+        ensureLoaded();
+        // Not swallowed: the next decode depends on it, and the caller logs.
+        nativeSetCaptureSharpen(strength, radius, threshold);
+    }
+
+    private static native void nativeSetCaptureSharpen(float strength, float radius, float threshold);
+
+    /**
+     * vkdt's wavelet denoiser, at decode time and after the deconvolution.
+     *
+     * <p>`strength` is the soft threshold in band sigmas: 1.0 is exactly what
+     * vkdt's own default computes, 0.5 is a gentle pass, 2.0 is heavy enough to
+     * read as a blur. Zero is the structural bypass -- nothing is allocated and
+     * no pixel moves. `luma` is how much of the denoised luminance replaces the
+     * original (0.6 is vkdt's default; the leftover 40 % is what keeps fine
+     * texture from turning to plastic).
+     */
+    public static void setDenoise(float strength, float luma) {
+        ensureLoaded();
+        // Deliberately not swallowed here: the caller decodes with this setting
+        // and has to know when it did not take.
+        nativeSetDenoise(strength, luma);
+    }
+
+    private static native void nativeSetDenoise(float strength, float luma);
+
     private static native void nativeClearRawCache();
     /**
      * Pixels as a native address, not a direct {@code ByteBuffer}.
@@ -565,7 +604,19 @@ public class SpektraLabEngine implements AutoCloseable {
          *         medium had no shoulder and a plain JPEG was written instead.
          */
         public int[] exportUltraHdr(String path, int quality, int stripRows, String tier) {
-            return nativeExportUltraHdr(handle, path, quality, stripRows, tier);
+            return nativeExportUltraHdr(handle, path, quality, stripRows, tier, false, -1f);
+        }
+
+        /**
+         * Ultra HDR whose gain map is <b>per pixel</b>: each sample is how far the
+         * rendition went past the file (log2 of the largest channel), so a slide's
+         * HDR scan can carry its headroom instead of a curve's one number per
+         * code. {@code floor} is the map's minimum — the viewing condition — and
+         * {@code -1} means "use the curve".
+         */
+        public int[] exportUltraHdrPixels(String path, int quality, int stripRows, String tier,
+                                          float floor) {
+            return nativeExportUltraHdr(handle, path, quality, stripRows, tier, true, floor);
         }
 
         /**
@@ -882,7 +933,8 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native int[] nativeResultSize();
     private static native void nativeRenderEnd();
     private static native int[] nativeExportJpeg(long handle, String path, int quality, int stripRows, String tier);
-    private static native int[] nativeExportUltraHdr(long handle, String path, int quality, int stripRows, String tier);
+    private static native int[] nativeExportUltraHdr(long handle, String path, int quality, int stripRows, String tier,
+                                                      boolean perPixel, float gainFloor);
     private static native float[] nativeGainCurve(long handle, float headroomStops);
 
     /**
@@ -895,8 +947,8 @@ public class SpektraLabEngine implements AutoCloseable {
      * success and a negative step number otherwise; never throws.
      */
     public static int hdrPreview(android.graphics.Bitmap src, android.graphics.Bitmap dst,
-                                 float[] curve, float weight) {
-        return nativeHdrPreview(src, dst, curve, weight);
+                                 float[] curve, float weight, float[] statsOut) {
+        return nativeHdrPreview(src, dst, curve, weight, statsOut);
     }
 
     /**
@@ -940,7 +992,8 @@ public class SpektraLabEngine implements AutoCloseable {
 
     private static native int nativeHdrPreview(android.graphics.Bitmap src,
                                                android.graphics.Bitmap dst,
-                                               float[] curve, float weight);
+                                               float[] curve, float weight,
+                                               float[] statsOut);
     private static native int[] nativeExportTiff(long handle, String path, String tier);
     private static native int[] nativeExportTiffLinear(long handle, String path, String tier);
     private static native int[] nativeExportDng(long handle, String path, String tier);

@@ -206,18 +206,19 @@ std::string fmt6(double v) {
     return b;
 }
 
-// The primary's packet: the version, and the directory that says which of the
+// The primary's packet: the values, and the directory that says which of the
 // two images is the gain map (and how long each is, which is what lets a
 // streaming reader skip to it without parsing the MPF).
-std::string primary_xmp(uint64_t primaryLen, uint64_t gainLen) {
-    char b[1024];
-    std::snprintf(b, sizeof b,
-        "%s"
-        "  <rdf:Description rdf:about=\"\"\n"
-        "    xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\"\n"
-        "    xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
-        "    xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
-        "    hdrgm:Version=\"1.0\">\n"
+//
+// **The values belong here, not on the map.** ISO 21496-1 and the Ultra HDR
+// 1.0 note both put `hdrgm` on the primary image, and Android's Gainmap API
+// reads it from there. A file whose numbers live only in the map is an SDR
+// JPEG to every reader that does not go through both images looking for them
+// -- the reference codec does, which is why this survived a round of "it
+// decodes fine". The map carries the same numbers as an ISO 21496-1 block.
+std::string primary_xmp(uint64_t primaryLen, uint64_t gainLen, const GainCurve& c) {
+    char dir[768];
+    std::snprintf(dir, sizeof dir,
         "   <Container:Directory>\n"
         "    <rdf:Seq>\n"
         "     <rdf:li rdf:parseType=\"Resource\">\n"
@@ -229,11 +230,24 @@ std::string primary_xmp(uint64_t primaryLen, uint64_t gainLen) {
         " Item:Semantic=\"GainMap\" Item:Length=\"%010llu\"/>\n"
         "     </rdf:li>\n"
         "    </rdf:Seq>\n"
-        "   </Container:Directory>\n"
-        "  </rdf:Description>\n"
-        "%s",
-        kXmpOpen, (unsigned long long)primaryLen, (unsigned long long)gainLen, kXmpClose);
-    return std::string(b);
+        "   </Container:Directory>\n",
+        (unsigned long long)primaryLen, (unsigned long long)gainLen);
+    // **The values stay off the primary.** 1.7.0 shipped with `hdrgm` only on
+    // the map, and that is the only shape this phone's gallery reads. The
+    // "spec" form (values on the primary + an ISO 21496-1 box) opened as a
+    // plain SDR picture there -- measured 2026-11-25 against a 1.7.0-era export
+    // that does show its gain map. The ISO writer below is kept; nothing calls
+    // it until a device shows that it reads it.
+    (void)c;
+    return std::string(kXmpOpen) +
+        "  <rdf:Description rdf:about=\"\"\n"
+        "    xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\"\n"
+        "    xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
+        "    xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
+        "    hdrgm:Version=\"1.0\">\n" +
+        dir +
+        "  </rdf:Description>\n" +
+        kXmpClose;
 }
 
 // The map's own packet: every field, explicitly. A reader's default for an
@@ -253,6 +267,92 @@ std::string gain_xmp(const GainCurve& c) {
         "    hdrgm:HDRCapacityMax=\"" + h + "\"\n"
         "    hdrgm:BaseRenditionIsHDR=\"False\"/>\n" +
         kXmpClose;
+}
+
+// ---- ISO/IEC 21496-1 ------------------------------------------------------
+//
+// The same numbers as `hdrgm`, in the box Android 15+, Chrome and the
+// reference codec read first. The layout is libultrahdr's
+// `uhdr_gainmap_metadata_frac::encodeGainmapMetadata`, big-endian:
+//
+//   u16 minimum_version, u16 writer_version,
+//   u8  flags (bit 7 = three channels, bit 6 = gains in the base's space),
+//   u32 base_headroom N / D, u32 alternate_headroom N / D,
+//   per channel: s32 min N, u32 min D, s32 max N, u32 max D,
+//                u32 gamma N / D, s32 offset_sdr N / D, s32 offset_hdr N / D.
+//
+// **The headrooms are log2, and so are the gains** -- the reference writes 0
+// for an SDR base and log2(6) for a 6x alternate, and `GainCurve` already
+// carries exactly that, so nothing is converted here.
+//
+// The primary gets a version-only block and the map gets the values: that is
+// the layout the reference encoder produces, and a reader that knows the
+// standard stops at the primary only to learn that there is metadata to find.
+constexpr uint32_t kIsoDen = 1u << 20;   // 2^-20 of a stop, finer than a code
+
+std::vector<uint8_t> iso_payload(const GainCurve& c, bool versionOnly) {
+    std::vector<uint8_t> p;
+    put16(p, 0);          // minimum version
+    put16(p, 0);          // writer version
+    if (versionOnly) return p;
+    p.push_back(0x40);    // one channel, gains in the base image's colour space
+    put32(p, 0); put32(p, 1);                                    // base: log2 1 = 0
+    put32(p, uint32_t(std::lround(std::max(0.0, c.log2Headroom) * kIsoDen)));
+    put32(p, kIsoDen);
+    const int32_t mn = int32_t(std::lround(c.gainMin * kIsoDen));
+    const int32_t mx = int32_t(std::lround(c.log2Headroom * kIsoDen));
+    put32(p, uint32_t(mn)); put32(p, kIsoDen);
+    put32(p, uint32_t(mx)); put32(p, kIsoDen);
+    put32(p, 1); put32(p, 1);                                    // gamma 1
+    put32(p, 0); put32(p, 1);                                    // OffsetSDR 0
+    put32(p, 0); put32(p, 1);                                    // OffsetHDR 0
+    return p;
+}
+
+std::vector<uint8_t> iso_segment(const std::vector<uint8_t>& payload) {
+    static const char kNs[] = "urn:iso:std:iso:ts:21496:-1";
+    std::vector<uint8_t> body(kNs, kNs + sizeof(kNs) - 1);
+    body.push_back(0);    // the name space is NUL-terminated inside the segment
+    body.insert(body.end(), payload.begin(), payload.end());
+    return app_segment(0xE2, body);
+}
+
+// ---- declaring once -------------------------------------------------------
+//
+// Both writers insert the declaration into a JPEG they were handed. If that
+// image already carries one -- every export of ours before this one put
+// `hdrgm` on the map, and re-wrapping an Ultra HDR file is something a batch
+// export does -- the result has two XMP packets, two MPFs and a stale
+// Container, and every reader takes the first. So the prefix is rebuilt
+// without them; Exif and ICC stay.
+bool is_declaration(const uint8_t* body, size_t n) {
+    static const char kXmp[] = "http://ns.adobe.com/xap/1.0/";
+    static const char kIso[] = "urn:iso:std:iso:ts:21496:-1";
+    if (n >= sizeof(kXmp) - 1 && std::memcmp(body, kXmp, sizeof(kXmp) - 1) == 0) return true;
+    if (n >= 4 && body[0] == 'M' && body[1] == 'P' && body[2] == 'F' && body[3] == 0) return true;
+    if (n >= sizeof(kIso) - 1 && std::memcmp(body, kIso, sizeof(kIso) - 1) == 0) return true;
+    return false;
+}
+
+// `j[0, at)` with the declaration segments removed.
+std::vector<uint8_t> header_without_declaration(const std::vector<uint8_t>& j, size_t at,
+                                               std::string& why) {
+    std::vector<uint8_t> out;
+    out.reserve(at);
+    out.push_back(0xFF);
+    out.push_back(0xD8);
+    size_t p = 2;
+    while (p < at) {
+        if (p + 4 > j.size() || j[p] != 0xFF) { why = "marker expected"; return {}; }
+        const uint8_t m = j[p + 1];
+        if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { p += 2; continue; }
+        const size_t len = (size_t(j[p + 2]) << 8) | j[p + 3];
+        if (len < 2 || p + 2 + len > j.size()) { why = "bad segment length"; return {}; }
+        const bool drop = (m >= 0xE0 && m <= 0xEF) && is_declaration(j.data() + p + 4, len - 2);
+        if (!drop) out.insert(out.end(), j.begin() + long(p), j.begin() + long(p + 2 + len));
+        p += 2 + len;
+    }
+    return out;
 }
 
 // CIPA DC-007's MPF: two images, the second one the map. `offset` counts from
@@ -737,28 +837,36 @@ bool wrap(const std::vector<uint8_t>& primary, const std::vector<uint8_t>& gain,
     size_t gainAt = 0;
     if (!insert_point(gain, gainAt, why)) { why = "the map: " + why; return false; }
 
-    // The map's own declaration first: it depends on nothing.
-    std::vector<uint8_t> gainXmp = xmp_segment(gain_xmp(curve));
-    if (gainXmp.size() + gain.size() > 0xFFFFFFF0ull) { why = "the map is too large"; return false; }
-    std::vector<uint8_t> gainFile = gain;
-    gainFile.insert(gainFile.begin() + long(gainAt), gainXmp.begin(), gainXmp.end());
+    std::vector<uint8_t> prefix = header_without_declaration(primary, at, why);
+    if (prefix.empty()) return false;
+    std::vector<uint8_t> gainPrefix = header_without_declaration(gain, gainAt, why);
+    if (gainPrefix.empty()) { why = "the map: " + why; return false; }
 
-    // Then the primary's, whose directory names both lengths. The placeholder
-    // and the answer are the same width, so the packet keeps its size.
-    std::vector<uint8_t> xmp = xmp_segment(primary_xmp(0, gainFile.size()));
-    const size_t primaryLen = primary.size() + xmp.size() + kMpfBytes;
-    xmp = xmp_segment(primary_xmp(primaryLen, gainFile.size()));
+    // The map: its own packet, every field explicit.
+    const std::vector<uint8_t> gainXmp = xmp_segment(gain_xmp(curve));
+    std::vector<uint8_t> gainFile;
+    gainFile.reserve(gainPrefix.size() + gainXmp.size() + (gain.size() - gainAt));
+    gainFile.insert(gainFile.end(), gainPrefix.begin(), gainPrefix.end());
+    gainFile.insert(gainFile.end(), gainXmp.begin(), gainXmp.end());
+    gainFile.insert(gainFile.end(), gain.begin() + long(gainAt), gain.end());
 
-    // The map begins right after the assembled primary; its offset is counted
-    // from the MP Endian field, which sits 8 bytes into the MPF segment.
-    const size_t tiffStart = at + xmp.size() + 8;
+    // The primary's packet names both lengths. The placeholder and the answer
+    // are the same width, so the packet keeps its size between the two passes.
+    std::vector<uint8_t> xmp = xmp_segment(primary_xmp(0, gainFile.size(), curve));
+    const size_t removed = at - prefix.size();
+    const size_t primaryLen = primary.size() - removed + xmp.size() + kMpfBytes;
+    xmp = xmp_segment(primary_xmp(primaryLen, gainFile.size(), curve));
+
+    // The map begins right after the assembled primary; its offset counts from
+    // the MP Endian field, which sits 8 bytes into the MPF segment.
+    const size_t tiffStart = prefix.size() + xmp.size() + 8;
     const size_t mapOffset = primaryLen - tiffStart;
     if (mapOffset > 0xFFFFFFFFull) { why = "the primary is too large to address"; return false; }
     std::vector<uint8_t> mpf = mpf_segment(uint32_t(gainFile.size()), uint32_t(mapOffset));
     if (mpf.size() != kMpfBytes) { why = "the MPF is not the size it was counted as"; return false; }
 
     out.reserve(primaryLen + gainFile.size());
-    out.insert(out.end(), primary.begin(), primary.begin() + long(at));
+    out.insert(out.end(), prefix.begin(), prefix.end());
     out.insert(out.end(), xmp.begin(), xmp.end());
     out.insert(out.end(), mpf.begin(), mpf.end());
     out.insert(out.end(), primary.begin() + long(at), primary.end());
@@ -797,23 +905,30 @@ bool assemble_files(const char* primaryPath, const std::vector<uint8_t>& gain,
     const long long primarySize = static_cast<long long>(std::ftell(in));
     if (primarySize <= 0) { std::fclose(in); why = "the primary is empty"; return false; }
 
+    std::vector<uint8_t> prefix = header_without_declaration(headVec, at, why);
+    if (prefix.empty()) { std::fclose(in); why = "the primary: " + why; return false; }
+    const size_t removed = at - prefix.size();
+
     size_t gainAt = 0;
     if (!insert_point(gain, gainAt, why)) {
         std::fclose(in);
         why = "the map: " + why;
         return false;
     }
-    std::vector<uint8_t> gainXmp = xmp_segment(gain_xmp(curve));
+    std::vector<uint8_t> gainPrefix = header_without_declaration(gain, gainAt, why);
+    if (gainPrefix.empty()) { std::fclose(in); why = "the map: " + why; return false; }
+    const std::vector<uint8_t> gainXmp = xmp_segment(gain_xmp(curve));
     std::vector<uint8_t> gainFile;
-    gainFile.reserve(gain.size() + gainXmp.size());
-    gainFile.insert(gainFile.end(), gain.begin(), gain.begin() + long(gainAt));
+    gainFile.reserve(gainPrefix.size() + gainXmp.size() + (gain.size() - gainAt));
+    gainFile.insert(gainFile.end(), gainPrefix.begin(), gainPrefix.end());
     gainFile.insert(gainFile.end(), gainXmp.begin(), gainXmp.end());
     gainFile.insert(gainFile.end(), gain.begin() + long(gainAt), gain.end());
 
-    std::vector<uint8_t> xmp = xmp_segment(primary_xmp(0, gainFile.size()));
-    const size_t primaryLen = size_t(primarySize) + xmp.size() + kMpfBytes;
-    xmp = xmp_segment(primary_xmp(primaryLen, gainFile.size()));
-    const size_t tiffStart = at + xmp.size() + 8;
+    std::vector<uint8_t> xmp = xmp_segment(primary_xmp(0, gainFile.size(), curve));
+    const size_t primaryLen = size_t(primarySize - static_cast<long long>(removed))
+                            + xmp.size() + kMpfBytes;
+    xmp = xmp_segment(primary_xmp(primaryLen, gainFile.size(), curve));
+    const size_t tiffStart = prefix.size() + xmp.size() + 8;
     const size_t mapOffset = primaryLen - tiffStart;
     if (mapOffset > 0xFFFFFFFFull) {
         std::fclose(in);
@@ -830,7 +945,7 @@ bool assemble_files(const char* primaryPath, const std::vector<uint8_t>& gain,
     std::FILE* out = std::fopen(outPath, "wb");
     if (!out) { std::fclose(in); why = "the file could not be written"; return false; }
     bool ok = true;
-    if (at && std::fwrite(headVec.data(), 1, at, out) != at) ok = false;
+    if (!prefix.empty() && std::fwrite(prefix.data(), 1, prefix.size(), out) != prefix.size()) ok = false;
     if (ok && !xmp.empty() && std::fwrite(xmp.data(), 1, xmp.size(), out) != xmp.size()) ok = false;
     if (ok && !mpf.empty() && std::fwrite(mpf.data(), 1, mpf.size(), out) != mpf.size()) ok = false;
     if (ok && std::fseek(in, long(at), SEEK_SET) != 0) ok = false;

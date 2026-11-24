@@ -2722,7 +2722,14 @@ static int run(int argc, char **argv) {
                 std::fprintf(stderr, "[grain] laid %zu floats\n", held_bank.size());
                 if (!cached.empty() && tilecache::save(cached, held_bank, held_levels)) {
                     std::printf("grain: tiles cached to %s\n", cached.c_str());
-                    tilecache::trim(tile_dir, 3);
+                    // **Six banks, not three.** One bank is 13.5 MB of film
+                    // grain that takes about sixteen seconds to lay, so a user
+                    // who cycles between five favourites used to pay it again
+                    // every time the fourth one came round. Six is 81 MB of
+                    // cache against three rebuilds a minute, and this lives in
+                    // `cacheDir`, which the system may take back whenever it
+                    // likes -- losing it costs one rebuild, never a pixel.
+                    tilecache::trim(tile_dir, 6);
                 }
                 held_path = grain_records_path;
             }
@@ -3872,6 +3879,53 @@ extern "C" int fh_push_stops(const char *resources, const char *stock, float *ou
 }
 
 extern "C" void fh_cancel(void) { g_cancelled.store(true); }
+
+// **Laying the grain bank before anyone needs it.**
+//
+// This is the sixteen-second job behind the first render with the film-grain
+// model on. It depends on nothing but its three arguments -- the population, the
+// cache directory and a core budget -- so it may run on its own thread beside a
+// render instead of waiting for the host's turn: no `g_` option, no Halide state,
+// no session. The bank is a pure function of the records file, which is why the
+// cache key is its size.
+//
+// Returns 0 when the bank is on disk and loadable, 1 when it was already there,
+// 2 when something is missing.
+extern "C" int fh_prewarm_grain(const char *records_path, const char *table_cache_dir, int threads) {
+    if (!records_path || !*records_path || !table_cache_dir || !*table_cache_dir) return 2;
+    std::vector<grain::Record> records;
+    bool monochrome = false;
+    int mark_shape = 0, samples = 0;
+    std::string tag;
+    if (!grain::read_records_text(records_path, records, monochrome, mark_shape, samples, tag))
+        return 2;
+    if (mark_shape != grain::kMarkShape || samples != grain::kTableSamples) return 2;
+    struct stat records_stat {};
+    const long stamp = stat(records_path, &records_stat) == 0 ? long(records_stat.st_size) : 0L;
+    const std::string tile_dir = std::string(table_cache_dir) + "/tiles";
+    ::mkdir(tile_dir.c_str(), 0700);
+    const std::string path = tilecache::path_for(tile_dir, tag, stamp);
+    std::vector<float> bank;
+    std::vector<grain::TileLevel> levels[3];
+    if (tilecache::load(path, bank, levels)) return 1;
+    grain::thread_limit().store(threads);
+    bank = grain::build_tiles(records, monochrome, levels);
+    grain::thread_limit().store(0);
+    if (bank.size() != tilecache::kBank) return 2;
+    // Written aside and renamed: a render in another thread must never read a
+    // half-written bank (`load` would reject it, but only after a 13 MB read).
+    const std::string part = path + ".part";
+    if (!tilecache::save(part, bank, levels)) {
+        std::remove(part.c_str());
+        return 2;
+    }
+    if (std::rename(part.c_str(), path.c_str()) != 0) {
+        std::remove(part.c_str());
+        return 2;
+    }
+    tilecache::trim(tile_dir, 6);
+    return 0;
+}
 
 /**
  * Every option back to the engine's own default, before one call.

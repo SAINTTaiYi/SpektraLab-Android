@@ -17,6 +17,19 @@ if [ -f "$ROOT/tools/i18n/en.tsv" ]; then
     cp "$ROOT/tools/i18n/en.tsv" "$ROOT/tools/i18n/phrases.tsv" "$ROOT/app/src/main/assets/i18n/"
 fi
 cp -a "$ROOT/app/src/main/res/." "$STAGE/res/"
+# **The asset trees carry their own identity.** Both of them used to be keyed
+# on `versionCode`, so every release -- including the ones that only touched
+# Java -- re-copied 48 MB of fotufilm resources and 30 MB of engine resources
+# into `filesDir` on the next launch. Hashing the tree here means an upgrade
+# that did not change a single asset does not copy a single byte, and one that
+# did (a shader, a paper bin) still refreshes exactly what moved.
+for T in resources fotufilm; do
+    D="$ROOT/app/src/main/assets/$T"
+    [ -d "$D" ] || continue
+    ( cd "$D" && find . -type f ! -name assets.id -print0 | sort -z \
+        | xargs -0 sha256sum | sha256sum | cut -c1-16 > assets.id )
+    echo "assets.id $T = $(cat "$D/assets.id")"
+done
 cp -a "$ROOT/app/src/main/assets/." "$STAGE/assets/"
 cd "$STAGE"
 aapt package -f -m -M AndroidManifest.xml -S res -A assets -I "$SDK/platforms/android-36/android.jar" -F "$OUT" >/dev/null

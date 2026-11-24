@@ -1297,3 +1297,30 @@ TIFF 线性 / DNG / 实况照片只有全尺寸；TIFF 16位没有实时档。	T
 需要 Super 35 / 16mm / Super 8 / 4×5 / Instax 的片门（135 与 120 的片边用上面的「片边」开关画）	Needs a Super 35 / 16mm / Super 8 / 4x5 / Instax gate (135 and 120 film edges are drawn by the Rebate switch above)
 需要负片，且片门是 Super 35 / 16mm / Super 8 / 4×5 / Instax	Needs a negative whose gate is Super 35 / 16mm / Super 8 / 4x5 / Instax
 需要 Super 35 / 16mm / Super 8 / 4×5 / Instax 的片门（一次成像没有乳剂边）	Needs a Super 35 / 16mm / Super 8 / 4x5 / Instax gate (instant film has no unexposed edge)
+显影耗尽 亮部先压暗	Developer depletion · highs first
+镜头去卷积 / DECONVOLUTION	Lens deconvolution
+模糊半径	Blur radius
+把镜头衍射与低通滤镜造成的模糊算回（Richardson-Lucy）。它恢复被抹掉的细节，不是给边缘加光晕。只对第一引擎的 RAW 生效；改一次要重新解码一次	Undo the blur that diffraction and the low-pass filter put in (Richardson-Lucy). It recovers detail that was smeared away instead of adding a halo to edges. First engine and RAW only; each change decodes the file again
+镜头模糊的宽度（像素）。0 = 从这张照片本身的马赛克测出来（实测 Z50 NEF 约 0.88）	Width of the lens blur in pixels. 0 = measured from this photo's own mosaic (about 0.88 on the Z50 NEF we tested)
+fotufilm 的解码在另一条链上，没有镜头去卷积	fotufilm decodes on another chain and has no lens deconvolution
+镜头去卷积在解码那一步 —— JPEG 里已经没有可恢复的传感器数据	Lens deconvolution happens at decode time — a JPEG has no sensor data left to recover
+强度	Strength
+降噪 / DENOISE	Denoise
+小波降噪（vkdt 的 a-trous）。1.0 是默认：噪点去掉约三分之一，干净片也会抹掉约 3 级（/255）—— 只在噪点明显时用；2.0 以上是糊。只对第一引擎 RAW 生效	Wavelet denoise (vkdt's à-trous). 1.0 is its default: about a third of the visible noise goes, and a clean frame loses about 3 levels (/255) — so use it only when there is noise to remove; past 2.0 it reads as a blur. First engine and RAW only
+fotufilm 的解码在另一条链上，没有这一步降噪	fotufilm decodes on another chain and has no denoise stage
+降噪在解码那一步 —— 只对第一引擎的 RAW 生效	Denoise happens at decode time — first engine and RAW only
+胶片颗粒模型（真胶片颗粒，首次几秒，会先在后台备好）	Film grain model (real grain; a few seconds the first time, laid in the background)
+颗粒库已备好 · 下一次上颗粒不用等	Grain bank ready · no wait next time
+正在备好颗粒库 …	Laying the grain bank …
+（约十秒，可以继续操作）	 (about ten seconds; you can keep working)
+颗粒库已在缓存 · 	Grain bank already cached · 
+正在备好颗粒库 · 	Laying the grain bank · 
+颗粒库没备好：	The grain bank could not be laid: 
+颗粒库已备好 · 	Grain bank ready · 
+没有 records 文件	no records file
+颗粒库：这一帧不是 fotufilm 胶片	Grain bank: this frame is not a fotufilm stock
+颗粒库：找不到这支胶片	Grain bank: stock not found
+颗粒库：已备好（本机缓存）· 拨开关就是一次普通渲染，没有可等的准备	Grain bank: already laid (cached here) · the switch is just a normal render, nothing to wait for
+颗粒库：还没备 · 拨上面的开关会先铺，约十秒	Grain bank: not laid yet · the switch lays it first, about ten seconds
+颗粒库：正在铺 · 	Grain bank: laying · 
+颗粒库本来就在缓存里 · 这次只花了一次普通渲染	The grain bank was already cached · this tap cost one normal render

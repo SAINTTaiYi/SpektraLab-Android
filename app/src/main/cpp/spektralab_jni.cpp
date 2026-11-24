@@ -2025,7 +2025,8 @@ static bool spit_file(const std::string& path, const std::vector<uint8_t>& bytes
 // back, falls back to the plain JPEG -- a file that opens is better than an
 // error, and the reply says which one was written.
 JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
-                                     jstring path, jint quality, jint stripRows, jstring tier) {
+                                     jstring path, jint quality, jint stripRows, jstring tier,
+                                     jboolean perPixel, jfloat gainFloor) {
     spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
     if (!session) { throw_runtime(env, "session is null"); return nullptr; }
     const char* p = env->GetStringUTFChars(path, nullptr);
@@ -2037,6 +2038,12 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
     const std::string progPath = outPath + ".prog";
     std::remove(progPath.c_str());
     prog_line(progPath, "begin (ultra hdr)");
+    // **Per-pixel map: the rendition before the clamp.** A one-dimensional curve
+    // can only describe a medium; the headroom a slide's HDR scan lifts lives in
+    // the values above 1.0, and `materialise` writes those as 65535. Ask for them
+    // before the render; the copy below bands them out afterwards.
+    const bool per_pixel = perPixel && gainFloor >= 0.0f;
+    if (per_pixel) spk_keep_float_result(session, 1);
     const auto t0 = std::chrono::steady_clock::now();
     std::string tier_cstr = "full";
     if (tier) {
@@ -2109,8 +2116,99 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
 
     const std::string basePath = outPath + ".sdr";
     std::vector<uint8_t> gainJpeg;
+    // **The per-pixel map.** Each pixel's gain is how far the rendition went past
+    // the file: `g = max(0, log2(max(r,g,b)))`, one value for all three channels,
+    // so the lift can never tint anything. The floor (the viewing condition) is
+    // the map's minimum, exactly as it is on the curve path.
+    if (per_pixel) {
+        const double lo = double(gainFloor);
+        // **The curve is the HDR.** A print on paper never exceeds its own
+        // white: `max(r,g,b) <= 1` on every pixel, so a per-pixel term alone is
+        // identically zero and the file carried a gain map of nothing
+        // (`per-pixel map: floor 0.000  peak 0.000` -- the 1.7.5l build).
+        // What actually lifts a paper print is its own shoulder, which is the
+        // very curve the screen draws with. So the map is `gain_row_local`'s
+        // codes, the same function `nativeHdrPreview` runs, and only what the
+        // rendition went past 1.0 is added on top (a slide's HDR scan is the
+        // one medium that has any).
+        const uint16_t* px16 = reinterpret_cast<const uint16_t*>(result.rgba16);
+        const uint32_t stp16 = result.row_stride_px ? result.row_stride_px : result.width;
+        std::vector<uint8_t> map(size_t(w) * size_t(h), 0);
+        double spanCurve = 0.0, extra = 0.0;
+        bool readOk = true;
+        if (haveCurve && px16) {
+            spanCurve = curve.log2Headroom - curve.gainMin;
+            spk_uhdr::LocalTone tone;
+            const bool haveTone = spk_uhdr::build_local_tone(px16, stp16, w, h, 2.0, tone);
+            std::vector<uint8_t> rgb8(size_t(w) * 3);
+            for (int y = 0; y < h; ++y) {
+                const uint16_t* row = px16 + size_t(y) * stp16 * 4;
+                for (int x = 0; x < w; ++x) {
+                    rgb8[size_t(x) * 3 + 0] = uint8_t(row[size_t(x) * 4 + 0] >> 8);
+                    rgb8[size_t(x) * 3 + 1] = uint8_t(row[size_t(x) * 4 + 1] >> 8);
+                    rgb8[size_t(x) * 3 + 2] = uint8_t(row[size_t(x) * 4 + 2] >> 8);
+                }
+                spk_uhdr::gain_row_local(curve, rgb8.data(), uint32_t(w), tone,
+                                         uint32_t(y), &map[size_t(y) * size_t(w)]);
+            }
+            (void)haveTone;
+        }
+        {
+            std::vector<float> band(size_t(w) * 256 * 3);
+            for (int y = 0; y < h && readOk; y += 256) {
+                const int n = std::min(256, h - y);
+                if (spk_copy_float_range(session, band.data(), uint32_t(y), uint32_t(n)) != SPK_OK) {
+                    readOk = false;
+                    prog_line(progPath, "float band %d failed: %s", y,
+                              spk_last_error(nullptr) ? spk_last_error(nullptr) : "?");
+                    break;
+                }
+                for (int i = 0; i < n * w; ++i) {
+                    const float* q = &band[size_t(i) * 3];
+                    const double m = std::max({double(q[0]), double(q[1]), double(q[2])});
+                    if (m > 1.0) extra = std::max(extra, std::log2(m));
+                }
+            }
+        }
+        if (readOk && (haveCurve || extra > 0.0)) {
+            const double hi = lo + spanCurve + extra;
+            if (extra > 0.0) {
+                std::vector<uint8_t> wider(size_t(w) * size_t(h), 0);
+                std::vector<float> band(size_t(w) * 256 * 3);
+                for (int y = 0; y < h && readOk; y += 256) {
+                    const int n = std::min(256, h - y);
+                    if (spk_copy_float_range(session, band.data(), uint32_t(y), uint32_t(n)) != SPK_OK) {
+                        readOk = false;
+                        break;
+                    }
+                    for (int i = 0; i < n * w; ++i) {
+                        const float* q = &band[size_t(i) * 3];
+                        const double m = std::max({double(q[0]), double(q[1]), double(q[2])});
+                        const double e = m > 1.0 ? std::log2(m) : 0.0;
+                        const double g = lo + spanCurve * (double(map[size_t(y) * size_t(w) + size_t(i)]) / 255.0) + e;
+                        const double t = hi > lo ? (g - lo) / (hi - lo) : 0.0;
+                        wider[size_t(y) * size_t(w) + size_t(i)] =
+                                uint8_t(std::clamp(t, 0.0, 1.0) * 255.0 + 0.5);
+                    }
+                }
+                map.swap(wider);
+            }
+            curve = spk_uhdr::GainCurve{};
+            curve.gainMin = lo;
+            curve.log2Headroom = hi;
+            curve.headroom = std::pow(2.0, hi);
+            haveCurve = spk_uhdr::encode_gray_jpeg(map.data(), w, h, 92, gainJpeg);
+            prog_line(progPath, "per-pixel map: floor %.3f  curve %.3f  above-1 %.3f  peak %.3f (%zu bytes)",
+                      lo, spanCurve, extra, hi, gainJpeg.size());
+        } else {
+            haveCurve = false;
+            prog_line(progPath, "per-pixel map: nothing to encode (curve %.3f, above-1 %.3f)",
+                      spanCurve, extra);
+        }
+        spk_keep_float_result(session, 0);
+    }
     const bool wrote = write_jpeg_file(basePath.c_str(), result, int(quality), g_export_exif,
-                                       haveCurve ? &curve : nullptr, &gainJpeg);
+                                       (haveCurve && !per_pixel) ? &curve : nullptr, &gainJpeg);
     spk_result_free(&result);
     if (!wrote) {
         std::remove(basePath.c_str());
@@ -2288,7 +2386,7 @@ JNI(jfloatArray, nativeGainCurve)(JNIEnv* env, jclass, jlong sessionHandle, jflo
 // (`ANDROID_BITMAP_FORMAT_RGBA_F16` = 9). Returns 1 on success, a negative
 // number naming the step that refused -- never throws into the UI thread.
 JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
-                            jfloatArray curveArr, jfloat weight) {
+                            jfloatArray curveArr, jfloat weight, jfloatArray statsOut) {
     if (!src || !dst || !curveArr) return -1;
     if (env->GetArrayLength(curveArr) != spk_uhdr::GainCurve::N + 2) return -2;
     AndroidBitmapInfo si{}, di{};
@@ -2324,6 +2422,18 @@ JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
     std::vector<uint8_t> codes;
     const bool haveCodes = spk_uhdr::gain_codes_rgba8(
         curve, static_cast<const uint8_t*>(sp), si.stride, si.width, si.height, 2.0, codes);
+    // **What the copy is worth, in one number.** A gain map that only holds the
+    // medium's curve can still come back flat (a paper with no shoulder in this
+    // session); a flat copy and a broken one look exactly alike on the glass.
+    double maxLift = 1.0;
+    if (haveCodes) {
+        const double span = curve.log2Headroom - curve.gainMin;
+        for (size_t i = 0; i < codes.size(); ++i) {
+            const double g = curve.gainMin + span * (double(codes[i]) / 255.0);
+            const double l = std::exp2(g * double(wt));
+            if (l > maxLift) maxLift = l;
+        }
+    }
     for (uint32_t y = 0; y < si.height; ++y) {
         const uint8_t* srow = static_cast<const uint8_t*>(sp) + size_t(y) * si.stride;
         uint16_t* drow = reinterpret_cast<uint16_t*>(
@@ -2336,6 +2446,10 @@ JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
     }
     AndroidBitmap_unlockPixels(env, dst);
     AndroidBitmap_unlockPixels(env, src);
+    if (statsOut && env->GetArrayLength(statsOut) >= 1) {
+        jfloat v = jfloat(maxLift);
+        env->SetFloatArrayRegion(statsOut, 0, 1, &v);
+    }
     return 1;
 }
 
