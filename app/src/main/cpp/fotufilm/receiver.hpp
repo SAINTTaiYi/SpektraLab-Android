@@ -103,7 +103,8 @@ inline V3 d65_white_xyz() {
 
 /// SpectralGrid.toLinearDisplayP3(reflectance:under:) -- Bradford chromatic adaptation carries
 /// the lamp's white to D65 in cone-response space, keeping the dyes' metamerism.
-inline V3 to_linear_display_p3(const spectral::Spd &reflectance, const spectral::Spd &illuminant) {
+inline V3 to_linear_display_p3(const spectral::Spd &reflectance, const spectral::Spd &illuminant,
+                               const V3 *adapted_white = nullptr) {
     static const V3 target = bradford_lms(d65_white_xyz());
     static const V3 p3_white = d65_display_p3_white();
     std::array<float, spectral_grid::kCount> reflected{};
@@ -111,14 +112,18 @@ inline V3 to_linear_display_p3(const spectral::Spd &reflectance, const spectral:
         reflected[size_t(i)] = illuminant[size_t(i)] * reflectance[size_t(i)];
     }
     V3 reflected_xyz = xyz_of(reflected.data());
-    V3 white_xyz = xyz_of(illuminant.data());
-    // Both are divided by the *white's* Y, not the reflection's: the step is a chromatic
+    // **The white the viewer has adapted to when that is not the light itself** (#354: a colour
+    // release print is judged against its LAD grey). Only its chromaticity is used; luminance
+    // stays relative to the light. Nil keeps the bare lamp.
+    V3 white_xyz = adapted_white ? *adapted_white : xyz_of(illuminant.data());
+    // The reflection is divided by the *light's* Y, not its own: the step is a chromatic
     // adaptation, so absolute reflectance must survive it. Dividing the reflection by its own
     // Y would renormalize every cell to unit luminance and scale each density by its own
     // reflectance -- one scalar per grid cell, exactly what an 80x error looks like.
-    const float wy = std::max(white_xyz[1], 1e-12f);
+    const float wy = std::max(xyz_of(illuminant.data())[1], 1e-12f);
     for (float &v : reflected_xyz) v /= wy;
-    for (float &v : white_xyz) v /= wy;
+    const float adapted_y = std::max(white_xyz[1], 1e-12f);
+    for (float &v : white_xyz) v /= adapted_y;
     const V3 source = bradford_lms(white_xyz);
     const V3 reflected_lms = bradford_lms(reflected_xyz);
     const V3 adapted = {reflected_lms[0] * target[0] / std::max(source[0], 1e-12f),
@@ -133,14 +138,15 @@ inline V3 to_linear_display_p3(const spectral::Spd &reflectance, const spectral:
 /// through the observer.
 inline V3 transmission_rgb(const V3 &density,
                           const std::array<std::vector<float>, 3> &dyes,
-                          const spectral::Spd &illuminant) {
+                          const spectral::Spd &illuminant,
+                          const V3 *adapted_white = nullptr) {
     spectral::Spd spectrum{};
     for (int i = 0; i < spectral_grid::kCount; ++i) {
         const float d = density[0] * dyes[0][size_t(i)] + density[1] * dyes[1][size_t(i)]
                       + density[2] * dyes[2][size_t(i)];
         spectrum[size_t(i)] = std::pow(10.0f, -d);
     }
-    return to_linear_display_p3(spectrum, illuminant);
+    return to_linear_display_p3(spectrum, illuminant, adapted_white);
 }
 
 /// Densitometry.PrintDyeUnmix: the sheet's own dye amounts behind a Status A reading.

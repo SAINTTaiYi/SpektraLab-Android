@@ -56,6 +56,7 @@
 
 #include "rebate/rebate.hpp"
 #include "print_frame.hpp"
+#include "rebate/imprint_raster.hpp"
 
 namespace {
 
@@ -5382,10 +5383,61 @@ static int run(int argc, char **argv) {
             }
             print_frame::Layout pl;
             std::string pf_error;
+            // **The canvas is the strip; the picture keeps its own pixels.**
+            // `layout` measures `px_per_mm` as picture_width / aperture_width,
+            // so a 5456 x 3632 file cropped to the Super 35 aperture (24.92 mm)
+            // lands at 194.5 px/mm and the 35 mm strip comes out 6809 x 3689 --
+            // the picture inside is 4848 x 3632, i.e. the file's own pixels with
+            // the crop applied. That is the rebate's contract: the frame grows
+            // by the film around it, never by upsampling the photograph.
             if (print_frame::layout(pf, int(width), int(height), pl, pf_error)) {
                 std::vector<uint8_t> framed;
                 print_frame::compose(pf, pl, rgb.data(), int(width), int(height), framed);
                 rgb.swap(framed);
+                // **The compositor keeps the picture and draws the material
+                // around it; the date belongs on the picture, so it goes on
+                // after.** The bare-frame path draws the imprint through the
+                // rebate's chemical mask, which is the film's own exposure --
+                // and the print frame's canvas is the picture cropped to its
+                // gauge, so a date laid out against the *frame* landed outside
+                // the part the compositor keeps (measured: Super 8 on
+                // 3888x5184 drew 40 ops into 2752x5184 and the export came
+                // back with no date at all). Here it is laid out against the
+                // picture rectangle the compositor just produced, so it can
+                // be neither cropped nor misplaced.
+                if (!g_rebate_date.empty() && pl.photo_w > 0 && pl.photo_h > 0 && pl.px_per_mm > 0.0
+                    && pl.canvas_w > 0 && pl.canvas_h > 0 && rgb.size() >= size_t(pl.canvas_w) * pl.canvas_h * 3) {
+                    const double pxmm = pl.px_per_mm;
+                    const char* face = g_rebate_style == "dots" ? "Menlo-Bold" : "HelveticaNeue";
+                    const double h_mm = (g_rebate_style == "dots" ? 0.95 : 1.3) * g_rebate_size;
+                    const double em = h_mm * pxmm;
+                    double tw = spk::imprint::text_width(face, em, g_rebate_date, 0.0, 1.0);
+                    if (const char* rot = std::getenv("SPK_DATE_ROT")) { (void)rot; }
+                    double right = pl.photo_x + pl.photo_w - g_rebate_inset_x * pxmm - tw;
+                    // A small gauge (Super 8 is 8 mm wide) carries the same
+                    // 1.3 mm face as a 36 mm frame, so the text is a third of
+                    // the picture: keep it inside the picture and let the
+                    // right edge clip it, rather than starting it off-canvas.
+                    if (right < pl.photo_x + 0.1 * pxmm) right = pl.photo_x + 0.1 * pxmm;
+                    const double foot = pl.photo_y + pl.photo_h - g_rebate_inset_y * pxmm - em;
+                    auto cs = spk::imprint::text_outlines(face, em, g_rebate_date, 0.0, 1.0, true, 0.2);
+                    for (auto& c : cs) for (auto& q : c) { q.x += right; q.y += foot; }
+                    std::vector<uint8_t> cov(size_t(pl.canvas_w) * pl.canvas_h, 0);
+                    spk::imprint::fill(cov, pl.canvas_w, pl.canvas_h, cs, 255.0);
+                    const float gain = 0.62f;   // the LD stack's own density at ev 5.5
+                    for (size_t k = 0; k < cov.size(); ++k) {
+                        const float a = cov[k] / 255.f;
+                        if (a <= 0.f) continue;
+                        for (int c = 0; c < 3; ++c) {
+                            float v = rgb.data()[k * 3 + c] / 255.f;
+                            v += a * gain * (1.f - v);
+                            if (v > 1.f) v = 1.f;
+                            rgb.data()[k * 3 + c] = uint8_t(v * 255.f + 0.5f);
+                        }
+                    }
+                    std::printf("date: on the print frame's picture %dx%d at %d,%d\n",
+                                pl.photo_w, pl.photo_h, pl.photo_x, pl.photo_y);
+                }
                 std::printf("print-frame | %s  canvas %dx%d (%.1f x %.1f mm)  picture %dx%d at %d,%d  %.3f px/mm"
                             "  frames %d%s  gauge %s\n",
                             print_frame::kind_id(pk), pl.canvas_w, pl.canvas_h,

@@ -2241,7 +2241,12 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
     const std::string data_text = data_style ? d.text : d.data_text;
     if (date_text.empty() && data_text.empty()) return;
     const std::string fmt = L.valid ? L.format : (o.format == "135_half" ? std::string("135_half") : std::string("135"));
-    const bool is135 = fmt == "135" || fmt == "135_half";
+    // **XPan is a 135 gate.** `135_xpan` was in neither list, so the guard
+    // below (`!is135 && !is120 -> return`) dropped its date on the floor --
+    // measured 2026-12-12, the whole `[date]` group was never built for it
+    // (`SPK_DATE_TRACE` showed only the edge-print groups) and the export
+    // came back with no date at all.
+    const bool is135 = fmt == "135" || fmt == "135_half" || fmt == "135_xpan";
     // **All seven 120 gates.** 6x12 and 6x17 were in neither list, so a
     // date on those rebates was dropped on the floor by the guard below.
     const bool is120 = fmt == "120_645" || fmt == "120_6x6" || fmt == "120_6x7"
@@ -2438,7 +2443,7 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
         // whenever there was no rebate, so every portrait shot got a face
         // turned 90 degrees. `SPK_DATE_ROT=1` brings it back so the artefact can
         // be reproduced and measured against the reports.
-        const bool turned = false;
+        const bool turned = L.vertical;
         double fs = gs, ft = gt, fw = gw, fh = gh;
         if (!L.valid) {
             fs = 0.0; ft = 0.0;
@@ -2454,7 +2459,18 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
         draw(date_text, d.style, h, [&](double x, double y, double& ss, double& tt) {
             const double sf = s0 + x, tf = base - y;
             if (!turned) { ss = sf; tt = tf; }
-            else { ss = fh - tf; tt = sf; }       // picture x = across - t, y = s
+            else {
+                // Same quarter turn as the first engine's `overscan`: on a
+                // vertical layout the date is upright on the canvas, so its
+                // x travels along `across` and its y along the film.
+                // Which gate end faces the canvas's right edge: the 120 frames
+                // run the film the other way round from 135 (see the first
+                // engine's overscan).
+                const bool is_120 = L.format.rfind("120_", 0) == 0;
+                const double t_edge = is_120 ? (gt + gh) : gt;
+                ss = (gs + gw) - ((bottom ? d.inset_y : -d.inset_y) + h) + y;
+                tt = t_edge - (right ? d.inset_x : -d.inset_x) - x;
+            }
         });
     }
     if (g.ops.empty()) return;

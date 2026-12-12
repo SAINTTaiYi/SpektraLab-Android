@@ -17311,6 +17311,7 @@ public class MainActivity extends Activity {
     private String reportHead() {
         return "build=" + buildLine() + "\n"
                 + "version=" + versionLine()
+                + "raw=" + SpektraLabEngine.rawLibInfo() + "\n"
                 + "device=" + deviceLine() + "\n";
     }
 
@@ -19176,8 +19177,36 @@ public class MainActivity extends Activity {
 
     private boolean borderAroundPicture() {
         if (overscanOn) return true;
+        // **A print-frame gauge alone is not a border any more.** 1.7.8 drew
+        // one from the gate itself, which made a strip appear with the switch
+        // off; the frame now needs `overscanOn` or an explicit `pfKind`, and
+        // both are read below. The source-over-print guard for that case is
+        // `canvasIsFramed` (a framed canvas is a different shape).
         if (frameTemplate != null && !frameTemplate.isEmpty()) return true;
         return pfKind != null && !"none".equals(pfKind);
+    }
+
+    /**
+     * Is the canvas this render produced a different shape from the photograph?
+     *
+     * <p>The last line of defence against the whole 「double exposure」 family
+     * (27149's crop, SL-261126-72FE's rebate, SL-261212-AF60's print frame): a
+     * border, a frame template, or anything else that makes the canvas longer
+     * or wider than the frame itself also changes its aspect -- and a source
+     * centre-cropped to that aspect and laid back over the print is a picture
+     * on top of a different crop of itself.
+     */
+    private boolean canvasIsFramed(int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        final float frame = currentAspect();
+        if (!(frame > 0f)) return false;
+        final float canvas = (float) w / (float) h;
+        return Math.abs(canvas / frame - 1f) > 0.01f;
+    }
+
+    /** The strength mix cannot be drawn truthfully onto this canvas. */
+    private boolean strengthMixBlocked(int w, int h) {
+        return !strengthMixFits() || canvasIsFramed(w, h);
     }
 
     private void forgetStrengthPair() {
@@ -19240,8 +19269,11 @@ public class MainActivity extends Activity {
             // That export is working numbers; turning it into a picture needs a
             // display transform that only a raw decode can supply, and a JPEG
             // went through it twice and came back white (`sourcePixelsForMix`).
-            final boolean bordered = !strengthMixFits();
+            final boolean bordered = strengthMixBlocked(w, h);
             final android.graphics.Bitmap mixSrc = bordered ? null : sourceBitmapForMix(w, h, false);
+            // The file about to be written, recorded for the self-check below:
+            // `null` here means these pixels are the print itself.
+            lastExportMixed = mixSrc != null;
             if (mixSrc != null) {
                 try {
                     for (int y = 0; y < h; y += band) {
@@ -19595,6 +19627,11 @@ public class MainActivity extends Activity {
             b = decodeMutable(file.getAbsolutePath());
             if (b == null) return file;
             final int w = b.getWidth(), h = b.getHeight();
+            if (canvasIsFramed(w, h)) {
+                DebugSink.text("strength", "framed canvas " + w + "x" + h
+                        + "; the mix is skipped");
+                return file;
+            }
             final int[] src = fotuSourcePixels(w, h);
             if (src == null) return file;
             final int[] dev = new int[w * h];
@@ -19620,6 +19657,7 @@ public class MainActivity extends Activity {
         if (shown == null || shown.isRecycled()) return;
         if (strengthDev == null || strengthSrc == null) return;
         if (shown.getWidth() != strengthW || shown.getHeight() != strengthH) return;
+        if (strengthMixBlocked(shown.getWidth(), shown.getHeight())) return;
         final int[] out = new int[strengthDev.length];
         System.arraycopy(strengthDev, 0, out, 0, strengthDev.length);
         mixTowardSource(out, strengthSrc, filmStrength);
@@ -19670,7 +19708,7 @@ public class MainActivity extends Activity {
             if (compare.hasMix()) compare.clearMix();
             return;
         }
-        if (!strengthMixFits()) {
+        if (strengthMixBlocked(shown.getWidth(), shown.getHeight())) {
             // **The print and the source no longer line up** -- a border makes
             // the print bigger, a crop or a turn moves it. Laying the source
             // over it would read as a double exposure, so the overlay is not
@@ -30852,6 +30890,12 @@ public class MainActivity extends Activity {
             // laid on `pfg:<gate>`.
             overscanFormat = id;
             pfKind = "film";
+            // **Picking a frame is asking for an edge.** The 「片边」 switch is
+            // the one truth this page shows (and the one the user turns off),
+            // so it has to be lit while a print frame is laid -- otherwise the
+            // panel says 「未开启」 while the canvas has a film strip on it.
+            overscanOn = true;
+            if (overscanMark != null) overscanMark.setLit(true);
             formatIndex = at;
             filmFormatMm = EDGE_MM[at];
             final float cur = originalAspect();
@@ -33844,6 +33888,15 @@ public class MainActivity extends Activity {
         final double aspect = ca > 0 ? (double) Math.max(ca, 1f / ca) : 0.0;
         int best = 0;
         double bestError = Double.MAX_VALUE;
+        // **The automatic pick never lands on a print frame.** The seven gauges
+        // are a choice, not a default: weighing them here sent a plain 4:3
+        // import to Super 35 (`gateRatioAt` 1.3347), and `pfDraw` -- which reads
+        // the gate alone -- laid a whole film strip around a photograph whose
+        // 片边 switch was off. Reported twice on 2026-12-12 as 「没有设置片边，
+        // 它自己冒出来了」 (vivo X300 Pro) and as the double exposure of
+        // SL-261212-AF60. The nearest *carrier* is what an import may choose.
+        int bestCarrier = -1;
+        double bestCarrierError = Double.MAX_VALUE;
         for (int i = 0; i < EDGE_IDS.length; ++i) {
             // **A print frame is not a gate, and this is not a choice.**
             // `refreshEdgeFormats` runs on every import, crop and rotation, and
@@ -33867,13 +33920,37 @@ public class MainActivity extends Activity {
             edgeLabels.add(EDGE_LABELS[i]);
             edgeIds.add(EDGE_IDS[i]);
             if (error < bestError) { bestError = error; best = edgeIds.size() - 1; }
+            if (!isPrintFrameGauge(EDGE_IDS[i]) && error < bestCarrierError) {
+                bestCarrierError = error;
+                bestCarrier = edgeIds.size() - 1;
+            }
         }
         if (!edgeIds.isEmpty() && !edgeIds.contains(overscanFormat)) {
-            overscanFormat = edgeIds.get(Math.max(0, Math.min(best, edgeIds.size() - 1)));
+            final int pick = bestCarrier >= 0 ? bestCarrier : best;
+            overscanFormat = edgeIds.get(Math.max(0, Math.min(pick, edgeIds.size() - 1)));
             // The pair needs its own gate; a picture that no longer fits 37:24
             // drops it rather than asking for a render the engine will refuse.
             if (!"135_half".equals(overscanFormat)) overscanPair = false;
         }
+        // **A print frame nobody asked for is not a border.** A look saved while
+        // the PRINT FRAME row still existed (or restored from a build where the
+        // automatic pick weighed all seventeen gauges) carries `overscanFormat`
+        // on one of the seven with `pfKind=none`. That state used to draw a
+        // strip out of nowhere; here it falls back to the nearest carrier, so a
+        // frame already on screen heals on the next import / crop / restore.
+        if (!overscanOn && isPrintFrameGauge(overscanFormat)
+                && (pfKind == null || "none".equals(pfKind))) {
+            final int pick = bestCarrier >= 0 ? bestCarrier : best;
+            if (!edgeIds.isEmpty()) {
+                overscanFormat = edgeIds.get(Math.max(0, Math.min(pick, edgeIds.size() - 1)));
+            }
+            if (!"135_half".equals(overscanFormat)) overscanPair = false;
+        }
+        // **A film border needs a print-frame gauge.** The same saved look can
+        // carry `pfKind=film` with a 135 gate; the host cannot lay a film strip
+        // on the rebate's carriers, so that state draws nothing at all. Clearing
+        // it keeps the row, the switch and the canvas telling one story.
+        if ("film".equals(pfKind) && !isPrintFrameGauge(overscanFormat)) pfKind = "none";
         if (!edgeIds.contains("135_half")) overscanPair = false;
         // **No gate fits this frame.** The list is the engine's own 5 % rule, so
         // an empty list means the render will be refused -- and the format kept
@@ -34029,7 +34106,10 @@ public class MainActivity extends Activity {
         markFile("prefetch start engine=" + passEngine + (shelfEngine.isEmpty() ? " (neutral)" : "")
                 + " cards=" + pending.size()
                 + " sess=" + (session != null) + " before=" + (beforeBitmap != null));
-        prefetchThread = new Thread(() -> prefetchPass(pending, generation, passEngine), "film-prefetch");
+        prefetchThread = new Thread(() -> {
+            SpektraLabEngine.armCrashStack();
+            prefetchPass(pending, generation, passEngine);
+        }, "film-prefetch");
         // One step under normal: at MIN_PRIORITY the UI thread starves the
         // queue on a slow machine, and the shelf never fills at all.
         prefetchThread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
@@ -40439,6 +40519,22 @@ public class MainActivity extends Activity {
      * shown as if its numbers were sRGB, which desaturates it by exactly the
      * amount the wider gamut was supposed to add.
      */
+    /**
+     * The ARGB staging buffer the canvas copies each render into.
+     *
+     * <p>2048x1536 is 12.6 MB of ints, and a drag produces one every few
+     * seconds. Allocating a fresh array per render left the collector to find
+     * and clear all of them on the device with the least headroom to spare.
+     * Only the render thread touches it, and renders are serialised by
+     * `renderMutex`, so one buffer is enough.
+     */
+    private int[] renderPixelsBuf;
+
+    private int[] renderPixels(int n) {
+        if (renderPixelsBuf == null || renderPixelsBuf.length != n) renderPixelsBuf = new int[n];
+        return renderPixelsBuf;
+    }
+
     private Bitmap newFrameBitmap(int w, int h) {
         return PreviewBitmaps.frame(w, h, "Display P3".equals(previewSpace));
     }
@@ -40741,7 +40837,8 @@ public class MainActivity extends Activity {
                     // `applyLook`; without passing it here the reopen decodes
                     // as-shot while the sliders still show the saved Kelvin.
                     final float[] wbMul = wbUserMul;
-                    CrashTrail.markNow(this, "import:opening cap=" + importCapPixels);
+                    CrashTrail.markNow(this, "import:opening cap=" + importCapPixels
+                            + " raw=" + SpektraLabEngine.rawLibInfo());
                     session = wbMul != null
                             ? engine.openRawSessionTuned(filePath, params,
                                     importCapPixels, nativeSize ? 0 : IMPORT_LONG_EDGE, wbMul)
@@ -42219,6 +42316,7 @@ public class MainActivity extends Activity {
      */
     private Thread startTick(final String tag, final SpektraLabEngine.Session s) {
         final Thread t = new Thread(() -> {
+            SpektraLabEngine.armCrashStack();
             int n = 0;
             String lastStage = null;
             int sameStage = 0;
@@ -43953,7 +44051,16 @@ public class MainActivity extends Activity {
         // row gone, `pfKind` is never written by the UI; the seven gauges the
         // compositor owns (Super 35, 16 mm, Super 8, 4x5, Instax x3) must still
         // draw, so the gate itself asks for the film border.
+        // **A border is drawn only when it was asked for.** The seven gauges
+        // stay in the gate list -- they are a choice -- but the gate alone no
+        // longer draws a frame: the automatic pick used to land on one (4:3 ->
+        // Super 35) and a strip appeared with the 片边 switch off. `overscanOn`
+        // is that switch; `pfKind` is an explicit pick (it still carries the
+        // materials, which work on any gauge). Reported 2026-12-12.
+        final boolean pfAsked = overscanOn
+                || (pfKind != null && !"none".equals(pfKind));
         final boolean pfDraw = withRebate
+                && pfAsked
                 && (isPrintFrameGauge(overscanFormat)
                     || (pfKind != null && !"none".equals(pfKind)))
                 && pfAvailable(pfKindHere)
@@ -44627,6 +44734,18 @@ public class MainActivity extends Activity {
             // JPEG decodes to a float RGBA frame of sixteen bytes a pixel, and the
             // chain then needs three more planes. Saying so is better than the
             // signal 6 that used to be the only report.
+            // **A cancel the host flattened into 1 is still a cancel.** Its tile
+            // loop returns 3 when `fh_cancel` lands mid-band, but `fh_process`
+            // turns `rc != 0` into 1 on the way out -- so toggling 光学印片机
+            // (which cancels the render in flight to start the next one) ended
+            // in 「fotufilm 渲染失败（返回 1）」 (SL-261212-B43F). The host should
+            // report 3 itself; until it does, read the tile result out of its log.
+            if (rc != 3) {
+                final String tileLog = FotuFilm.lastLog();
+                if (tileLog != null && tileLog.contains("process_tile -> 3")) {
+                    throw new java.util.concurrent.CancellationException("fotufilm render cancelled");
+                }
+            }
             if (rc == 3) throw new java.util.concurrent.CancellationException("fotufilm render cancelled");
             if (rc == 4) throw new java.io.IOException("[E-1003] 内存不足：这张图对 fotufilm 链来说太大"
                     + "（整幅浮点解码要一次装下）。释放内存后可重试，原文件没有被缩小或替换");
@@ -44706,7 +44825,8 @@ public class MainActivity extends Activity {
             // **Strength first, stamp second** -- the order `exportJpegMixed`
             // uses for the first engine. A half-strength print whose watermark
             // was also mixed would be a stamp you cannot read at 40 %.
-            if (mixTowardsSource && filmStrength < 0.9995f) {
+            if (mixTowardsSource && filmStrength < 0.9995f
+                    && !canvasIsFramed(b.getWidth(), b.getHeight())) {
                 final int w = b.getWidth(), h = b.getHeight();
                 final int[] src = fotuSourcePixels(w, h);
                 if (src != null) {
@@ -45404,7 +45524,8 @@ public class MainActivity extends Activity {
         });
         final InspectorExport viewer = onDone instanceof InspectorExport ? (InspectorExport) onDone : null;
         CrashTrail.markNow(this, "export:fotu " + id + "/" + medium + " tier=" + tier);
-        final boolean mix = "jpeg".equals(format) && strengthMixActive();
+        final boolean mix = "jpeg".equals(format) && strengthMixActive()
+                && strengthMixFits();
         final boolean fullJpeg = "jpeg".equals(format) && "full".equals(tier);
         final boolean nativeJpeg = fullJpeg && !mix;
         final boolean glowRequested = "jpeg".equals(format) && glowOn && glowAmount > 0f;
@@ -46619,7 +46740,19 @@ public class MainActivity extends Activity {
             // **The picture takes the gate's shape.** The host lays the frame in
             // the gate and refuses a shape that is not the gate's (its own
             // E-1305); `applyGate` is the cut that makes it one.
-            if (on) applyGate(overscanFormat); else renderFotu();
+            if (on) {
+                applyGate(overscanFormat);
+            } else {
+                // **One switch, every border.** The print-frame gauges used to
+                // outlive the switch (`pfKind=film` drew on its own), which is
+                // the 「片边开关关不掉」 shape of bug: turning it off now takes
+                // the frame with it, and picking a gauge turns it back on.
+                if (!"none".equals(pfKind)) {
+                    pfKind = "none";
+                    refreshPfRows();
+                }
+                renderFotu();
+            }
         });
         fotuPrinterMark = new Square(this, UI_BLUE, uiToggleOff());
         toggleCell(paperCells, "光学印片机", "彩扩机", fotuPrinterMark,
@@ -46781,6 +46914,7 @@ public class MainActivity extends Activity {
         catch (Throwable ignored) { }
 
         new Thread(() -> {
+            SpektraLabEngine.armCrashStack();
             try {
                 synchronized (renderMutex) {
                 if (session == null) {
@@ -46899,7 +47033,7 @@ public class MainActivity extends Activity {
 
                 CrashTrail.markNow(MainActivity.this, "render:alloc " + w + "x" + h);
                 Bitmap bmp = newFrameBitmap(w, h);
-                int[] pixels = new int[w * h];
+                int[] pixels = renderPixels(w * h);
                 CrashTrail.markNow(MainActivity.this, "render:copy");
                 int copied = session.copyArgbRange(pixels, 0, h);
                 if (copied != w * h) {
@@ -46941,6 +47075,12 @@ public class MainActivity extends Activity {
                 }
                 session.renderEnd();
                 CrashTrail.markNow(MainActivity.this, "render:end");
+                // **Four marks for four calls.** Device reports keep ending at
+                // `render:end` with no stack: everything between it and the UI
+                // is one unmarked stretch, so a crash anywhere in it reads the
+                // same. One mark per call is what turns the next report into an
+                // answer.
+                CrashTrail.markNow(MainActivity.this, "render:progress");
                 // What the meter did to *this* frame. A render that looks dark
                 // is either the film's curve or an exposure the engine decided
                 // on, and the two are indistinguishable by eye -- one line of
@@ -46948,6 +47088,7 @@ public class MainActivity extends Activity {
                 try {
                     rememberAppliedEv(session.progressJson(), "full");
                 } catch (Throwable ignored) { }
+                CrashTrail.markNow(MainActivity.this, "render:overscan");
                 // The rebate's own numbers, next to the buffer they belong to.
                 // "the edge is wrong in the export but right in the preview" is
                 // a question only these two lines can answer.
@@ -46958,23 +47099,25 @@ public class MainActivity extends Activity {
                 // The engine's log for this render. When a frame comes back as
                 // one flat colour there is nothing else to read: it says which
                 // tier was built, how big, and what each dispatch covered.
+                CrashTrail.markNow(MainActivity.this, "render:vklog");
                 uploadVkLog();
 
                 final int fw = w, fh = h;
+                CrashTrail.markNow(MainActivity.this, "render:preview");
                 try {
                     long hsh = 1469598103934665603L;
                     for (int i = 0; i < pixels.length; i += 7) { hsh ^= pixels[i]; hsh *= 1099511628211L; }
-                    long t0 = nowMs();
-                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, bo);
+                    // **No JPEG here any more.** This block encoded the whole
+                    // frame at q85 on every full render only so the line below
+                    // could print `jpegBytes=`: `DebugSink.bytes` stores
+                    // nothing. A 12.6 MP bitmap and a ~300 KB allocation, on
+                    // the render thread, for a number in a log.
                     DebugSink.text("preview", "w=" + w + " h=" + h + " hash=" + Long.toHexString(hsh)
                             + " copy=" + copied + " first=" + Integer.toHexString(pixels[0])
-                            + " mid=" + Integer.toHexString(pixels[(h / 2) * w + w / 2])
-                            + " jpegBytes=" + bo.size());
-                    DebugSink.bytes("preview", "p.jpg", bo.toByteArray(), "image/jpeg");
-                    DebugSink.text("preview-timing", "jpeg_ms=" + (nowMs() - t0));
+                            + " mid=" + Integer.toHexString(pixels[(h / 2) * w + w / 2]));
                 } catch (Throwable ignored) {}
                 runOnUiThread(() -> {
+                    CrashTrail.mark(this, "render:ui");
                     // **The frame came back.** If the × arrived after the last
                     // node boundary the engine never saw it; calling that frame
                     // "interrupted" would put a red strip over a picture that
@@ -49846,12 +49989,54 @@ public class MainActivity extends Activity {
         final Uri uri;
         final Look look;
         final String name;
-        BatchPhoto(Frame frame) {
+        BatchPhoto(Frame frame, Look look) {
             this.frame = frame;
-            uri = frame.uri;
-            look = frame.look;
-            name = frame.name;
+            this.uri = frame.uri;
+            this.look = look;
+            this.name = frame.name;
         }
+    }
+
+    /**
+     * The look this batch frame is developed with.
+     *
+     * <p>Its own, unless it never had a film (imported before one was chosen,
+     * or restored from a session that predates it): then the canvas' film and
+     * paper are filled in and everything else stays the frame's. A `lut:` stock
+     * is not a film and is treated the same way.
+     */
+    private Look lookForBatch(Frame f, Look home) {
+        final Look own = f == null ? null : f.look;
+        final boolean ownFilm = own != null && own.filmStock != null
+                && !own.filmStock.isEmpty() && !own.filmStock.startsWith("lut:");
+        if (ownFilm) return own;
+        if (home == null || home.filmStock == null || home.filmStock.isEmpty()
+                || home.filmStock.startsWith("lut:")) return own;
+        final Look patched = copyLook(own != null ? own : home);
+        if (patched == null) return own;
+        patched.filmStock = home.filmStock;
+        // **The paper is part of the pair.** A frame that never had a film was
+        // never developed, so its paper is only the constructor's default; the
+        // canvas' film comes with the canvas' paper, the same way「预设」brings
+        // both.
+        if (home.printStock != null && !home.printStock.isEmpty()) {
+            patched.printStock = home.printStock;
+        }
+        return patched;
+    }
+
+    /** A MediaStore clip is not a photograph the batch can develop. */
+    private boolean isVideoFrame(Frame f) {
+        if (f == null || f.uri == null) return false;
+        try {
+            final String type = getContentResolver().getType(f.uri);
+            if (type != null && !type.isEmpty()) return type.startsWith("video/");
+        } catch (Throwable t) {
+            DebugSink.text("batch", "mime: " + t);
+        }
+        final String n = f.name == null ? "" : f.name.toLowerCase(java.util.Locale.US);
+        return n.endsWith(".mp4") || n.endsWith(".mov") || n.endsWith(".mkv")
+                || n.endsWith(".avi") || n.endsWith(".3gp") || n.endsWith(".webm");
     }
 
     private static final class BatchRun {
@@ -50323,9 +50508,38 @@ public class MainActivity extends Activity {
         // nothing to dismiss and nothing to re-open. The window itself stays
         // dismissible: the queue is a thread, and the status bar carries it.
         saveLookIntoFrames();
+        // **Every frame needs a film, and the one on the canvas supplies it.**
+        // A photograph imported before any film was chosen carries a look with
+        // no `filmStock`, and the batch used to fail those one at a time with
+        // 「没有选胶片」 -- six to thirty rows of it in a single run
+        // (SL-261212-539C / 6AC5 / 885A). The film the sheet is showing is the
+        // one to develop with; the frame's own framing (crop, turn, 片边, 日期)
+        // is kept.
+        final Look home = (canvasFrame != null && canvasFrame.look != null)
+                ? canvasFrame.look : captureLook();
         final java.util.ArrayList<BatchPhoto> plan = new java.util.ArrayList<>();
-        for (Frame f : picks) if (f != null) plan.add(new BatchPhoto(f));
-        if (plan.isEmpty()) return;
+        for (Frame f : picks) {
+            if (f == null) continue;
+            // **A clip is not a still.** MediaStore offers videos in the same
+            // grid, and the batch used to open one and fail it as
+            // 「没有选胶片」 (1000005569.mp4).
+            if (isVideoFrame(f)) continue;
+            final Look look = lookForBatch(f, home);
+            if (look == null || look.filmStock == null || look.filmStock.isEmpty()
+                    || look.filmStock.startsWith("lut:")) {
+                continue;
+            }
+            plan.add(new BatchPhoto(f, look));
+        }
+        if (plan.isEmpty()) {
+            // **One answer, before the queue.** The old path built a run and
+            // failed every item; with nothing to develop with there is nothing
+            // to report per photo.
+            showInAppToast(home == null || home.filmStock == null || home.filmStock.isEmpty()
+                    ? "先在胶片页选一支胶片，再批量导出"
+                    : "选中的照片没有可以套用的胶片");
+            return;
+        }
         final BatchRun run = new BatchRun(canvasOwnsSelection() ? canvasFrame : null,
                 format, tier, plan);
         beginIslandBatch(run, plan);
@@ -50862,6 +51076,16 @@ public class MainActivity extends Activity {
 
     /** The file just written does not match the canvas; the worker decides. */
     private volatile boolean exportCorruptNow = false;
+    /**
+     * Did the export that just ran actually blend the covering 胶片强度?
+     *
+     * <p>Set by {@link #exportJpegMixed} at the one place that decides, and
+     * cleared before every write. The self-check needs it because the export
+     * and the reference must be the same picture: a rebate, a print frame or a
+     * crop makes the blend refuse itself, and diluting the reference anyway
+     * condemns a correct file (SL-261212-3055).
+     */
+    private volatile boolean lastExportMixed = false;
     /** The MediaStore row the current export wrote, so a rejected file can be
      *  deleted from the `finally` block, where `outUri` is out of scope. */
     private volatile Uri lastExportOutUri = null;
@@ -52339,6 +52563,7 @@ public class MainActivity extends Activity {
                                     exportSession.setPrintFrame(null, null, 1, 3f, false, null, false);
                                 }
                             }
+                            lastExportMixed = false;
                             CrashTrail.markNow(this, "export:write " + tier + " " + format);
                             telemetryAttach(exportSession);
                             Thread wtick = startTick("export", exportSession);
@@ -52522,14 +52747,41 @@ public class MainActivity extends Activity {
                 // stretched along one axis does not. Cheap enough for every
                 // export, and the only evidence a "garbled, once, never again"
                 // report can leave behind.
+                String fileVerdict = null;
                 if (!noPixels) {
-                    // The reference is what the canvas shows. Below 100% that
-                    // is the strength composite, not the print by itself.
-                    final Bitmap refOver = strengthMixActive() ? strengthSrcBitmap() : null;
+                    // **What the file itself looks like, asked on every export.**
+                    // It used to run only when the NCC passed, so an NCC failure
+                    // left no evidence of the file at all -- and 「整幅几乎同一个
+                    // 颜色」 (a flat buffer) and 「拿错了参考」 (this file is fine)
+                    // produced the same number. Now the verdict goes into the
+                    // `export-corrupt` line, which is the only thing that reaches
+                    // me from a field device.
+                    fileVerdict = pfFramedExport ? null : inspectExportedFile(tmp.getAbsolutePath());
+                    // **The reference has to be the file the export actually
+                    // wrote.** `exportJpegMixed` skips the blend when a rebate, a
+                    // print frame or a crop leaves the two pictures out of
+                    // register (`strengthMixBlocked`) -- its own log line says
+                    // "exported at full strength". Diluting the reference anyway
+                    // compares a blend with a print: SL-261212-3055 (ref=mix 0.82,
+                    // 135_half rebate on, 1.7.8eg) read canvas NCC 0.352 on a
+                    // correct file, and its retry could not differ (`tier=full`
+                    // never borrows the canvas) -- so the file was deleted and the
+                    // user was told 「这次导出没有成功」. Ask the writer instead.
+                    final Bitmap refOver = (lastExportMixed && !pfFramedExport)
+                            ? strengthSrcBitmap() : null;
                     final String refLabel = refOver != null
                             ? String.format(java.util.Locale.US, "mix %.2f", filmStrength)
                             : "print";
-                    final double[] match = batchExportRunning
+                    // **A framed export is not the canvas.** The print-frame
+                    // compositor draws the border after the engine returns, at the
+                    // file's own millimetres per pixel, while the canvas draws its
+                    // frame through the preview path -- so the two pictures differ
+                    // by more than tone. The container check below was already
+                    // skipped for exactly this export for exactly this reason; the
+                    // NCC is the same comparison and is skipped with it. The
+                    // row-stripe measurement stays: it reads the engine's buffer,
+                    // not the canvas.
+                    final double[] match = (batchExportRunning || pfFramedExport)
                             ? new double[]{-1, -1}
                             : exportMatchesCanvas(tmp.getAbsolutePath(), lastRenderedBitmap,
                                     refOver, filmStrength);
@@ -52559,6 +52811,8 @@ public class MainActivity extends Activity {
                                     String.format(java.util.Locale.US,
                                         "canvas NCC %.3f gap %.1f rows %d at %dx%d tier=%s overscan=%s ref=%s — retrying",
                                         ncc, meanGap, stripes, w, h, tier, overscanOn, refLabel)
+                                        + (fileVerdict != null ? "\nfile: " + fileVerdict : "")
+                                        + (lastExportMixed ? "\nmixed: yes" : "")
                                         + "\n" + rowSignature(tmp.getAbsolutePath())
                                         + "\n" + reportHead());
                         } catch (Throwable ignored) { }
@@ -52570,7 +52824,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (!noPixels && !exportCorruptNow && !pfFramedExport) {
-                    final String verdict = inspectExportedFile(tmp.getAbsolutePath());
+                    final String verdict = fileVerdict;
                     if (verdict != null) {
                         try { DebugSink.textNow("export-selfcheck", verdict); } catch (Throwable ignored) { }
                         // **Say it out loud.** This measurement has existed since

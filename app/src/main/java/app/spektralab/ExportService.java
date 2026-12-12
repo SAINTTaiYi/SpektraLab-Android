@@ -1,5 +1,7 @@
 package app.spektralab;
 
+import app.spektralab.engine.SpektraLabEngine;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -275,6 +277,9 @@ public class ExportService extends Service {
     public static Runnable wrap(final Context ctx, final Runnable body) {
         final Context app = ctx.getApplicationContext();
         return () -> {
+            // An export is the longest job the app runs and the one the reports
+            // most often lose a stack from.
+            SpektraLabEngine.armCrashStack();
             try {
                 body.run();
             } finally {

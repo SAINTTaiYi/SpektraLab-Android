@@ -525,8 +525,20 @@ final class LightTableV11 extends FrameLayout {
         syncChrome();
         applyOptical();
         if (glBox != null) {
-            glBox.setActive(stage.mode == MODE_SINGLE);
             glBox.setPhoto(bitmapFor(stage.index));
+            // **The surface is shown after the page has finished sliding in.**
+            // A TextureView made VISIBLE while its parent is still mid-fade is
+            // what four vendors' GL drivers died on in 1.7.8eg..ei: the trail
+            // ends at `gl:active`, before the SurfaceTexture even exists
+            // (SL-261212-398F / 3E4E / 021D / 0D50 / 8744). The canvas draws
+            // the same frame until then -- `Stage` skips its own copy only
+            // while this view is live -- so nothing goes blank.
+            final int mark = openGen;
+            stage.postDelayed(() -> {
+                if (open && mark == openGen && stage.mode == MODE_SINGLE && glBox != null) {
+                    glBox.setActive(true);
+                }
+            }, 320);
         }
         if (tweakWrap != null) {
             tweakWrap.setVisibility(stage.mode == MODE_SINGLE ? VISIBLE : GONE);
@@ -571,10 +583,14 @@ final class LightTableV11 extends FrameLayout {
             return;
         }
         animate().cancel();
+        // **Hidden before the fade, not after it.** The stage takes the page
+        // back the moment the GL view stops being live, so the fade has
+        // something to fade -- and no TextureView is shown or hidden while its
+        // parent is mid-animation.
+        if (glBox != null) glBox.setActive(false);
         animate().alpha(0f).translationY(A.dp(14)).setDuration(220)
                 .setInterpolator(Archive.EASE)
                 .withEndAction(() -> {
-                    if (glBox != null) glBox.setActive(false);
                     setVisibility(View.GONE);
                     loupe.setVisibility(View.GONE);
                 }).start();

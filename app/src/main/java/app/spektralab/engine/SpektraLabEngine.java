@@ -312,6 +312,28 @@ public class SpektraLabEngine implements AutoCloseable {
         return new Session(h, bmp.getWidth(), bmp.getHeight());
     }
 
+    /**
+     * The print frame over a preview bitmap, or `null` when the gauge is not the
+     * compositor's.
+     *
+     * <p>Same `print_frame` the export uses, so the canvas shows the border the
+     * file will carry. `sizeOut` receives {w, h} of the composed canvas; the
+     * returned array is opaque ARGB, row-major, `w * h` long.
+     */
+    public static int[] composeArgb(android.graphics.Bitmap bmp, String kind, String gauge,
+                                    int frames, float margin, boolean showsPrint, String stock,
+                                    int[] sizeOut) {
+        // `AndroidBitmap_lockPixels` needs ARGB_8888, and a recycled bitmap must
+        // never reach JNI. The render always hands back exactly that.
+        if (bmp == null || bmp.isRecycled()
+                || bmp.getConfig() != android.graphics.Bitmap.Config.ARGB_8888) return null;
+        return nativeComposeArgb(bmp, kind, gauge, frames, margin, showsPrint, stock, sizeOut);
+    }
+
+    private static native int[] nativeComposeArgb(android.graphics.Bitmap bmp, String kind, String gauge,
+                                                 int frames, float margin, boolean showsPrint,
+                                                 String stock, int[] sizeOut);
+
     public static boolean isLargeJpeg(String path) {
         if (path == null) return false;
         final android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
@@ -763,6 +785,27 @@ public class SpektraLabEngine implements AutoCloseable {
         }
 
         /**
+         * The print frame this export is to be placed on, or `null` to leave the
+         * picture bare.
+         *
+         * <p>`print_frame` is fotufilm's 1:1 port of the official compositor and
+         * it runs after image formation: the film strip, paper sheet, carrier
+         * rebate, slide mount or posting canvas is drawn around a picture that
+         * was already developed and printed. The seven gauges the Vulkan
+         * engine never had -- Super 35, 16 mm, Super 8, 4x5 and the three
+         * Instax cuts -- are exactly the ones it draws, so both engines share
+         * one border from one table.
+         *
+         * <p>Process-wide and cleared by the next call: exports are
+         * single-flight, and the default (`null`) is byte-for-byte the old
+         * path.
+         */
+        public void setPrintFrame(String kind, String gauge, int frames, float margin,
+                                  boolean showsPrint, String stock, boolean mediumFormatBack) {
+            nativeSetPrintFrame(kind, gauge, frames, margin, showsPrint, stock, mediumFormatBack);
+        }
+
+        /**
          * Enable HDR's file: the same JPEG, plus the gain map that says how much
          * of the print's shoulder it left out (ISO 21496-1 / Ultra HDR 1.0).
          *
@@ -941,6 +984,40 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native String nativeProbeCanary(long engineHandle, long needBytes);
 
     private static native int nativeInstallCrashHandler(String path);
+
+    /**
+     * Gives the calling thread a signal-handler stack of its own.
+     *
+     * <p>`sigaltstack` is per-thread: the install above arms the thread that
+     * runs it, and every other thread would have to unwind a fault on the
+     * stack it just exhausted. That is why a crash on a render or an export
+     * thread comes back with `reason=2 status=11` and no frames at all. Cheap
+     * enough to call at the top of every long job.
+     */
+    /**
+     * Which LibRaw is loaded, e.g. `0.22.2 omp=0`.
+     *
+     * <p>A crash report's `version=` is the build that *uploaded* it, so an
+     * older build's crash arrives labelled with the newer one. Whether the
+     * OpenMP runtime is linked into LibRaw is what actually tells the two
+     * apart, and it is a fact of the loaded library, not of the report.
+     */
+    public static String rawLibInfo() {
+        if (rawLibInfo == null) {
+            String v = null;
+            try { v = nativeRawLibInfo(); } catch (Throwable ignored) { }
+            rawLibInfo = v == null ? "?" : v;
+        }
+        return rawLibInfo;
+    }
+    private static String rawLibInfo;
+    private static native String nativeRawLibInfo();
+
+    public static void armCrashStack() {
+        try { nativeArmCrashStack(); } catch (Throwable ignored) { }
+    }
+
+    private static native void nativeArmCrashStack();
     /** The RAW's own dimensions from its header. Does not decode. */
     private static native int[] nativeRawDimensions(String path);
 
@@ -1157,6 +1234,8 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native int[] nativeResultSize();
     private static native void nativeRenderEnd();
     private static native int[] nativeExportJpeg(long handle, String path, int quality, int stripRows, String tier);
+    private static native void nativeSetPrintFrame(String kind, String gauge, int frames, float margin,
+                                                  boolean showsPrint, String stock, boolean mediumFormatBack);
     private static native int[] nativeExportUltraHdr(long handle, String path, int quality, int stripRows, String tier,
                                                       boolean perPixel, float gainFloor);
     private static native float[] nativeGainCurve(long handle, float headroomStops);

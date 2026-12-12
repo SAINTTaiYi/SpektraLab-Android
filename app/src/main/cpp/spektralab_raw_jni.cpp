@@ -15,6 +15,7 @@
 #include <vector>
 #include <mutex>
 #include <unordered_map>
+#include <chrono>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -22,6 +23,7 @@
 
 #include "spektrafilm/spk_engine.h"
 #include <libraw/libraw.h>
+#include <dlfcn.h>
 
 #include "io/raw_decoder.hpp"
 #include "export_metadata.hpp"
@@ -37,6 +39,22 @@
 #define LOGI(...) fprintf(stderr, __VA_ARGS__)
 #define LOGE(...) fprintf(stderr, __VA_ARGS__)
 #endif
+
+// **Which LibRaw is actually loaded.**
+//
+// `version=` in a crash report is the *uploader's* build: a 1.7.8eg crash that
+// is uploaded after the phone updates reads as 1.7.8eh, and 1.7.8eg's LibRaw is
+// the one with OpenMP statically linked in (`__kmp*` frames, crashes at
+// `import:opening`). The build stamp cannot separate them either, because the
+// two fixes did not relink the engine. The OpenMP runtime being present is the
+// one fact that cannot be misread, so it is reported with the version.
+JNI(jstring, nativeRawLibInfo)(JNIEnv* env, jclass) {
+    char buf[160];
+    const bool omp = dlsym(RTLD_DEFAULT, "__kmpc_critical_with_hint") != nullptr
+                  || dlsym(RTLD_DEFAULT, "__kmp_acquire_queuing_lock") != nullptr;
+    std::snprintf(buf, sizeof buf, "%s omp=%d", libraw_version(), omp ? 1 : 0);
+    return env->NewStringUTF(buf);
+}
 
 static void throw_status(JNIEnv* env, spk_status st) {
     if (st == SPK_OK) return;
@@ -130,6 +148,13 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
     spk::io::DecodedRaw raw;
     std::string error;
     spk::io::RawDecodeThreadScope scope;
+    // **Where an import's second and a half goes.** `SPK_RAW_TRACE=1` prints
+    // the decode (unpack + demosaic + the float conversion) separately from
+    // the upload `spk_open` does, because the two have nothing in common: one
+    // is LibRaw on the CPU, the other is a 12 B/px transfer to the device.
+    const auto t_decode0 = std::chrono::steady_clock::now();
+    const char* raw_trace_env = std::getenv("SPK_RAW_TRACE");
+    const bool trace_raw = raw_trace_env && *raw_trace_env == '1';
     
     // maxPixels is a decode-time hint as well: a frame more than four times
     // the budget is decoded at half size, which is a quarter of the memory
@@ -141,6 +166,8 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
                                 size_t(maxPixels > 0 ? maxPixels : 0));
     }
     env->ReleaseStringUTFChars(filePath, path);
+    const double decode_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_decode0).count();
     
     if (!ok) {
         std::string msg = "RAW decode failed: " + error;
@@ -220,9 +247,19 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
     
     char* open_json = nullptr;
     spk_session* session = nullptr;
+    const auto t_open0 = std::chrono::steady_clock::now();
     try {
         session = spk_open(engine, &img, params, &open_json);
     } SPK_GUARD(env, "spk_open")
+    if (trace_raw)
+        std::fprintf(stderr,
+                     "[raw-open] decode=%.0f ms (unpack %.0f / process %.0f / convert %.0f)"
+                     " open=%.0f ms %ux%u (%zu MB float)\n",
+                     decode_ms, raw.timings.unpack_ms, raw.timings.process_ms,
+                     raw.timings.convert_ms,
+                     std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_open0).count(),
+                     raw.width, raw.height, raw.rgb.size() * sizeof(float) >> 20);
     
     if (paramsJson) env->ReleaseStringUTFChars(paramsJson, params);
     if (open_json) spk_string_free(open_json);

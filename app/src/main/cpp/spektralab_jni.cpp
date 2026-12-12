@@ -52,6 +52,7 @@
 #include "spektrafilm/spk_engine.h"
 #include "io/image_writer.hpp"
 #include "export_metadata.hpp"
+#include "print_frame.hpp"
 #include "view_adjust.hpp"
 
 #define JNI(ret, name) extern "C" JNIEXPORT ret JNICALL \
@@ -331,6 +332,31 @@ JNI(jint, nativeInstallCrashHandler)(JNIEnv* env, jclass, jstring path) {
     return bad ? 4 : 0;
 }
 
+// **A crash handler needs a stack of its own on every thread that can crash.**
+// `sigaltstack` is per-thread, and `nativeInstallCrashHandler` arms only the
+// thread that calls it (the main one). A fault on a render or an export thread
+// then either has to unwind on the stack it just exhausted -- the frames are
+// lost -- or the process dies with nothing written at all, which is what the
+// reports that end at `render:end` look like. 64 KB is four times what the
+// 48-frame unwind needs. The block is deliberately never freed: threads that
+// are armed are long-lived (one per render, export or import job), and
+// `malloc`-ing it per thread costs less than tracking it.
+JNI(void, nativeArmCrashStack)(JNIEnv*, jclass) {
+    static thread_local void* mine = nullptr;
+    if (mine) return;
+    void* block = std::calloc(1, 64 * 1024);
+    if (!block) return;
+    stack_t ss{};
+    ss.ss_sp = block;
+    ss.ss_size = 64 * 1024;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, nullptr) != 0) {
+        std::free(block);
+        return;
+    }
+    mine = block;
+}
+
 JNI(jlong, nativeCreateEngine)(JNIEnv* env, jclass, jstring resourcesDir) {
     const char* dir = env->GetStringUTFChars(resourcesDir, nullptr);
     if (!dir) { throw_runtime(env, "resourcesDir is null"); return 0; }
@@ -450,8 +476,33 @@ JNI(jboolean, fillOpaqueBitmap)(JNIEnv* env, jclass, jlong address, jobject bmp,
         b.height != uint32_t(height) || uint64_t(b.width)*4 > b.stride) return JNI_FALSE;
     void* px = nullptr;
     if (AndroidBitmap_lockPixels(env, bmp, &px) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    // **Rows in parallel.** Every output row depends on exactly one input row,
+    // and the conversion is `byte / 255` per channel, so splitting the frame by
+    // row bands changes no value: each band writes its own slice of the
+    // destination and reads nothing another band writes. The pass is bound by
+    // memory, not by arithmetic -- 16 B/px read and written, 716 MB at 45 MP --
+    // and four threads reach the bandwidth the single one could not.
     BitmapRgbRows ctx{static_cast<const uint8_t*>(px), b};
-    if (px) expand_bitmap_rows(&ctx, 0, b.height, reinterpret_cast<float*>(address));
+    if (px) {
+        float* dst = reinterpret_cast<float*>(address);
+        const uint32_t h = b.height;
+        unsigned nt = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        if (uint64_t(b.width) * h < 4'000'000ull) nt = 1;
+        if (nt <= 1 || h < nt * 16u) {
+            expand_bitmap_rows(&ctx, 0, h, dst);
+        } else {
+            const uint32_t band = (h + nt - 1u) / nt;
+            std::vector<std::thread> pool;
+            pool.reserve(nt);
+            for (uint32_t y = band; y < h; y += band) {
+                const uint32_t rows = std::min(band, h - y);
+                pool.emplace_back(expand_bitmap_rows, &ctx, y, rows,
+                                  dst + uint64_t(y) * b.width * 3u);
+            }
+            expand_bitmap_rows(&ctx, 0, std::min(band, h), dst);
+            for (std::thread& t : pool) t.join();
+        }
+    }
     AndroidBitmap_unlockPixels(env, bmp);
     return px ? JNI_TRUE : JNI_FALSE;
 }
@@ -657,14 +708,20 @@ JNI(jstring, nativeSceneLatitude)(JNIEnv* env, jclass, jlong sessionHandle, jstr
 }
 
 JNI(jstring, nativeProgressJson)(JNIEnv* env, jclass, jlong sessionHandle) {
-    spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
-    if (!session) return nullptr;
-    char* json = nullptr;
-    spk_status st = spk_progress(session, nullptr, &json);
-    if (st != SPK_OK || !json) return nullptr;
-    jstring out = env->NewStringUTF(json);
-    spk_string_free(json);
-    return out;
+    // **Guarded.** `spk_progress` serialises the node-timing map, so it
+    // allocates; an exception crossing back into the VM is an abort, and this
+    // one runs on the render thread immediately after every full render --
+    // exactly where the device reports die with no stack.
+    try {
+        spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
+        if (!session) return nullptr;
+        char* json = nullptr;
+        spk_status st = spk_progress(session, nullptr, &json);
+        if (st != SPK_OK || !json) return nullptr;
+        jstring out = env->NewStringUTF(json);
+        spk_string_free(json);
+        return out;
+    } SPK_GUARD(env, "spk_progress")
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -787,15 +844,19 @@ JNI(jstring, nativeCapabilities)(JNIEnv* env, jclass, jlong engineHandle) {
 // answers it with the layout's own numbers, so a report can carry them.
 // ---------------------------------------------------------------------------
 JNI(jstring, nativeOverscanGeometry)(JNIEnv* env, jclass, jlong sessionHandle) {
-    spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
-    if (!session) return env->NewStringUTF("{\"valid\":false}");
-    char* json = nullptr;
-    if (spk_overscan_geometry(session, &json) != SPK_OK || !json) {
-        return env->NewStringUTF("{\"valid\":false}");
-    }
-    jstring out = env->NewStringUTF(json);
-    spk_string_free(json);
-    return out;
+    // Same window as `nativeProgressJson`: called on the render thread right
+    // after `renderEnd`, and it builds a JSON string.
+    try {
+        spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
+        if (!session) return env->NewStringUTF("{\"valid\":false}");
+        char* json = nullptr;
+        if (spk_overscan_geometry(session, &json) != SPK_OK || !json) {
+            return env->NewStringUTF("{\"valid\":false}");
+        }
+        jstring out = env->NewStringUTF(json);
+        spk_string_free(json);
+        return out;
+    } SPK_GUARD(env, "spk_overscan_geometry")
 }
 
 JNI(jstring, nativeGetBuildInfo)(JNIEnv* env, jclass) {
@@ -2391,6 +2452,114 @@ public:
 };
 }  // namespace
 
+// **One border compositor for both engines.**
+//
+// `print_frame.cpp` is fotufilm's 1:1 port of the official PrintFrame
+// compositor: it places the formed picture on a material (a film strip, a
+// paper sheet, a carrier's rebate, a slide mount, a posting canvas) and never
+// resamples or recolours the photograph. The seven gauges the Vulkan engine
+// never had -- Super 35, 16 mm, Super 8, 4x5, and the three Instax cuts -- are
+// exactly the ones it draws, so this is what lets a frame rendered here carry
+// the same border the second engine draws from the same table.
+//
+// The request is set per export (exports are single-flight) and cleared by the
+// caller; off is the default and is byte-for-byte the old path.
+namespace {
+struct PfRequest {
+    bool on = false;
+    std::string kind = "none", gauge = "135", stock;
+    int frames = 1;
+    float margin = 3.0f;
+    bool shows_print = true;
+    bool medium_back = false;
+};
+std::mutex g_pf_mutex;
+PfRequest g_pf;
+}  // namespace
+
+JNI(void, nativeSetPrintFrame)(JNIEnv* env, jclass, jstring kind, jstring gauge,
+                               jint frames, jfloat margin, jboolean shows_print,
+                               jstring stock, jboolean medium_back) {
+    std::lock_guard<std::mutex> lk(g_pf_mutex);
+    g_pf = PfRequest{};
+    if (!kind) return;
+    const char* k = env->GetStringUTFChars(kind, nullptr);
+    if (k) { g_pf.kind = k; env->ReleaseStringUTFChars(kind, k); }
+    g_pf.on = !g_pf.kind.empty() && g_pf.kind != "none";
+    if (gauge) {
+        const char* g = env->GetStringUTFChars(gauge, nullptr);
+        if (g) { g_pf.gauge = g; env->ReleaseStringUTFChars(gauge, g); }
+    }
+    if (stock) {
+        const char* st = env->GetStringUTFChars(stock, nullptr);
+        if (st) { g_pf.stock = st; env->ReleaseStringUTFChars(stock, st); }
+    }
+    g_pf.frames = frames > 0 ? frames : 1;
+    g_pf.margin = margin;
+    g_pf.shows_print = shows_print != 0;
+    g_pf.medium_back = medium_back != 0;
+}
+
+// **The same compositor, for the canvas.** The preview has only a Bitmap; the
+// export has an RGBA16 plane. Both end in `print_frame`, so the canvas shows the
+// border the file will carry. `sizeOut` receives {w, h} of the composed canvas.
+JNI(jintArray, nativeComposeArgb)(JNIEnv* env, jclass, jobject bmp, jstring kind, jstring gauge,
+                                  jint frames, jfloat margin, jboolean shows_print, jstring stock,
+                                  jintArray sizeOut) {
+    if (!bmp || !kind || !sizeOut) return nullptr;
+    const char* k = env->GetStringUTFChars(kind, nullptr);
+    if (!k) return nullptr;
+    std::string kindS = k;
+    env->ReleaseStringUTFChars(kind, k);
+    if (kindS.empty() || kindS == "none") return nullptr;
+    std::string gaugeS = "135", stockS;
+    if (gauge) { const char* g = env->GetStringUTFChars(gauge, nullptr); if (g) { gaugeS = g; env->ReleaseStringUTFChars(gauge, g); } }
+    if (stock) { const char* st = env->GetStringUTFChars(stock, nullptr); if (st) { stockS = st; env->ReleaseStringUTFChars(stock, st); } }
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bmp, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || !info.width || !info.height) return nullptr;
+    void* px = nullptr;
+    if (AndroidBitmap_lockPixels(env, bmp, &px) != ANDROID_BITMAP_RESULT_SUCCESS || !px) return nullptr;
+    const uint32_t w = info.width, h = info.height;
+    std::vector<uint8_t> rgb8(size_t(w) * h * 3);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = static_cast<const uint8_t*>(px) + size_t(y) * info.stride;
+        uint8_t* dst = rgb8.data() + size_t(y) * w * 3;
+        for (uint32_t x = 0; x < w; ++x, row += 4) {
+            dst[x * 3 + 0] = row[0];
+            dst[x * 3 + 1] = row[1];
+            dst[x * 3 + 2] = row[2];
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bmp);
+    print_frame::Request pf;
+    pf.kind = print_frame::kind_from_id(kindS);
+    if (pf.kind == print_frame::Kind::None) return nullptr;
+    pf.gauge = gaugeS;
+    pf.frames = frames > 0 ? frames : 1;
+    pf.margin_mm = margin;
+    pf.stock = stockS;
+    pf.shows_print = shows_print != 0;
+    print_frame::Layout pl;
+    std::string err;
+    if (!print_frame::layout(pf, int(w), int(h), pl, err) || pl.canvas_w <= 0 || pl.canvas_h <= 0)
+        return nullptr;
+    std::vector<uint8_t> composed;
+    print_frame::compose(pf, pl, rgb8.data(), int(w), int(h), composed);
+    const size_t n = size_t(pl.canvas_w) * pl.canvas_h;
+    if (composed.size() < n * 3) return nullptr;
+    jintArray out = env->NewIntArray(jsize(n));
+    if (!out) return nullptr;
+    std::vector<jint> argb(n, 0xFF000000);
+    for (size_t i = 0; i < n; ++i)
+        argb[i] = jint(0xFF000000u | (uint32_t(composed[i * 3 + 0]) << 16)
+                       | (uint32_t(composed[i * 3 + 1]) << 8) | uint32_t(composed[i * 3 + 2]));
+    env->SetIntArrayRegion(out, 0, jsize(n), argb.data());
+    const jint dims[2] = {jint(pl.canvas_w), jint(pl.canvas_h)};
+    env->SetIntArrayRegion(sizeOut, 0, 2, dims);
+    return out;
+}
+
 JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
                                  jstring path, jint quality, jint stripRows, jstring tier) {
     spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
@@ -2498,7 +2667,67 @@ JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
     prog_line(progPath, "rows %d permille", stripe_permille);
     bool ok = false;
     try {
-        ok = write_jpeg_file(outPath.c_str(), result, int(quality), g_export_exif,
+        // **The border goes on after the picture is formed.** Everything that
+        // makes the image -- film, paper, view grade, glow -- has run by now;
+        // the compositor only places this frame on its material and draws that
+        // material around it. `framed_result` is a shallow copy so the spool's
+        // own pointer still reaches `spk_result_free`.
+        std::vector<uint16_t> framed_rgba16;
+        spk_result framed_result = result;
+        {
+            PfRequest req;
+            { std::lock_guard<std::mutex> lk(g_pf_mutex); req = g_pf; }
+            if (req.on && req.kind != "none" && result.rgba16 && result.width && result.height) {
+                const uint32_t fw = result.width, fh = result.height;
+                const uint32_t stride = result.row_stride_px ? result.row_stride_px : fw;
+                std::vector<uint8_t> rgb8(size_t(fw) * fh * 3);
+                for (uint32_t y = 0; y < fh; ++y) {
+                    const uint16_t* row = result.rgba16 + size_t(y) * stride * 4;
+                    uint8_t* dst = rgb8.data() + size_t(y) * fw * 3;
+                    for (uint32_t x = 0; x < fw; ++x) {
+                        dst[x * 3 + 0] = uint8_t(row[x * 4 + 0] >> 8);
+                        dst[x * 3 + 1] = uint8_t(row[x * 4 + 1] >> 8);
+                        dst[x * 3 + 2] = uint8_t(row[x * 4 + 2] >> 8);
+                    }
+                }
+                print_frame::Request pf;
+                pf.kind = print_frame::kind_from_id(req.kind);
+                pf.gauge = req.gauge;
+                pf.frames = req.frames;
+                pf.margin_mm = req.margin;
+                pf.stock = req.stock;
+                pf.shows_print = req.shows_print;
+                pf.medium_format_back = req.medium_back;
+                print_frame::Layout pl;
+                std::string pf_error;
+                if (pf.kind != print_frame::Kind::None &&
+                    print_frame::layout(pf, int(fw), int(fh), pl, pf_error)) {
+                    std::vector<uint8_t> composed;
+                    print_frame::compose(pf, pl, rgb8.data(), int(fw), int(fh), composed);
+                    const size_t n = size_t(pl.canvas_w) * pl.canvas_h;
+                    if (pl.canvas_w > 0 && pl.canvas_h > 0 && composed.size() >= n * 3) {
+                        framed_rgba16.resize(n * 4);
+                        for (size_t i = 0; i < n; ++i) {
+                            framed_rgba16[i * 4 + 0] = uint16_t(composed[i * 3 + 0]) * 257u;
+                            framed_rgba16[i * 4 + 1] = uint16_t(composed[i * 3 + 1]) * 257u;
+                            framed_rgba16[i * 4 + 2] = uint16_t(composed[i * 3 + 2]) * 257u;
+                            framed_rgba16[i * 4 + 3] = 0xFFFFu;
+                        }
+                        framed_result.width = uint32_t(pl.canvas_w);
+                        framed_result.height = uint32_t(pl.canvas_h);
+                        framed_result.row_stride_px = uint32_t(pl.canvas_w);
+                        framed_result.rgba16 = framed_rgba16.data();
+                        prog_line(progPath, "print-frame %s %dx%d -> %dx%d",
+                                  req.kind.c_str(), fw, fh, pl.canvas_w, pl.canvas_h);
+                    } else {
+                        prog_line(progPath, "print-frame compose gave %zu bytes", composed.size());
+                    }
+                } else {
+                    prog_line(progPath, "print-frame refused: %s", pf_error.c_str());
+                }
+            }
+        }
+        ok = write_jpeg_file(outPath.c_str(), framed_result, int(quality), g_export_exif,
                              nullptr, nullptr, session);
     } SPK_GUARD(env, "write_jpeg_file")
     const double total_ms =

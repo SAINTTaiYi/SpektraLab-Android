@@ -75,7 +75,15 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
     /** Called once, on the UI thread, the first time the pipeline really drew. */
     void setFirstFrame(FirstFrame cb) { firstFrame = cb; }
 
-    boolean isLive() { return live && !failed; }
+    /**
+     * Is the GL pipeline the thing drawing the page right now?
+     *
+     * <p>**Not merely 「did it ever draw」.** `Stage` skips its own canvas copy
+     * while this answers true, so the flag has to follow the view: hiding it
+     * (a mode switch, the way out) has to hand the page back to the canvas
+     * immediately, or the fade-out runs over an empty stage.
+     */
+    boolean isLive() { return active && live && !failed; }
 
     /** Trail marks: which side of a surface lifecycle the process died on. */
     private void mark(String step) {
@@ -86,9 +94,18 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
     // ── state pushed from the light table (UI thread) ─────────────────────
 
     void setPhoto(Bitmap b) {
-        if (b != null && b.getConfig() != null && "HARDWARE".equals(b.getConfig().name())) {
-            final Bitmap soft = b.copy(Bitmap.Config.ARGB_8888, false);
-            if (soft != null) b = soft;
+        if (b != null) {
+            // **`GLUtils.texImage2D` needs software pixels.** A hardware bitmap
+            // has none and a recycled one points at freed memory; either way
+            // the call reaches the driver with a bad pointer. A picture that
+            // cannot be uploaded is simply not uploaded -- the canvas keeps
+            // drawing the frame while the GL view has nothing new to show.
+            final Bitmap.Config cfg = b.getConfig();
+            final boolean soft = !b.isRecycled()
+                    && (cfg == null || !"HARDWARE".equals(cfg.name()));
+            if (!soft) {
+                b = b.isRecycled() ? null : b.copy(Bitmap.Config.ARGB_8888, false);
+            }
         }
         engine.setPhoto(b);
     }
@@ -182,7 +199,12 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             Thread.currentThread().interrupt();
         }
         if (p.isAlive()) {
-            p.releaseSurfaceOnExit();
+            // **Leak the surface rather than release it under the framework.**
+            // Returning false keeps it out of TextureView's hands, and a
+            // SurfaceTexture released from the render thread while hwui still
+            // holds a compositor reference is the SIGSEGV this class already
+            // records (SL-261212-8838, three Mali-G720 reports at one PC).
+            // One leaked surface per stuck painter dies with the process.
             failed = true;
             mark("stop-timeout");
             return false;
@@ -200,7 +222,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         private volatile boolean run = true;
         /** Held for exactly one frame, so a stop can wait out the driver call. */
         private final ReentrantLock frameLock = new ReentrantLock();
-        private volatile boolean releaseOnExit;
+        // Nothing is released from this thread; see `stopPainter`. 
 
         private EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
         private EGLContext ctx = EGL14.EGL_NO_CONTEXT;
@@ -228,8 +250,6 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
                 Thread.currentThread().interrupt();
             }
         }
-
-        void releaseSurfaceOnExit() { releaseOnExit = true; }
 
         @Override public void run() {
             if (!setup()) {
@@ -291,13 +311,6 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             }
             engine.detach();
             teardown();
-            if (releaseOnExit) {
-                try {
-                    st.release();
-                } catch (Throwable t) {
-                    DebugSink.text(TAG, "st.release: " + t);
-                }
-            }
         }
 
         private void idle(int ms) {
