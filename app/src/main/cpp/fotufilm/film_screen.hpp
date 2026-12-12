@@ -26,6 +26,7 @@
 #include "spectral.hpp"
 #include "screen.hpp"
 #include "film_reversal.hpp"
+#include "par.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,28 +79,43 @@ inline float cross_dot(const V3 &a, const V3 &b, int i) {
 /// derivative of the measured density is the band-weighted mean of each dye.
 struct DensityUnmix {
     std::array<V3, 3> rows{};
+    std::array<V3, spectral_grid::kCount> dye{};
+    std::array<V3, spectral_grid::kCount> band{};
+    bool nonlinear = false;
+
+    static constexpr float kLog2Of10 = 3.321928f;
 
     DensityUnmix() = default;
 
-    /// `sensitivity` is the receiver's three layer sensitivities (`SpectralGrid.paperSensitivity`
-    /// at the paper's own bands). The illuminant is equal energy, so the weight is the
-    /// sensitivity alone.
     explicit DensityUnmix(const std::array<std::vector<float>, 3> &sensitivity) {
         const auto dyes = kodak_negative_dyes();
-        std::array<V3, 3> response{};
-        for (int band = 0; band < 3; ++band) {
-            float total = 0.0f;
-            V3 weighted{};
-            for (int i = 0; i < spectral_grid::kCount; ++i) {
-                const float weight = sensitivity[size_t(band)][size_t(i)];
-                total += weight;
-                for (int dye = 0; dye < 3; ++dye) {
-                    weighted[size_t(dye)] += weight * dyes[size_t(dye)][size_t(i)];
+        // `referenceIlluminant` (#356): light times a representative 0.30 D blue-over-red
+        // mid-mask passband, so nonlinear Beer-Lambert decoupling holds yellow across both
+        // masked C-41 stocks and clear-base motion-picture stocks.
+        V3 totals{};
+        for (int i = 0; i < spectral_grid::kCount; ++i) {
+            const float wavelength = 380.0f + 5.0f * float(i);
+            const float mask = 0.20f + 0.30f / (1.0f + std::exp((wavelength - 535.0f) / 18.0f));
+            const float light = std::pow(10.0f, -mask);
+            V3 weight{light * sensitivity[0][size_t(i)],
+                      light * sensitivity[1][size_t(i)],
+                      light * sensitivity[2][size_t(i)]};
+            band[size_t(i)] = weight;
+            dye[size_t(i)] = {dyes[0][size_t(i)], dyes[1][size_t(i)], dyes[2][size_t(i)]};
+            for (int c = 0; c < 3; ++c) totals[size_t(c)] += weight[size_t(c)];
+        }
+        for (int i = 0; i < spectral_grid::kCount; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                band[size_t(i)][size_t(c)] /= std::max(totals[size_t(c)], 1e-12f);
+            }
+        }
+        V3 response[3]{};
+        for (int i = 0; i < spectral_grid::kCount; ++i) {
+            for (int b = 0; b < 3; ++b) {
+                for (int c = 0; c < 3; ++c) {
+                    response[b][size_t(c)] += band[size_t(i)][size_t(b)] * dye[size_t(i)][size_t(c)];
                 }
             }
-            const float divisor = std::max(total, 1e-12f);
-            for (int dye = 0; dye < 3; ++dye) response[size_t(band)][size_t(dye)] =
-                weighted[size_t(dye)] / divisor;
         }
         // Transpose the cofactors into inverse rows; normalizing their sums cancels the common
         // determinant and holds an equal-channel exposure exactly on the neutral axis.
@@ -111,16 +127,127 @@ struct DensityUnmix {
             const float sum = r[0] + r[1] + r[2];
             for (int c = 0; c < 3; ++c) rows[size_t(row)][size_t(c)] = r[size_t(c)] / sum;
         }
+        nonlinear = true;
     }
 
-    V3 read(const V3 &relative_log_energy) const {
+    V3 linear_read(const V3 &v) const {
         V3 out{};
         for (int r = 0; r < 3; ++r) {
-            out[size_t(r)] = rows[size_t(r)][0] * relative_log_energy[0]
-                           + rows[size_t(r)][1] * relative_log_energy[1]
-                           + rows[size_t(r)][2] * relative_log_energy[2];
+            out[size_t(r)] = rows[size_t(r)][0] * v[0] + rows[size_t(r)][1] * v[1]
+                           + rows[size_t(r)][2] * v[2];
         }
         return out;
+    }
+
+    /// `logEnergy`: the band-weighted mean transmittance at dye amounts `u`, and its Jacobian.
+    void log_energy(const V3 &u, V3 &value, std::array<V3, 3> &jacobian) const {
+        V3 sum{};
+        V3 m0{}, m1{}, m2{};
+        for (int i = 0; i < spectral_grid::kCount; ++i) {
+            const V3 &d = dye[size_t(i)];
+            const float t = std::exp2(-(u[0] * d[0] + u[1] * d[1] + u[2] * d[2]) * kLog2Of10);
+            const V3 w{band[size_t(i)][0] * t, band[size_t(i)][1] * t, band[size_t(i)][2] * t};
+            for (int c = 0; c < 3; ++c) sum[size_t(c)] += w[size_t(c)];
+            for (int c = 0; c < 3; ++c) {
+                m0[size_t(c)] += d[size_t(c)] * w[0];
+                m1[size_t(c)] += d[size_t(c)] * w[1];
+                m2[size_t(c)] += d[size_t(c)] * w[2];
+            }
+        }
+        const float sx = std::max(sum[0], 1e-20f);
+        const float sy = std::max(sum[1], 1e-20f);
+        const float sz = std::max(sum[2], 1e-20f);
+        value = {std::log10(sx), std::log10(sy), std::log10(sz)};
+        for (int c = 0; c < 3; ++c) {
+            jacobian[0][size_t(c)] = -m0[size_t(c)] / sx;
+            jacobian[1][size_t(c)] = -m1[size_t(c)] / sy;
+            jacobian[2][size_t(c)] = -m2[size_t(c)] / sz;
+        }
+    }
+
+    static float dot3(const V3 &a, const V3 &b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    static bool solve3(float n00, float n01, float n02, float n11, float n12, float n22,
+                       const V3 &rhs, V3 &out) {
+        if (!(n00 > 1e-10f)) return false;
+        const float f10 = n01 / n00;
+        const float f20 = n02 / n00;
+        const float a11 = n11 - f10 * n01;
+        const float a12 = n12 - f10 * n02;
+        const float b1 = rhs[1] - f10 * rhs[0];
+        if (!(a11 > 1e-10f)) return false;
+        const float f21 = a12 / a11;
+        const float a22 = n22 - f20 * n02 - f21 * a12;
+        if (!(a22 > 1e-10f)) return false;
+        const float z = (rhs[2] - f20 * rhs[0] - f21 * b1) / a22;
+        const float y = (b1 - a12 * z) / a11;
+        const float x = (rhs[0] - n01 * y - n02 * z) / n00;
+        out = {x, y, z};
+        return true;
+    }
+
+    /// `DensityUnmix.read`: nonlinear broadband transmittance unmix. The neutral axis is exact
+    /// by construction (equal dye amounts sum to unity), and damped Gauss-Newton removes the
+    /// broadband Beer-Lambert cross-band compression on saturated colours.
+    V3 read(const V3 &v) const {
+        if (!nonlinear) return linear_read(v);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
+            return linear_read(v);
+        }
+        const float level = (v[0] + v[1] + v[2]) / 3.0f;
+        const V3 chroma{v[0] - level, v[1] - level, v[2] - level};
+        if (std::max(std::fabs(chroma[0]), std::max(std::fabs(chroma[1]),
+                                                   std::fabs(chroma[2]))) < 1e-6f) {
+            return v;
+        }
+        const auto clamp_chroma = [](V3 x) {
+            for (float &f : x) f = std::min(std::max(f, -6.0f), 6.0f);
+            return x;
+        };
+        const V3 neg = linear_read(chroma);
+        V3 u = clamp_chroma({-neg[0], -neg[1], -neg[2]});
+        V3 measured{};
+        std::array<V3, 3> jacobian{};
+        log_energy(u, measured, jacobian);
+        for (int iter = 0; iter < 8; ++iter) {
+            const V3 f{measured[0] - chroma[0], measured[1] - chroma[1], measured[2] - chroma[2]};
+            if (std::max(std::fabs(f[0]), std::max(std::fabs(f[1]), std::fabs(f[2]))) < 2e-7f) break;
+            const V3 c0{jacobian[0][0], jacobian[1][0], jacobian[2][0]};
+            const V3 c1{jacobian[0][1], jacobian[1][1], jacobian[2][1]};
+            const V3 c2{jacobian[0][2], jacobian[1][2], jacobian[2][2]};
+            const float reg = 1e-7f;
+            const V3 rhs{-dot3(c0, f), -dot3(c1, f), -dot3(c2, f)};
+            V3 step{};
+            if (!solve3(dot3(c0, c0) + reg, dot3(c0, c1), dot3(c0, c2),
+                        dot3(c1, c1) + reg, dot3(c1, c2), dot3(c2, c2) + reg, rhs, step)) break;
+            if (std::max(std::fabs(step[0]), std::max(std::fabs(step[1]),
+                                                       std::fabs(step[2]))) < 2e-7f) break;
+            const float err = dot3(f, f);
+            float scale = 1.0f;
+            bool accepted = false;
+            for (int trial = 0; trial < 6; ++trial) {
+                const V3 candidate = clamp_chroma({u[0] + scale * step[0],
+                                                   u[1] + scale * step[1],
+                                                   u[2] + scale * step[2]});
+                V3 next_val{};
+                std::array<V3, 3> next_jac{};
+                log_energy(candidate, next_val, next_jac);
+                const V3 next{next_val[0] - chroma[0], next_val[1] - chroma[1],
+                              next_val[2] - chroma[2]};
+                if (dot3(next, next) < err) {
+                    u = candidate;
+                    measured = next_val;
+                    jacobian = next_jac;
+                    accepted = true;
+                    break;
+                }
+                scale *= 0.5f;
+            }
+            if (!accepted) break;
+        }
+        return {level - u[0], level - u[1], level - u[2]};
     }
 };
 
@@ -270,7 +397,7 @@ inline bool build(const film::Spectra &stock,
     }
 
     out.assign(size_t(33) * 33 * 33 * 4, 0.0f);
-    for (size_t cell = 0; cell < out.size() / 4; ++cell) {
+    par::cells(out.size() / 4, 99, [&](size_t cell) {
         const size_t z = cell / (33u * 33u), y = (cell / 33u) % 33u, x = cell % 33u;
         const float density[3] = {d_min[0] + float(x) / 32.0f * ranges[0],
                                   d_min[1] + float(y) / 32.0f * ranges[1],
@@ -286,7 +413,7 @@ inline bool build(const film::Spectra &stock,
         }
         for (int c = 0; c < 3; ++c) out[cell * 4 + size_t(c)] = balanced[size_t(c)];
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     (void)error;
     return true;
 }
@@ -329,13 +456,13 @@ inline bool build_monochrome(const film::Spectra &stock, std::vector<float> &out
         return table[low] + (x - float(low)) * (table[high] - table[low]);
     };
     out.assign(size_t(33) * 33 * 33 * 4, 0.0f);
-    for (size_t cell = 0; cell < out.size() / 4; ++cell) {
+    par::cells(out.size() / 4, 99, [&](size_t cell) {
         const size_t z = cell / (33u * 33u), y = (cell / 33u) % 33u, x = cell % 33u;
         out[cell * 4 + 0] = interpolate(reading[0], float(x) / 32.0f);
         out[cell * 4 + 1] = interpolate(reading[1], float(y) / 32.0f);
         out[cell * 4 + 2] = interpolate(reading[2], float(z) / 32.0f);
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     (void)error;
     return true;
 }
@@ -360,7 +487,7 @@ inline bool build_reversal(const film::Spectra &stock, std::vector<float> &out,
         ranges[c] = stock.curves[size_t(c)].d_max() - stock.curves[size_t(c)].d_min;
     }
     out.assign(size_t(33) * 33 * 33 * 4, 0.0f);
-    for (size_t cell = 0; cell < out.size() / 4; ++cell) {
+    par::cells(out.size() / 4, 99, [&](size_t cell) {
         const size_t z = cell / (33u * 33u), y = (cell / 33u) % 33u, x = cell % 33u;
         const V3 density = {d_min[0] + float(x) / 32.0f * ranges[0],
                             d_min[1] + float(y) / 32.0f * ranges[1],
@@ -371,7 +498,7 @@ inline bool build_reversal(const film::Spectra &stock, std::vector<float> &out,
             out[cell * 4 + size_t(c)] = -std::log10(std::max(rgb[size_t(c)], 1e-6f) / 0.18f);
         }
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     (void)error;
     return true;
 }

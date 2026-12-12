@@ -10,6 +10,8 @@
 package app.spektralab;
 
 import android.content.Context;
+import android.os.Looper;
+import android.util.AtomicFile;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -21,6 +23,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Diagnostics for someone else's phone.
@@ -75,31 +82,50 @@ public final class DebugSink {
      */
     public static final String REF = makeRef();
 
-    private static final Object LOCK = new Object();
+    // The UI-facing ring and the disk-only retry slot MUST NOT share a lock.
+    private static final Object RING_LOCK = new Object();
     private static final java.util.ArrayDeque<String> RING = new java.util.ArrayDeque<>();
     private static int ringChars = 0;
-    private static File pendingFile;
+    private static final Object PENDING_LOCK = new Object();
+    private static final AtomicReference<Context> APP = new AtomicReference<>();
+    private static long pendingGeneration; // under PENDING_LOCK
+
+    // A stalled uplink cannot create a thread or an unbounded backlog per
+    // dialog. Never use CallerRunsPolicy: the caller can be a touch callback.
+    private static final ThreadPoolExecutor REPORTS = new ThreadPoolExecutor(0, 1, 20L,
+            TimeUnit.SECONDS, new ArrayBlockingQueue<>(8), job -> {
+                final Thread thread = new Thread(job, "SpektraLab-report");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     private DebugSink() { }
 
-    /** Call once, first thing in {@code onCreate}, before anything logs. */
+    /** Register once at startup; all retry-slot file access runs off the UI. */
     public static void init(Context context) {
         if (context == null) return;
-        final File retry;
-        synchronized (LOCK) {
-            if (pendingFile == null) pendingFile = new File(context.getFilesDir(), "sink-pending.txt");
-            // **An inherited backlog must not be replayed.** 1.5.1l shipped
-            // 9.4 MB of `vk-log` rows; reporting is on demand now, so a queue
-            // from an older build is deleted rather than sent.
-            final File legacy = new File(context.getFilesDir(), "sink-queue.log");
-            if (legacy.exists()) legacy.delete();
-            retry = pendingFile;
+        final Context app = context.getApplicationContext();
+        if (app != null && APP.compareAndSet(null, app)) {
+            enqueue(() -> {
+                final File dir = app.getFilesDir();
+                // Do not replay the old unbounded log stream.
+                final File legacy = new File(dir, "sink-queue.log");
+                if (legacy.exists()) legacy.delete();
+                final File retry = new File(dir, "sink-pending.txt");
+                text("ds-init", "ring=" + RING_BYTES + "B pending=" + retry.length());
+                retryPending(retry);
+            });
         }
-        text("ds-init", "ring=" + RING_BYTES + "B pending=" + (retry == null ? -1 : retry.length()));
-        // One retry per launch, and only when a report already failed to send.
-        if (retry != null && retry.exists()) {
-            new Thread(() -> retryPending(retry), "SpektraLab-sink-retry").start();
-        }
+    }
+
+    private static boolean onUiThread() {
+        final Looper main = Looper.getMainLooper();
+        return main != null && Looper.myLooper() == main;
+    }
+
+    private static void enqueue(Runnable job) {
+        try { REPORTS.execute(job); }
+        catch (RejectedExecutionException full) { text("report", "background report queue full"); }
     }
 
     /** A line for the ring. **No network.** */
@@ -121,7 +147,7 @@ public final class DebugSink {
         if (body == null) return;
         if (!VK_LOG && "vk-log".equals(tag)) return;
         final String line = stamp() + " " + tag + " | " + clamp(body, MAX_LINE);
-        synchronized (LOCK) {
+        synchronized (RING_LOCK) {
             RING.addLast(line);
             ringChars += line.length();
             // Keep at least a handful of lines even when they are all huge.
@@ -133,7 +159,7 @@ public final class DebugSink {
 
     /** The ring as plain text, oldest first. What a report carries. */
     public static String ring() {
-        synchronized (LOCK) {
+        synchronized (RING_LOCK) {
             final StringBuilder b = new StringBuilder(ringChars + 16);
             for (String s : RING) b.append(s).append('\n');
             return b.toString();
@@ -142,17 +168,18 @@ public final class DebugSink {
 
     /** How many lines the ring holds right now, for the 关于 label. */
     public static int ringSize() {
-        synchronized (LOCK) { return RING.size(); }
+        synchronized (RING_LOCK) { return RING.size(); }
     }
 
     /**
-     * Put one row on the wire. The only network path in this class.
+     * Put one row on the wire, from a worker. Returns actual delivery status;
+     * a UI caller is refused instead of doing I/O or returning fictitious success.
      *
      * <p>A failed send is stashed, not queued: the next launch tries that one
      * bundle once.
      */
     public static boolean send(String tag, String body) {
-        if (body == null) return false;
+        if (body == null || onUiThread()) return false;
         final String row = clampBytes(body, MAX_BYTES);
         final boolean ok = post(CLOUD, tag, "text.txt", row, "text/plain", REF);
         if (ok && LOCAL_ALSO) post(LOCAL, tag, "text.txt", row, "text/plain", REF);
@@ -167,15 +194,26 @@ public final class DebugSink {
      * path spent sixty-four of them on the same information.
      */
     public static boolean report(String tag, String head, String extra) {
+        return !onUiThread() && send(tag, bundle(head, ring(), extra));
+    }
+
+    /** A failure dialog offers one report without waiting for delivery. */
+    public static void enqueueReport(String tag, String head, String extra) {
+        final String steps = ring();
+        final String detail = extra == null ? null : clamp(extra, MAX_BYTES);
+        enqueue(() -> send(tag, bundle(head, steps, detail)));
+    }
+
+    private static String bundle(String head, String steps, String extra) {
         final StringBuilder b = new StringBuilder();
         if (head != null) b.append(head);
         b.append("ref=").append(REF).append('\n');
-        b.append("--- recent steps ---\n").append(ring());
+        b.append("--- recent steps ---\n").append(steps);
         if (extra != null && !extra.isEmpty()) {
             if (!extra.endsWith("\n")) b.append('\n');
             b.append("--- details ---\n").append(extra);
         }
-        return send(tag, b.toString());
+        return b.toString();
     }
 
     /** Binary best-effort: never sent, never queued. */
@@ -187,47 +225,72 @@ public final class DebugSink {
     // -- one-slot retry ------------------------------------------------------
 
     private static void stash(String tag, String body) {
-        synchronized (LOCK) {
-            if (pendingFile == null) return;
+        final Context app = APP.get();
+        if (app == null) return;
+        synchronized (PENDING_LOCK) {
+            final AtomicFile slot = new AtomicFile(new File(app.getFilesDir(), "sink-pending.txt"));
+            FileOutputStream out = null;
             try {
                 final org.json.JSONObject o = new org.json.JSONObject();
                 o.put("t", System.currentTimeMillis());
                 o.put("g", tag);
                 o.put("r", REF);
                 o.put("b", body);
-                try (FileOutputStream out = new FileOutputStream(pendingFile, false)) {
-                    out.write((o.toString() + "\n").getBytes(StandardCharsets.UTF_8));
-                }
-            } catch (Throwable ignored) { }
+                out = slot.startWrite();
+                out.write((o.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                slot.finishWrite(out);
+                ++pendingGeneration;
+            } catch (Exception e) {
+                if (out != null) slot.failWrite(out);
+                text("report", "could not keep pending report: " + e.getClass().getSimpleName());
+            }
         }
     }
 
     private static void retryPending(File f) {
-        try {
-            String line = null;
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
-                String s;
-                // Only the newest bundle: an older failure is stale by now.
-                while ((s = r.readLine()) != null) if (!s.isEmpty()) line = s;
+        final AtomicFile slot = new AtomicFile(f);
+        final org.json.JSONObject bundle;
+        final long generation;
+        synchronized (PENDING_LOCK) {
+            generation = pendingGeneration;
+            if (generation != 0) return; // another sender already wrote today's slot
+            try (FileInputStream in = slot.openRead()) {
+                // JSON escaping can expand individual UTF-8 bytes up to sixfold.
+                if (in.getChannel().size() > 6L * MAX_BYTES + 4096)
+                    throw new java.io.IOException("pending report too long");
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    String latest = null, line;
+                    while ((line = r.readLine()) != null) if (!line.isEmpty()) latest = line;
+                    if (latest == null) return;
+                    bundle = new org.json.JSONObject(latest);
+                }
+            } catch (java.io.FileNotFoundException empty) {
+                return;
+            } catch (Exception e) {
+                text("report", "could not read pending report: " + e.getClass().getSimpleName());
+                return;
             }
-            if (line == null) { f.delete(); return; }
-            final org.json.JSONObject o = new org.json.JSONObject(line);
-            if (post(CLOUD, o.optString("g", "retry"), "text.txt",
-                    o.optString("b", ""), "text/plain", o.optString("r", REF))) {
-                f.delete();
+        }
+        // A slow connection never holds either lock. A success may only clear
+        // the snapshot it sent, not a newer failure which arrived meanwhile.
+        if (post(CLOUD, bundle.optString("g", "retry"), "text.txt",
+                bundle.optString("b", ""), "text/plain", bundle.optString("r", REF))) {
+            synchronized (PENDING_LOCK) {
+                if (pendingGeneration == generation) slot.delete();
             }
-        } catch (Throwable ignored) { }
+        }
     }
 
     // -- transport -----------------------------------------------------------
 
     private static boolean post(String base, String tag, String name, String body,
                                 String type, String ref) {
+        if (onUiThread()) return false;
+        HttpURLConnection c = null;
         try {
             final URL u = new URL(base + "?tag=" + URLEncoder.encode(tag, "UTF-8")
                     + "&name=" + URLEncoder.encode(name, "UTF-8"));
-            final HttpURLConnection c = (HttpURLConnection) u.openConnection();
+            c = (HttpURLConnection) u.openConnection();
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setConnectTimeout(2000);
@@ -240,10 +303,11 @@ public final class DebugSink {
                 o.write(data);
             }
             final int code = c.getResponseCode();
-            c.disconnect();
             return code >= 200 && code < 300;
         } catch (Throwable t) {
             return false;
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 

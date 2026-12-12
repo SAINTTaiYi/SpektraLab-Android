@@ -286,5 +286,11 @@ std::vector<Mask> masks(Ctx& ctx, const OverscanLayout& OL, std::string& error) 
 }  // namespace rebate
 '''
 
+# The disk-backed JPEG canvas has no whole-frame GPU allocation.
+old = '        const bool over_heap = heap_budget > 0 && pool_peak > heap_budget;\n        const bool over_cap = canvas_px > kCanvasPixelCap;'
+new = '        const bool over_heap = !ctx.disk_scene && heap_budget > 0 && pool_peak > heap_budget;\n        const bool over_cap = canvas_px > (ctx.disk_scene ? uint64_t(INT32_MAX) / 4u : kCanvasPixelCap);'
+assert text.count(old) == 1
+text = text.replace(old, new)
+
 open('rebate.cpp', 'w', encoding='utf-8').write(HEAD + text + TAIL)
 print('wrote rebate.cpp', len(HEAD + text + TAIL))

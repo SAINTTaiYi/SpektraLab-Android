@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 
@@ -37,6 +38,23 @@ import java.util.List;
 public final class JpegExif {
 
     private JpegExif() { }
+
+    /** Export builder; capture facts are independent of the output's geometry and colors. */
+    public static byte[] captureApp1(CaptureExif source, GpsExif.Fix gps, int w, int h, boolean srgb) {
+        if (w <= 0 || h <= 0) throw new IllegalArgumentException("missing output dimensions");
+        final Ifds out = new Ifds();
+        source.copyInto(out);
+        out.ifd0.add(shorts(0x0112, 1)); // the output pixels have already been oriented
+        out.ifd0.add(ascii(0x0131, "SpektraLab Android"));
+        out.ifd0.add(ascii(0x0132, new java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss",
+                java.util.Locale.US).format(new java.util.Date())));
+        out.exif.add(new Entry(0x9000, T_UNDEFINED, new byte[]{'0','2','3','2'}));
+        out.exif.add(shorts(0xa001, srgb ? 1 : 65535)); // non-sRGB is described by the output ICC
+        out.exif.add(longs(0xa002, w));
+        out.exif.add(longs(0xa003, h));
+        if (gps != null && gps.usable()) out.gps.addAll(gpsOf(gps));
+        return fromIfds(out);
+    }
 
     /** What goes into the segment. Empty strings are omitted, not written blank. */
     public static final class Meta {
@@ -138,7 +156,7 @@ public final class JpegExif {
         return out;
     }
 
-    private static final class Entry {
+    static final class Entry {
         final int tag, type;
         final byte[] data;
         Entry(int tag, int type, byte[] data) { this.tag = tag; this.type = type; this.data = data; }
@@ -322,6 +340,163 @@ public final class JpegExif {
         return new Entry(0x9286, T_UNDEFINED, out);
     }
 
+    // ------------------------------------------------------------------ read
+
+    /**
+     * The three IFDs of an APP1 segment, as entries.
+     *
+     * <p>`assemble` lays them out again (little endian, values after the IFDs,
+     * no IFD1). That is deliberate: a camera's IFD1 holds a thumbnail of the
+     * *ungraded* frame, and carrying it through is how an export shows the
+     * picture before the film was applied.
+     */
+    public static final class Ifds {
+        public final List<Entry> ifd0 = new ArrayList<>();
+        public final List<Entry> exif = new ArrayList<>();
+        public final List<Entry> gps = new ArrayList<>();
+    }
+
+    /** The TIFF block of an APP1 segment (with or without the marker), or -1. */
+    private static int tiffAt(byte[] app1) {
+        if (app1 == null || app1.length < 12) return -1;
+        if ((app1[0] & 0xFF) == 0xFF && (app1[1] & 0xFF) == 0xE1) {
+            for (int at : new int[]{4, 2}) {
+                if (at + 8 > app1.length) continue;
+                if (app1[at] == 'E' && app1[at + 1] == 'x' && app1[at + 2] == 'i'
+                        && app1[at + 3] == 'f' && app1[at + 4] == 0 && app1[at + 5] == 0) {
+                    return at + 6;
+                }
+            }
+            return -1;
+        }
+        if (app1[0] == 'E' && app1[1] == 'x' && app1[2] == 'i'
+                && app1[3] == 'f' && app1[4] == 0 && app1[5] == 0) {
+            return 6;
+        }
+        return -1;
+    }
+
+    private static int u16(byte[] b, int at, boolean le) {
+        if (at < 0 || at + 2 > b.length) return -1;
+        return le ? ((b[at] & 0xFF) | ((b[at + 1] & 0xFF) << 8))
+                  : (((b[at] & 0xFF) << 8) | (b[at + 1] & 0xFF));
+    }
+
+    private static long u32(byte[] b, int at, boolean le) {
+        if (at < 0 || at + 4 > b.length) return 0;
+        long v = 0;
+        for (int i = 0; i < 4; ++i) {
+            final int k = le ? i : 3 - i;
+            v |= (long) (b[at + k] & 0xFF) << (8 * i);
+        }
+        return v;
+    }
+
+    private static boolean readOne(byte[] t, int at, boolean le, List<Entry> out) {
+        if (at < 0 || at + 2 > t.length) return false;
+        final int n = u16(t, at, le);
+        if (n < 0 || n > 512 || at + 2 + n * 12 + 4 > t.length) return false;
+        for (int i = 0; i < n; ++i) {
+            final int p = at + 2 + i * 12;
+            final int tag = u16(t, p, le);
+            final int type = u16(t, p + 2, le);
+            if (tag < 0 || type < 1 || type > 12) return false;
+            final long count = u32(t, p + 4, le);
+            final long bytes = count * sizeOf(type);
+            if (bytes < 0 || bytes > 60000) return false;
+            final byte[] data;
+            if (bytes <= 4) {
+                data = Arrays.copyOfRange(t, p + 8, p + 8 + (int) bytes);
+            } else {
+                final long off = u32(t, p + 8, le);
+                if (off < 0 || off + bytes > t.length) return false;
+                data = Arrays.copyOfRange(t, (int) off, (int) (off + bytes));
+            }
+            out.add(new Entry(tag, type, data));
+        }
+        return true;
+    }
+
+    /** Null when the segment is not an Exif APP1 this class can take apart. */
+    public static Ifds readApp1(byte[] app1) {
+        final int t0 = tiffAt(app1);
+        if (t0 < 0 || t0 + 8 > app1.length) return null;
+        final byte[] t = Arrays.copyOfRange(app1, t0, app1.length);
+        final boolean le;
+        if (t[0] == 'I' && t[1] == 'I') le = true;
+        else if (t[0] == 'M' && t[1] == 'M') le = false;
+        else return null;
+        if (u16(t, 2, le) != 42) return null;
+        final Ifds d = new Ifds();
+        if (!readOne(t, (int) u32(t, 4, le), le, d.ifd0)) return null;
+        int exifAt = -1, gpsAt = -1;
+        for (Entry e : d.ifd0) {
+            if (e.tag == 0x8769) exifAt = (int) u32(e.data, 0, le);
+            else if (e.tag == 0x8825) gpsAt = (int) u32(e.data, 0, le);
+        }
+        if (exifAt > 0 && !readOne(t, exifAt, le, d.exif)) return null;
+        if (gpsAt > 0 && !readOne(t, gpsAt, le, d.gps)) return null;
+        return d;
+    }
+
+    private static boolean hasTag(List<Entry> l, int tag) {
+        for (Entry e : l) if (e.tag == tag) return true;
+        return false;
+    }
+
+    /** A complete APP1 segment again, in this class's own layout. */
+    public static byte[] fromIfds(Ifds d) {
+        if (d == null) return null;
+        if (d.gps.isEmpty()) d.ifd0.removeIf(e -> e.tag == 0x8825);
+        if (d.exif.isEmpty()) d.ifd0.removeIf(e -> e.tag == 0x8769);
+        if (!d.exif.isEmpty() && !hasTag(d.ifd0, 0x8769)) {
+            d.ifd0.add(new Entry(0x8769, T_LONG, new byte[4]));
+        }
+        if (!d.gps.isEmpty() && !hasTag(d.ifd0, 0x8825)) {
+            d.ifd0.add(new Entry(0x8825, T_LONG, new byte[4]));
+        }
+        final byte[] tiff = assemble(d.ifd0, d.exif, d.gps.isEmpty() ? null : d.gps);
+        if (tiff == null) return null;
+        final int len = 2 + 6 + tiff.length;
+        if (len > 0xFFFF) return null;
+        final byte[] out = new byte[2 + len];
+        out[0] = (byte) 0xFF;
+        out[1] = (byte) 0xE1;
+        out[2] = (byte) (len >> 8);
+        out[3] = (byte) len;
+        out[4] = 'E'; out[5] = 'x'; out[6] = 'i'; out[7] = 'f';
+        out[8] = 0; out[9] = 0;
+        System.arraycopy(tiff, 0, out, 10, tiff.length);
+        return out;
+    }
+
+    /**
+     * Replace the UserComment (0x9286) of an APP1 segment.
+     *
+     * <p>OPPO's readers look for one, and the value they want is a fixed token
+     * rather than a sentence: `ASCII\0\0\0oplus_8388608`. Every other entry
+     * survives -- the segment is rebuilt, not replaced, so the camera, the
+     * date, the lens and the GPS all come back.
+     *
+     * <p>Returns {@code app1} unchanged when it cannot be taken apart; a
+     * UserComment is not worth losing the rest of the metadata over.
+     */
+    public static byte[] withUserComment(byte[] app1, String comment) {
+        if (app1 == null || comment == null || comment.isEmpty()) return app1;
+        final Ifds d = readApp1(app1);
+        if (d == null) return app1;
+        d.exif.removeIf(e -> e.tag == 0x9286);
+        d.exif.add(userComment(comment));
+        // **A MakerNote is dropped, not carried.** It is a byte block full of
+        // offsets measured from inside the original TIFF; moving it into a
+        // rebuilt one leaves those offsets pointing at nothing, which is a
+        // worse lie than its absence. Nothing on this desk reads it, and the
+        // UserComment is what the reader we are writing for does read.
+        d.exif.removeIf(e -> e.tag == 0x927C);
+        final byte[] out = fromIfds(d);
+        return out != null ? out : app1;
+    }
+
     private static Entry shorts(int tag, int v) {
         return new Entry(tag, T_SHORT, new byte[]{(byte) (v & 0xFF), (byte) ((v >> 8) & 0xFF)});
     }
@@ -403,76 +578,51 @@ public final class JpegExif {
      * @return true when the segment landed; false means the file was left alone
      */
     public static boolean inject(File file, byte[] app1) {
-        if (file == null || app1 == null || app1.length < 10) return false;
-        File tmp = null;
+        if (file == null || app1 == null || app1.length < 14) return false;
+        File temp = null;
         try {
-            final byte[] head = new byte[65536];
-            final int have;
-            try (InputStream in = new FileInputStream(file)) {
-                have = readFully(in, head);
-            }
-            if (have < 4 || (head[0] & 0xFF) != 0xFF || (head[1] & 0xFF) != 0xD8) return false;
-
-            // The JFIF APP0 stays first, Exif goes next, and everything else --
-            // the ICC in APP2, the tables -- follows untouched. An APP1 already in
-            // the chain is dropped rather than duplicated, so running this twice
-            // leaves the same file.
-            final ByteArrayOutputStream prefix = new ByteArrayOutputStream();
-            int pos = 2;
-            boolean complete = false;
-            while (pos + 4 <= have) {
-                if ((head[pos] & 0xFF) != 0xFF) break;
-                final int marker = head[pos + 1] & 0xFF;
-                if (marker == 0xE1) {
-                    final int len = ((head[pos + 2] & 0xFF) << 8) | (head[pos + 3] & 0xFF);
-                    if (len < 2 || pos + 2 + len > have) break;
-                    pos += 2 + len;                   // an old segment: replaced
-                    continue;
+            temp = File.createTempFile(".spk-exif-", ".part", file.getAbsoluteFile().getParentFile());
+            try (java.io.DataInputStream in = new java.io.DataInputStream(
+                         new java.io.BufferedInputStream(new FileInputStream(file), 65536));
+                 OutputStream out = new java.io.BufferedOutputStream(new FileOutputStream(temp), 65536)) {
+                if (in.readUnsignedShort() != 0xffd8) return false;
+                out.write(0xff); out.write(0xd8);
+                boolean inserted = false;
+                for (;;) {
+                    if (in.readUnsignedByte() != 0xff) return false;
+                    int marker = in.readUnsignedByte(), prefix = 1;
+                    while (marker == 0xff && prefix < 256) { ++prefix; marker = in.readUnsignedByte(); }
+                    if (marker == 0 || marker == 0xff || marker == 0xd8) return false;
+                    if (!inserted && marker != 0xe0) { out.write(app1); inserted = true; }
+                    if (marker == 0xda) {
+                        for (int i = 0; i < prefix; i++) out.write(0xff);
+                        out.write(marker);
+                        final byte[] buf = new byte[262144];
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            if (n > 0) out.write(buf, 0, n);
+                            else { final int single = in.read(); if (single < 0) break; out.write(single); }
+                        }
+                        break;
+                    }
+                    if (marker == 0xd9) return false;
+                    final int len = in.readUnsignedShort();
+                    if (len < 2) return false;
+                    final byte[] payload = new byte[len - 2]; in.readFully(payload);
+                    if (marker == 0xe1 && CaptureExif.exifHeader(payload)) continue;
+                    // MPF offsets include the primary file size. Only rewrite a still
+                    // before its Motion Photo / Ultra HDR directory is constructed.
+                    if (marker == 0xe2 && payload.length >= 4 && payload[0] == 'M'
+                            && payload[1] == 'P' && payload[2] == 'F' && payload[3] == 0) return false;
+                    for (int i = 0; i < prefix; i++) out.write(0xff);
+                    out.write(marker); out.write(len >> 8); out.write(len & 255); out.write(payload);
                 }
-                if (marker != 0xE0) { complete = true; break; }
-                final int len = ((head[pos + 2] & 0xFF) << 8) | (head[pos + 3] & 0xFF);
-                if (len < 2 || pos + 2 + len > have) break;
-                prefix.write(head, pos, 2 + len);
-                pos += 2 + len;
             }
-            if (!complete) {
-                // Either the chain is longer than the buffer -- a sizeable ICC,
-                // which is legitimate and puts APP1 straight after SOI, where
-                // readers accept it -- or the file ended in the middle of it,
-                // which means the export is truncated and there is nothing here
-                // worth enhancing.
-                if (have < head.length) return false;
-                pos = 2;
-                prefix.reset();
-            }
-
-            tmp = new File(file.getParentFile(), file.getName() + ".exif.tmp");
-            try (OutputStream out = new FileOutputStream(tmp);
-                 InputStream in = new FileInputStream(file)) {
-                out.write(0xFF); out.write(0xD8);
-                prefix.writeTo(out);
-                out.write(app1);
-                long skip = pos;
-                while (skip > 0) {
-                    final long n = in.skip(skip);
-                    if (n <= 0) break;
-                    skip -= n;
-                }
-                final byte[] buf = new byte[262144];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            if (!tmp.renameTo(file)) {
-                // Same directory, so this only fails on a locked file; put it back.
-                try { file.delete(); } catch (Throwable ignored) { }
-                if (!tmp.renameTo(file)) return false;
-            }
-            tmp = null;
-            return true;
-        } catch (Throwable t) {
+            return temp.renameTo(file); // never delete the original to force a rename
+        } catch (IOException | SecurityException failure) {
             return false;
         } finally {
-            if (tmp != null) { try { tmp.delete(); } catch (Throwable ignored) { } }
+            if (temp != null) temp.delete();
         }
     }
 

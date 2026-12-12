@@ -244,20 +244,45 @@ float film_alpha(V2 st, const std::vector<float>& P) {
 }  // namespace
 
 // --- ① the canvas ------------------------------------------------------------
-bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh,
-                 int stride, Canvas& out, std::vector<uint8_t>* gate,
-                 std::vector<uint8_t>* film) {
+// `src` starts at the frame's row `frame_y0` and holds `frame_rows` of them,
+// but the clamping is the *frame's*, not the window's: a window that covers
+// every row the pixel reads is the whole frame as far as this arithmetic can
+// tell. That is what lets a hundred-megapixel canvas be built a band at a time
+// out of a frame that is itself spilled to the card.
+V3 sample_frame_window(float fx, float fy, int fw, int fh, const float* src, int stride,
+                       int frame_y0, int frame_rows) {
+    fx = clampf(fx, 0.0f, float(fw) - 1.0f);
+    fy = clampf(fy, 0.0f, float(fh) - 1.0f);
+    const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
+    const int x1 = std::min(x0 + 1, fw - 1), y1 = std::min(y0 + 1, fh - 1);
+    const float ax = fx - float(x0), ay = fy - float(y0);
+    const auto at = [&](int x, int y) {
+        int r = y - frame_y0;
+        if (r < 0) r = 0;
+        if (r >= frame_rows) r = frame_rows - 1;
+        const size_t i = size_t(stride) * (size_t(r) * size_t(fw) + size_t(x));
+        return V3{src[i], src[i + 1], src[i + 2]};
+    };
+    const V3 a = at(x0, y0), b = at(x1, y0), c = at(x0, y1), d = at(x1, y1);
+    return mix3(mix3(a, b, ax), mix3(c, d, ax), ay);
+}
+
+// A horizontal band of the canvas, [cy0, cy1), written as three planes so the
+// develop can take them without a de-interleave pass of its own. The coverage
+// bytes are the band's own rows: `cov_stride` columns, row 0 = canvas row cy0.
+bool canvas_band(const std::vector<float>& P, const float* frame, int fw, int fh,
+                 int stride, int frame_y0, int frame_rows,
+                 float* out_r, float* out_g, float* out_b, int out_stride,
+                 uint8_t* gate, uint8_t* film, int cov_stride,
+                 int cy0, int cy1) {
     if (P.size() < size_t(P_COUNT)) return false;
     const int cw = int(P[P_CW]), ch = int(P[P_CH]);
     if (cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0 || !frame) return false;
-    out.w = cw;
-    out.h = ch;
-    out.rgb.assign(size_t(cw) * size_t(ch) * 3, 0.0f);
-    if (gate) gate->assign(size_t(cw) * size_t(ch), 0);
-    if (film) film->assign(size_t(cw) * size_t(ch), 0);
+    if (cy0 < 0 || cy1 > ch || cy1 <= cy0) return false;
     const float W = P[P_FILM_W];
     const float px = P[P_PX];
-    parallel_rows(ch, [&](int y) {
+    parallel_rows(cy1 - cy0, [&](int ry) {
+        const int y = cy0 + ry;
         for (int x = 0; x < cw; ++x) {
             const V2 st = canvas_to_film(float(x), float(y), P);
             V3 e{0, 0, 0};
@@ -273,7 +298,7 @@ bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh
                 // once for the penumbra, once for the flare; one call here.)
                 const float d_gate = gate_sdf(sg, P);
                 const float cov = penumbra(d_gate, P[P_PENUMBRA]);
-                if (gate) (*gate)[size_t(y) * size_t(cw) + size_t(x)] =
+                if (gate) gate[size_t(ry) * size_t(cov_stride) + size_t(x)] =
                     uint8_t(clampf(cov, 0.0f, 1.0f) * 255.0f + 0.5f);
                 float sx = 0.0f, sy = 0.0f;
                 if (cov > 0.0f) {
@@ -284,7 +309,8 @@ bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh
                         sx = (P[P_GT0] + P[P_GH] - st.y) / px - 0.5f;
                         sy = (st.x - P[P_GS0]) / px - 0.5f;
                     }
-                    e = e + sample_frame(sx, sy, fw, fh, frame, stride) * cov;
+                    e = e + sample_frame_window(sx, sy, fw, fh, frame, stride,
+                                             frame_y0, frame_rows) * cov;
                 }
                 if (P[P_FLARE_AMP] > 0.0f && d_gate > -0.02f &&
                     d_gate < 6.0f * P[P_FLARE_WIDTH]) {
@@ -300,7 +326,8 @@ bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh
                         ex = (P[P_GT0] + P[P_GH] - in_t) / px - 0.5f;
                         ey = (in_s - P[P_GS0]) / px - 0.5f;
                     }
-                    const V3 edge_light = sample_frame(ex, ey, fw, fh, frame, stride);
+                    const V3 edge_light = sample_frame_window(ex, ey, fw, fh, frame, stride,
+                                                       frame_y0, frame_rows);
                     const float prof = std::exp(-maxf(d_gate, 0.0f) / P[P_FLARE_WIDTH]);
                     e = e + edge_light * (P[P_FLARE_AMP] * prof);
                 }
@@ -325,19 +352,91 @@ bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh
                 }
                 e = e + V3{P[P_FOG_R], P[P_FOG_G], P[P_FOG_B]} * fog;
             }
-            if (film && P[P_PERFORATED] > 0.5f) {
-                const float a = film_alpha(st, P);
-                (*film)[size_t(y) * size_t(cw) + size_t(x)] =
-                    uint8_t(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);
-            } else if (film) {
-                (*film)[size_t(y) * size_t(cw) + size_t(x)] = 255;
+            if (film) {
+                if (P[P_PERFORATED] > 0.5f) {
+                    const float a = film_alpha(st, P);
+                    film[size_t(ry) * size_t(cov_stride) + size_t(x)] =
+                        uint8_t(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+                } else {
+                    film[size_t(ry) * size_t(cov_stride) + size_t(x)] = 255;
+                }
             }
-            const size_t o = 3u * (size_t(y) * size_t(cw) + size_t(x));
-            out.rgb[o] = e.x;
-            out.rgb[o + 1] = e.y;
-            out.rgb[o + 2] = e.z;
+            const size_t o = size_t(ry) * size_t(out_stride) + size_t(x);
+            out_r[o] = e.x;
+            out_g[o] = e.y;
+            out_b[o] = e.z;
         }
     });
+    return true;
+}
+
+bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh,
+                 int stride, Canvas& out, std::vector<uint8_t>* gate,
+                 std::vector<uint8_t>* film) {
+    if (P.size() < size_t(P_COUNT)) return false;
+    const int cw = int(P[P_CW]), ch = int(P[P_CH]);
+    if (cw <= 0 || ch <= 0) return false;
+    out.w = cw;
+    out.h = ch;
+    out.rgb.assign(size_t(cw) * size_t(ch) * 3, 0.0f);
+    if (gate) gate->assign(size_t(cw) * size_t(ch), 0);
+    if (film) film->assign(size_t(cw) * size_t(ch), 0);
+    std::vector<float> pr(size_t(cw) * size_t(ch)), pg(size_t(cw) * size_t(ch)),
+                       pb(size_t(cw) * size_t(ch));
+    if (!canvas_band(P, frame, fw, fh, stride, 0, fh,
+                     pr.data(), pg.data(), pb.data(), cw,
+                     gate ? gate->data() : nullptr, film ? film->data() : nullptr, cw,
+                     0, ch)) return false;
+    parallel_rows(ch, [&](int y) {
+        const size_t row = size_t(y) * size_t(cw);
+        float* dst = out.rgb.data() + row * 3;
+        for (int x = 0; x < cw; ++x) {
+            dst[size_t(x) * 3 + 0] = pr[row + size_t(x)];
+            dst[size_t(x) * 3 + 1] = pg[row + size_t(x)];
+            dst[size_t(x) * 3 + 2] = pb[row + size_t(x)];
+        }
+    });
+    return true;
+}
+
+// The frame rows a canvas band reads. `sy` is affine in the canvas coordinates
+// (the scan's registration is one matrix), so the extremes sit at the band's
+// four corners; the gate's flare adds a sample at the pixel's own row clamped
+// into the gate, and a clamp can only move a row toward the gate. The result
+// is expanded by the one row a bilinear read reaches past.
+bool canvas_rows_source(const std::vector<float>& P, int fw, int fh,
+                        int cy0, int cy1, int* y0, int* y1) {
+    if (P.size() < size_t(P_COUNT)) return false;
+    const int cw = int(P[P_CW]), ch = int(P[P_CH]);
+    if (cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0) return false;
+    if (cy0 < 0 || cy1 > ch || cy1 <= cy0) return false;
+    const float px = P[P_PX];
+    const bool vertical = P[P_VERTICAL] > 0.5f;
+    float lo = 1e30f, hi = -1e30f;
+    const float xs[2] = {0.0f, float(cw - 1)};
+    const float ys[2] = {float(cy0), float(cy1 - 1)};
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            const V2 st = canvas_to_film(xs[a], ys[b], P);
+            const float sy = vertical ? (st.x - P[P_GS0]) / px - 0.5f
+                                      : (st.y - P[P_GT0]) / px - 0.5f;
+            if (sy < lo) lo = sy;
+            if (sy > hi) hi = sy;
+        }
+    }
+    if (P[P_FLARE_AMP] > 0.0f) {
+        const float gate_lo = 0.12f / px - 0.5f;
+        const float gate_hi = ((vertical ? P[P_GW] : P[P_GH]) - 0.12f) / px - 0.5f;
+        const float clo = clampf(lo, gate_lo, gate_hi);
+        const float chi = clampf(hi, gate_lo, gate_hi);
+        lo = std::min(lo, clo);
+        hi = std::max(hi, chi);
+    }
+    const int r0 = std::max(0, int(std::floor(lo)) - 1);
+    const int r1 = std::min(fh, int(std::floor(hi)) + 3);
+    if (r1 <= r0) return false;
+    *y0 = r0;
+    *y1 = r1;
     return true;
 }
 
@@ -476,21 +575,27 @@ constexpr float kBaseFog0[3] = {7.0f / 255.0f, 14.0f / 255.0f, 17.0f / 255.0f};
 constexpr float kBaseFog4[3] = {89.0f / 255.0f, 39.0f / 255.0f, 21.0f / 255.0f};
 constexpr float kFogFullLift = 90.0f / 255.0f;
 
-void print_after(const std::vector<float>& P, uint8_t* rgb, int w, int h,
-                 const uint8_t* gate, const uint8_t* film, const uint8_t* ink) {
+void print_after_rows(const std::vector<float>& P, uint8_t* rgb, int w, int h,
+                      const uint8_t* gate, const uint8_t* film, const uint8_t* ink,
+                      int cov_y0, int y0, int y1) {
     if (!rgb) return;
+    if (y0 < 0) y0 = 0;
+    if (y1 > h) y1 = h;
+    if (y1 <= y0) return;
     // The scan's light through a punch, measured on the first engine's render of
     // this same frame (248,237,233) -- a hair warm, not white. Per-stock spectra
     // would give this exactly; the three colours are baked inputs here (see
     // `Ctx`), so the measured value stands in until they are.
     const V3 light{248.0f / 255.0f, 237.0f / 255.0f, 233.0f / 255.0f};
     const V3 base_col{13.0f / 255.0f, 16.0f / 255.0f, 18.0f / 255.0f};
-    parallel_rows(h, [&](int y) {
+    parallel_rows(y1 - y0, [&](int ry) {
+        const int y = y0 + ry;
+        const size_t crow = size_t(y - cov_y0) * size_t(w);
         for (int x = 0; x < w; ++x) {
             const size_t i = size_t(y) * size_t(w) + size_t(x);
-            const float a = film ? float(film[i]) / 255.0f : 1.0f;   // film, not hole
-            const float c = gate ? float(gate[i]) / 255.0f : 1.0f;   // inside the gate
-            const float k = ink ? float(ink[i]) / 255.0f : 0.0f;     // a mark
+            const float a = film ? float(film[crow + size_t(x)]) / 255.0f : 1.0f;   // film, not hole
+            const float c = gate ? float(gate[crow + size_t(x)]) / 255.0f : 1.0f;   // inside the gate
+            const float k = ink ? float(ink[crow + size_t(x)]) / 255.0f : 0.0f;     // a mark
             if (a >= 0.999f && c >= 0.999f) continue;
             const size_t o = 3u * i;
             float th = 1.0f - a;                       // the hole / past the strip
@@ -515,6 +620,11 @@ void print_after(const std::vector<float>& P, uint8_t* rgb, int w, int h,
             }
         }
     });
+}
+
+void print_after(const std::vector<float>& P, uint8_t* rgb, int w, int h,
+                 const uint8_t* gate, const uint8_t* film, const uint8_t* ink) {
+    print_after_rows(P, rgb, w, h, gate, film, ink, 0, 0, h);
 }
 
 }  // namespace rebate

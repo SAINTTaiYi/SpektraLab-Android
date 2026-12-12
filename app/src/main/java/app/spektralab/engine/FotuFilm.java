@@ -136,7 +136,7 @@ public final class FotuFilm {
     public static final Set<String> DIRECT_READ = new HashSet<>(Arrays.asList(
             "aerochrome1443", "agfachrome100", "agfachrome200", "agfachrome50", "astia100f",
             "ektachromee100", "infraredcolor", "instaxmini", "instaxwide", "kodachrome200",
-            "kodachrome25", "kodachrome64", "provia100f", "velvia50"));
+            "kodachrome25", "kodachrome64", "provia100f", "velvia100", "velvia50"));
 
     /** One stock, as the shelf and the paper picker need it. */
     public static final class Stock {
@@ -249,6 +249,21 @@ public final class FotuFilm {
      * and skipped on every launch after the first.
      */
     public static File unpack(Context context, File root, String version) throws IOException {
+        return unpack(context, root, version, null);
+    }
+
+    /**
+     * One file at a time, for the launch plate's counter.
+     *
+     * <p>Only the copy reports; a tree that is already there calls nothing and
+     * returns, which is what the plate shows as {@code CACHED}.
+     */
+    public interface CopyProgress {
+        void onBegin(int files);
+        void onFile(int done, int total);
+    }
+
+    public static File unpack(Context context, File root, String version, CopyProgress progress) throws IOException {
         final File stamp = new File(root, ".unpacked-" + version);
         if (stamp.isFile() && intact(root)) {
             forgetOldStamps(root, stamp);
@@ -264,7 +279,9 @@ public final class FotuFilm {
             forgetOldStamps(root, stamp);
             return root;
         }
-        copyTree(context, "fotufilm", root);
+        final int total = progress == null ? 0 : assetCount(context, "fotufilm");
+        if (progress != null) progress.onBegin(total);
+        copyTree(context, "fotufilm", root, progress, new int[] { 0 }, total);
         // Not fatal if the marker cannot be written: the tree is complete, the
         // marker only saves the copy on the next launch.
         stamp.createNewFile();
@@ -340,7 +357,31 @@ public final class FotuFilm {
         try { return f.isFile() && f.length() > 0; } catch (Throwable t) { return false; }
     }
 
-    private static void copyTree(Context context, String assetPath, File destination) throws IOException {
+    /**
+     * How many files the APK carries under {@code assets/<tree>/}.
+     *
+     * <p>Read out of the zip's own directory, not by walking
+     * {@link android.content.res.AssetManager#list}: that walk is one call per
+     * file and would double the cost of the very copy it is drawing a bar for.
+     */
+    private static int assetCount(Context context, String tree) {
+        try (java.util.zip.ZipFile zip =
+                     new java.util.zip.ZipFile(new File(context.getPackageCodePath()))) {
+            final String prefix = "assets/" + tree + "/";
+            int n = 0;
+            final java.util.Enumeration<? extends java.util.zip.ZipEntry> it = zip.entries();
+            while (it.hasMoreElements()) {
+                final java.util.zip.ZipEntry e = it.nextElement();
+                if (!e.isDirectory() && e.getName().startsWith(prefix)) ++n;
+            }
+            return n;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static void copyTree(Context context, String assetPath, File destination,
+                                 CopyProgress progress, int[] seen, int total) throws IOException {
         final String[] children = context.getAssets().list(assetPath);
         if (children == null || children.length == 0) {
             final File parent = destination.getParentFile();
@@ -353,13 +394,15 @@ public final class FotuFilm {
                 int read;
                 while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
             }
+            if (progress != null) progress.onFile(++seen[0], total);
             return;
         }
         if (!destination.isDirectory() && !destination.mkdirs()) {
             throw new IOException("cannot create " + destination);
         }
         for (String child : children) {
-            copyTree(context, assetPath + "/" + child, new File(destination, child));
+            copyTree(context, assetPath + "/" + child, new File(destination, child),
+                    progress, seen, total);
         }
     }
 
@@ -378,6 +421,15 @@ public final class FotuFilm {
      *         caller reports as such
      */
     private static final Object RENDER_LOCK = new Object();
+
+    /** Lays the grain bank for `recordsPath` into `tableCacheDir`; see the native side. */
+    public static int prewarmGrain(String recordsPath, String tableCacheDir, int threads) {
+        load();
+        return nativePrewarmGrain(recordsPath, tableCacheDir, threads);
+    }
+
+    /** A mandatory output allocation failed with ENOSPC or EDQUOT. */
+    public static final int RESULT_STORAGE_FULL = 6;
 
     public static int process(String resources, String configPrefix, String photo,
                               String out, String stock, String paper,
@@ -420,6 +472,16 @@ public final class FotuFilm {
     }
 
     private static native int[] nativeDecodeImageToArgb(String path, int maxEdge);
+
+    /**
+     * Lays one stock's grain bank (13.5 MB) into the tile cache, on this thread.
+     *
+     * <p>Sixteen seconds of work that depends on nothing but the records file and
+     * the cache directory, so it can run beside a render instead of inside one --
+     * see `fh_prewarm_grain`. Returns 0 when the bank is on disk, 1 when it was
+     * already there, 2 when something is missing.
+     */
+    private static native int nativePrewarmGrain(String records, String tableCache, int threads);
 
     private static native int nativeProcess(String resources, String configPrefix, String photo,
                                             String out, String stock, String paper,
@@ -470,6 +532,29 @@ public final class FotuFilm {
     }
 
     private static native String nativeBuildInfo();
+
+    /**
+     * The host's own position inside the call that is running.
+     *
+     * <p>{@code fh_process} is one blocking call, but not one piece of work:
+     * it decodes the scene a band of rows at a time, develops 1080-row bands
+     * through the fused kernels, then encodes. Those loops publish atomics, so
+     * a status bar can show real numbers instead of a spinner.
+     *
+     * @return {@code {phase, done, total}} — phase 0 decode, 1 develop,
+     *         2 encode; {@code total} is the phase's own unit count and is 0
+     *         when that phase has nothing countable. Null if the host is not
+     *         loaded.
+     */
+    public static int[] progress() {
+        try {
+            return nativeProgress();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static native int[] nativeProgress();
 
     public static String lastLog() {
         try {

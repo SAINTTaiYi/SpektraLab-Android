@@ -253,23 +253,23 @@ public final class DeviceProbe {
 
     /** One line for the status bar. */
     public String describe() {
-        if (!valid) return "设备信息读取失败";
+        if (!valid) return Lang.t("设备信息读取失败");
         StringBuilder sb = new StringBuilder(device == null || device.isEmpty() ? "GPU" : device);
         if (maxStorageBufferRange > 0) {
             // "上限 X MP" used to be printed here from the binding range and
             // read as a hard ceiling. There is none: the renderer bands a frame
             // that does not fit one binding, and the import asks before it
             // shrinks anything.
-            sb.append(" · 单缓冲 ").append(Math.round(maxStorageBufferRange / 1048576.0)).append(" MiB（分块）");
+            sb.append(Lang.f(" · 单缓冲 %d MiB（分块）", Math.round(maxStorageBufferRange / 1048576.0)));
             if (canaryMeasured()) {
-                sb.append(" · 实测可到 ").append(Math.round(effectiveStorageRange() / 1048576.0)).append(" MiB");
+                sb.append(Lang.f(" · 实测可到 %d MiB", Math.round(effectiveStorageRange() / 1048576.0)));
             } else if (canaryRan && canaryPassed) {
-                sb.append(" · 实测确认");
+                sb.append(Lang.t(" · 实测确认"));
             } else if (canaryRan) {
-                sb.append(" · 实测未能突破");
+                sb.append(Lang.t(" · 实测未能突破"));
             }
         } else {
-            sb.append(" · 无单缓冲上限");
+            sb.append(Lang.t(" · 无单缓冲上限"));
         }
         return sb.toString();
     }

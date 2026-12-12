@@ -2,6 +2,7 @@
 app/build/native/
 app/build/classes/
 app/build/dex/
+app/build/compat-tests/
 app/build/apk/
 app/build/*.apk
 *.apk

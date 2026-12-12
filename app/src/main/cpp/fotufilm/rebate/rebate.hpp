@@ -118,6 +118,7 @@ struct Ctx {
     // The canvas ceiling the engine takes from the device. 0 = no limit; the
     // host passes its own budget in stage 3.
     uint64_t max_binding_bytes = 0, heap_bytes = 0;
+    bool disk_scene = false; // native JPEG whose canvas is composed by rows
     // The stock's own spectra, for the hole's CMY (the dye that cancels the
     // base). Empty = the hole carries no dye, which is what a stock with no
     // data gets; the host fills these from `stocks.bin` in stage 3.
@@ -141,6 +142,11 @@ bool layout(Ctx& ctx, uint32_t frame_w, uint32_t frame_h, OverscanLayout& out,
 void params_block(const Ctx& ctx, const OverscanLayout& L, std::vector<float>& P);
 
 std::vector<Mask> masks(Ctx& ctx, const OverscanLayout& L, std::string& error);
+
+// The date alone, on a bare frame (no rebate). `masks()` requires a valid
+// layout; this is the one legal invalid-layout case -- it draws the in-frame
+// branch `imprint_groups` already has for it.
+std::vector<Mask> masks_date_only(Ctx& ctx, const OverscanLayout& L, std::string& error);
 
 std::string geometry_json(const Ctx& ctx, const OverscanLayout& L);
 
@@ -166,6 +172,19 @@ bool canvas_pass(const std::vector<float>& P, const float* frame, int fw, int fh
                  int stride, Canvas& out,
                  std::vector<uint8_t>* gate = nullptr,
                  std::vector<uint8_t>* film = nullptr);
+// The same composite, one band of rows at a time: rows [cy0, cy1) as three
+// planes (for a develop that reads them as planes anyway), the band's coverage
+// bytes, and the frame window `src` starts at (row `frame_y0`, `frame_rows`
+// rows). A caller whose window covers every row the band reads gets the whole
+// frame's own arithmetic, bit for bit.
+bool canvas_band(const std::vector<float>& P, const float* frame, int fw, int fh,
+                 int stride, int frame_y0, int frame_rows,
+                 float* out_r, float* out_g, float* out_b, int out_stride,
+                 uint8_t* gate, uint8_t* film, int cov_stride,
+                 int cy0, int cy1);
+// The frame rows that band reads, clamped to [0, fh).
+bool canvas_rows_source(const std::vector<float>& P, int fw, int fh,
+                        int cy0, int cy1, int* y0, int* y1);
 // (2) an imprint's coverage, added as exposure.
 void add_mask(const Mask& m, Canvas& c);
 // (3) where there is no film, the density becomes the cmy that cancels the base.
@@ -178,5 +197,10 @@ void light_pass(const std::vector<float>& P, Canvas& c);
 // `gate`/`film`/`ink` are 8-bit planes (see `canvas_pass`), any may be null.
 void print_after(const std::vector<float>& P, uint8_t* rgb, int w, int h,
                  const uint8_t* gate, const uint8_t* film, const uint8_t* ink);
+// Rows [y0, y1) of the same pass. The coverage planes are the band's own, its
+// row 0 being canvas row `cov_y0`.
+void print_after_rows(const std::vector<float>& P, uint8_t* rgb, int w, int h,
+                      const uint8_t* gate, const uint8_t* film, const uint8_t* ink,
+                      int cov_y0, int y0, int y1);
 
 }  // namespace rebate

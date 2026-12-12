@@ -1,0 +1,28 @@
+--- a/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
++++ b/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
+@@ -1,6 +1,10 @@
+ #if defined(FOTUFILM_HALIDE_ANDROID_AOT)
+ 
+ #include "fotufilm_halide_android_develop.h"
++#include "fh_develop_narrow.h"
++#include <type_traits>
++#include <cstdlib>
++#include <cstdio>
+ #include "fotufilm_halide_android_print.h"
+ #include "fotufilm_halide_android_print_reversal.h"
+ #include "fotufilm_halide_android_print_monochrome.h"
+@@ -49,7 +53,13 @@
+     auto extra = Buffer<float>::make_interleaved(
+         additional_exposure ? const_cast<float *>(additional_exposure) : zero,
+         additional_exposure ? width : 1, additional_exposure ? height : 1, 4);
+-    return fotufilm_halide_android_develop(
++    static_assert(std::is_same_v<decltype(&fh_develop_narrow), decltype(&fotufilm_halide_android_develop)>);
++    const bool narrow = feature_mask == 0x802062e && !monochrome && !film_on &&
++                        additional_exposure == nullptr && configuration[FOTUFILM_CONFIG_GRAIN_MODE] == 0.f &&
++                        !std::getenv("FH_GENERIC");
++    if (std::getenv("FH_DECODE_LOG")) std::fprintf(stderr, "[develop] %s mask=%x (direct ABI)\n", narrow ? "exact-static" : "generic", feature_mask);
++    const auto develop = narrow ? &fh_develop_narrow : &fotufilm_halide_android_develop;
++    return develop(
+         red, green, blue, config, exposure, width, height,
+         resolved.mtf_sigma_0, resolved.mtf_sigma_1, resolved.mtf_sigma_2, resolved.mtf_luma_sigma,
+         resolved.mtf_radius_0, resolved.mtf_radius_1, resolved.mtf_radius_2, resolved.mtf_luma_radius,

@@ -265,96 +265,29 @@ final class MotionPhoto {
      * fixed point, which is the usual way this gets written wrong.
      */
     static byte[] segment(long videoLength, long timestampUs) {
-        final String xml =
-                "<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
-              + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
-              + "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
-              + "<rdf:Description rdf:about=\"\""
-              + " xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\""
-              + " xmlns:Container=\"http://ns.google.com/photos/1.0/container/\""
-              + " xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\""
-              + " GCamera:MotionPhoto=\"1\""
-              + " GCamera:MotionPhotoVersion=\"1\""
-              + " GCamera:MotionPhotoPresentationTimestampUs=\"" + timestampUs + "\">"
-              + "<Container:Directory><rdf:Seq>"
-              + "<rdf:li rdf:parseType=\"Resource\">"
-              + "<Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\"/>"
-              + "</rdf:li>"
-              + "<rdf:li rdf:parseType=\"Resource\">"
-              + "<Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\""
-              + " Item:Length=\"" + videoLength + "\" Item:Padding=\"0\"/>"
-              + "</rdf:li>"
-              + "</rdf:Seq></Container:Directory>"
-              + "</rdf:Description></rdf:RDF></x:xmpmeta>"
-              + "<?xpacket end=\"w\"?>";
-        final byte[] id = XMP_ID.getBytes(UTF8);
-        final byte[] body = xml.getBytes(UTF8);
-        final int len = 2 + id.length + 1 + body.length;
-        if (len > 0xFFFF) return null;
-        final byte[] seg = new byte[2 + len];
-        seg[0] = (byte) 0xFF;
-        seg[1] = (byte) 0xE1;
-        seg[2] = (byte) (len >> 8);
-        seg[3] = (byte) len;
-        System.arraycopy(id, 0, seg, 4, id.length);
-        seg[4 + id.length] = 0;
-        System.arraycopy(body, 0, seg, 5 + id.length, body.length);
-        return seg;
+        return segment(videoLength, timestampUs,
+                app.spektralab.compat.plan.LivePhotoSpec.KNOWN_GOOD_860);
     }
 
     /**
-     * {@code still} + {@code xmpSegment}, then {@code clip}, into {@code out}.
+     * The same segment, shaped by the device's policy.
      *
-     * <p>The segment goes after the last APPn/COM marker and before the first
-     * image marker (DQT/SOF), which is where every camera puts its XMP. The
-     * clip is appended after the EOI, which is what makes the file a motion
-     * photo: the still is a valid JPEG on its own, with a video behind it.
+     * <p>Three knobs, and they are separate because a release once changed all
+     * three at once and took the LIVE badge away on HyperOS 3 (gallery and
+     * WeChat) without leaving anyone able to say which one did it. The default
+     * spec is the shape of the file that worked, kept byte-for-byte as
+     * `tools/contract-tests/fixtures/live_xmp_860.bin`.
+     *
+     * <p>{@code v1MicroVideo} is the legacy Google block. Every vendor file
+     * measured on this desk -- Xiaomi's and OPPO's -- has none of it; it is
+     * here because the reader that needs it is not in this drawer, not because
+     * it helps.
      */
-    static boolean assemble(File still, byte[] xmpSegment, File clip, File out) {
-        try {
-            final byte[] jpeg = readAll(still);
-            if (jpeg == null || jpeg.length < 4) return false;
-            int at = 2;
-            while (at + 4 <= jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
-                final int m = jpeg[at + 1] & 0xFF;
-                if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) { at += 2; continue; }
-                final int len = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
-                if (len < 2 || at + 2 + len > jpeg.length) break;
-                final boolean app = (m >= 0xE0 && m <= 0xEF) || m == 0xFE;
-                if (!app) break;
-                at += 2 + len;
-            }
-            try (OutputStream os = new FileOutputStream(out)) {
-                os.write(jpeg, 0, at);
-                os.write(xmpSegment);
-                os.write(jpeg, at, jpeg.length - at);
-                try (InputStream in = new FileInputStream(clip)) {
-                    final byte[] buf = new byte[256 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                }
-            }
-            return out.length() == jpeg.length + xmpSegment.length + clip.length();
-        } catch (Throwable t) {
-            out.delete();
-            return false;
-        }
+    static byte[] segment(long videoLength, long timestampUs,
+                          app.spektralab.compat.plan.LivePhotoSpec spec) {
+        // One writer. `LivePhotoXmp.segment` is the implementation; this name
+        // survives because the golden fixture and the contract tests came first.
+        return app.spektralab.compat.format.LivePhotoXmp.segment(videoLength, timestampUs, spec);
     }
 
-    private static byte[] readAll(File f) {
-        try {
-            final long n = f.length();
-            if (n <= 0 || n > 64L * 1024 * 1024) return null;
-            final byte[] b = new byte[(int) n];
-            int off = 0;
-            try (InputStream in = new FileInputStream(f)) {
-                int r;
-                while (off < b.length && (r = in.read(b, off, b.length - off)) > 0) off += r;
-            }
-            if (off != b.length) return null;
-            return b;
-        } catch (Throwable t) {
-            return null;
-        }
-    }
 }

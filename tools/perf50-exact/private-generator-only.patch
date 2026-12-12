@@ -1,0 +1,37 @@
+--- a/Sources/FotufilmHalide/Pipeline/Cpu.h
++++ b/Sources/FotufilmHalide/Pipeline/Cpu.h
+@@ -243,29 +243,15 @@
+                      : channel == 2 ? input_b_(x, y) : Expr(0.0f);
+             },
+             source, source,
+-            Expr(monochrome_), Expr(grain_mode_), texture,
++            Expr(0), Expr(0), texture,
+             (features & FOTUFILM_FRAME_DENSITY_IN) != 0,
+             (features & FOTUFILM_FRAME_RECORD_EXPOSURE_IN) != 0,
+             (features & FOTUFILM_FRAME_LIGHT_OUT) != 0,
+-#if defined(FOTUFILM_HALIDE_AOT_GENERATOR)
+-            true,
+-#else
+-            false,
+-#endif
++            false, // host requires the exact compiled mask
+             "develop_", suffix};
+-        inputs.film_tiles = &film_tiles_;
+-        inputs.film_on = film_grain_ != 0;
+-        if (with_additional_exposure_) {
+-            additional_exposure_.dim(0).set_stride(4);
+-            additional_exposure_.dim(2).set_bounds(0, 4).set_stride(1);
+-            inputs.additional_record_exposure = [&](Expr px, Expr py, Expr channel) {
+-                // A disabled call binds one zero pixel, so bounds stay valid without a frame allocation.
+-                Expr value = additional_exposure_(
+-                    Halide::clamp(px, 0, additional_exposure_.dim(0).extent() - 1),
+-                    Halide::clamp(py, 0, additional_exposure_.dim(1).extent() - 1), channel);
+-                return Halide::select(additional_on_ != 0, value, 0.0f);
+-            };
+-        }
++        // Host dispatch requires colour, grain mode zero, no tile field,
++        // and no additional exposure. Keep the original +0.0 expression.
++        inputs.additional_record_exposure = [&](Expr,Expr,Expr) { return Expr(0.0f); };
+         graph::Developed developed = graph::build_develop(backend, inputs, x, y, c);
+ 
+         Func output = developed.developed;

@@ -8,6 +8,15 @@
 // lrglow.cpp — Lightroom Glow 重实现 (v2, normalized convolution)
 // 逆向来源：libLrAndroid.so (LR 12.0.0) 的 cr_stage_glow
 #include "lrglow.hpp"
+#include "glow_scratch.hpp"
+#include <mutex>
+#include <memory>
+#include <functional>
+
+#if __has_include("pipeline/glow_gpu.hpp")
+#include "pipeline/glow_gpu.hpp"
+#define LRGLOW_HAS_GPU_PLAN 1
+#endif
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -166,9 +175,9 @@ inline float lumaSqrt(float r, float g, float b) {
 
 struct Img {
     int w = 0, h = 0;
-    std::vector<float> v;                    // interleaved rgba(weight)
+    scratch::Plane v;                        // interleaved rgba(weight)
     Img() = default;
-    Img(int w_, int h_) : w(w_), h(h_), v(size_t(w_) * h_ * CH, 0.f) {}
+    Img(int w_, int h_) : w(w_), h(h_), v(size_t(w_) * h_ * CH) {}
     float* px(int x, int y) { return &v[(size_t(y) * w + x) * CH]; }
     const float* px(int x, int y) const { return &v[(size_t(y) * w + x) * CH]; }
 };
@@ -186,18 +195,20 @@ inline void accumulateScaled(Img& dst, const Img& src, float w) {
 Img resizedTo(const Img& s, int nw, int nh);
 
 
+void halfRow(float* dst, const float* top, const float* bottom, int w) {
+    for (int x = 0; x < (w + 1) / 2; ++x) {
+        const size_t x0 = size_t(2*x) * CH, x1 = size_t(std::min(2*x+1,w-1)) * CH;
+        const float* a = top + x0; const float* b = top + x1;
+        const float* c = bottom + x0; const float* e = bottom + x1;
+        float* o = dst + size_t(x) * CH;
+        for (int k = 0; k < CH; ++k) o[k] = (a[k] + b[k] + c[k] + e[k]) * 0.25f;
+    }
+}
+
 Img downsample(const Img& s) {
     Img d((s.w + 1) / 2, (s.h + 1) / 2);
-    for (int y = 0; y < d.h; ++y) {
-        const int y0 = std::min(2*y, s.h-1), y1 = std::min(2*y+1, s.h-1);
-        for (int x = 0; x < d.w; ++x) {
-            const int x0 = std::min(2*x, s.w-1), x1 = std::min(2*x+1, s.w-1);
-            const float* a = s.px(x0,y0); const float* b = s.px(x1,y0);
-            const float* c = s.px(x0,y1); const float* e = s.px(x1,y1);
-            float* o = d.px(x,y);
-            for (int k = 0; k < 4; ++k) o[k] = (a[k] + b[k] + c[k] + e[k]) * 0.25f;
-        }
-    }
+    for (int y = 0; y < d.h; ++y)
+        halfRow(d.px(0,y),s.px(0,2*y),s.px(0,std::min(2*y+1,s.h-1)),s.w);
     return d;
 }
 
@@ -230,7 +241,7 @@ void upsampleAdd(Img& dst, const Img& src, float weight) {
 const float kTap5[5] = {0.05f, 0.25f, 0.4f, 0.25f, 0.05f};
 
 void blur5TapPass(Img& im) {
-    std::vector<float> tmp(im.v.size());
+    scratch::Plane tmp(im.v.size());
     for (int y = 0; y < im.h; ++y) {
         for (int x = 0; x < im.w; ++x) {
             float acc[CH] = {0,0,0,0};
@@ -279,28 +290,40 @@ void blurBox1D(Img& im, int r, std::vector<float>& line) {
             for (int c = 0; c < CH; ++c) acc[c] += add[c] - sub[c];
         }
     }
-    // 纵向
-    for (int x = 0; x < im.w; ++x) {
-        float acc[CH] = {0,0,0,0};
+    // 纵向 —— **一行一行地扫，不是一列一列地扫。**
+    //
+    // 每一列的递推 `acc += add - sub` 与原来逐字相同（同一批指令、同一顺序、同一批
+    // 浮点数），只是把「先跑完第 0 列的 h 次」改成「一次跑完一整行、共 h 次」。原来
+    // 每写一个像素要跨 `w*CH` 字节，三个流全在 320 MB 的平面上乱跳：20 MP、r=23 时
+    // 这一趟要 2.5 秒。按行扫之后三个流都是连续的，`acc` 只有一行宽（80 KB，留在
+    // L2 里）。实测 20 MP 整条光晕 9.14 s -> 5.5 s，输出逐字节不变（`cmp` IDENTICAL）。
+    if (im.h > 0) {
+        const size_t row = size_t(im.w) * CH;
+        std::vector<float> accRow(row, 0.f);
         for (int i = -r; i <= r; ++i) {
-            const float* p = &line[(size_t(std::min(std::max(i,0), im.h-1))*im.w + x) * CH];
-            for (int c = 0; c < CH; ++c) acc[c] += p[c];
+            const float* p = &line[size_t(std::min(std::max(i, 0), im.h - 1)) * row];
+            for (size_t k = 0; k < row; ++k) accRow[k] += p[k];
         }
         for (int y = 0; y < im.h; ++y) {
-            float* o = im.px(x, y);
-            for (int c = 0; c < CH; ++c) o[c] = acc[c] * inv;
-            const float* add = &line[(size_t(std::min(y + r + 1, im.h-1))*im.w + x) * CH];
-            const float* sub = &line[(size_t(std::max(y - r, 0))*im.w + x) * CH];
-            for (int c = 0; c < CH; ++c) acc[c] += add[c] - sub[c];
+            float* o = im.px(0, y);
+            for (size_t k = 0; k < row; ++k) o[k] = accRow[k] * inv;
+            const float* add = &line[size_t(std::min(y + r + 1, im.h - 1)) * row];
+            const float* sub = &line[size_t(std::max(y - r, 0)) * row];
+            for (size_t k = 0; k < row; ++k) accRow[k] += add[k] - sub[k];
         }
     }
 }
 
-void blurGaussFast(Img& im, float sigma) {
-    if (sigma < 0.3f) return;
+int boxRadius(float sigma) {
+    if (sigma < 0.3f) return 0;
     // n 次 box 的等效 sigma： sigma^2 = n * ((2r+1)^2 - 1) / 12
     float t = sigma * sigma * 12.f / float(kBoxIters) + 1.f;   // (2r+1)^2
-    int r = std::max(1, int(std::lround((std::sqrt(t) - 1.f) * 0.5f)));
+    return std::max(1,int(std::lround((std::sqrt(t) - 1.f) * 0.5f)));
+}
+
+void blurGaussFast(Img& im, float sigma) {
+    const int r=boxRadius(sigma);
+    if (!r) return;
     std::vector<float> line;
     for (int i = 0; i < kBoxIters; ++i) blurBox1D(im, r, line);
 }
@@ -313,7 +336,7 @@ void blurTruncGauss(Img& im, float sigma) {
     for (int i = -r; i <= r; ++i) { float v = std::exp(-0.5f * float(i*i) / (sigma*sigma)); k[i+r] = v; sum += v; }
     for (auto& v : k) v /= sum;
 
-    std::vector<float> tmp(im.v.size());
+    scratch::Plane tmp(im.v.size());
     for (int y = 0; y < im.h; ++y)
         for (int x = 0; x < im.w; ++x) {
             float acc[CH] = {0,0,0,0};
@@ -382,7 +405,7 @@ void blurDirectional(Img& im, float lenPx, float angleDeg, bool twoSided, float 
     // wrong way for anyone who knows LR. With `+sin` the same photo frame at
     // slider 45 lands on LR's own export at |d| 6.51 instead of 12.81.
     const float dx = std::cos(a), dy = std::sin(a);
-    std::vector<float> out(im.v.size());
+    scratch::Plane out(im.v.size());
     // **Softness is live, and the mapping is not the identity.**
     //
     // I first read it as a dead knob: the two exports I had (the Motion baseline
@@ -479,60 +502,67 @@ void blurDirectional(Img& im, float lenPx, float angleDeg, bool twoSided, float 
         float g = 1.f - 0.0094f * ad;
         if (g < 0.5f) g = 0.5f;
         if (g < 0.9999f)
-            for (auto& v : out) v *= g;
+            for (size_t i = 0; i < out.size(); ++i) out[i] *= g;
     }
     im.v.swap(out);
 }
 
 // 提取：rgb*w 与 w 一起走金字塔，最后用 w 归一化（normalized convolution）
-Img extract(const float* rgb, int w, int h, float th) {
+void extractRow(const float* rgb, float* out, int w, float th) {
     if (g_raw) th = -9.f;
-    Img e(w, h);
     // 反汇编读出的完整公式（去饱和 + boost）实测会让暗部被抬 32 级（回归），
     // 这里保留「rgb × 权重」的简单形式 —— 暗部恒为 0，整体误差也更小。
     // 待查：0x2b0c2d4-320 的排序权重与 0x2b0c438 的 boost 系数。
     const float tLo = th - kKneeWidth;
     const float tHi = th + kKneeWidth;                 // 分母 = th+0.18
     const float gain = p_boost_gain;                   // v3 = amount 在 extract 里的值
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const float* s = &rgb[(size_t(y)*w + x) * 3];
-            float* d = e.px(x, y);
-            // 线性域：解码一次，后面全部用线性值（阈值表本来就是线性的）
-            float s0 = s[0], s1 = s[1], s2 = s[2];
-            if (g_curStyle >= 0 && g_linStyle[g_curStyle]) { s0 = to_lin(s0); s1 = to_lin(s1); s2 = to_lin(s2); }
-            const float R = std::max(s0, 0.f), G = std::max(s1, 0.f), B = std::max(s2, 0.f);
-            // ★ 实测反解：ext 在背景(luma 0.523, th 0.225) 必须是 0.062
-            //   -> w1 ≈ 0.22 -> t ≈ 0.29 -> 只有 t = luma - th 成立（除 0.18 或 th+0.18 都给 1.18→clamp 1）
-            // 分母 = knee 宽度 0.18（反汇编 0x2b0c2d4）
-            const float wt = smoothstep(clamp01((lumaSqrt(s0, s1, s2) - th) / kKneeWidth * kExtractGain));
-            // boost = 1 + v3 * smoothstep((sqrt(最小+中间) - 0.85) / -0.85)
-            float boost = 1.f;
-            if (gain > 0.f) {
-                const float minGB = std::min(G, B), maxGB = std::max(G, B);
-                const float secondMin = (minGB > R) ? R : minGB;
-                const float secondMax = (R > maxGB) ? R : maxGB;
-                const float sc = std::max((R + G + B) - secondMin - secondMax, 0.f);
-                const float w3 = smoothstep(clamp01((std::sqrt(sc) - 0.85f) / (-0.85f)));
-                boost = 1.f + gain * w3;
-            }
-            // ★ 亮度权重：LR 的 bloom 在暗处 1.83（远大于自身 0.05），说明它只从「更亮的地方」取光
-            //   注意 luma^1.5 = (sqrt(luma))^3，而 lumaSqrt 刚算过 sqrt(luma) ⇒ 零成本
-            float lw = 1.f;
-            const float lwK = (g_lw >= 0.f) ? g_lw : kLumaW;
-            if (lwK > 0.f) {
-                const float lv = lumaSqrt(s0, s1, s2);
-                const float e = 2.f * lwK;              // lw = lv^e = luma^(e/2)
-                lw = (e == 1.5f) ? (lv * std::sqrt(lv))    // 最常用：0.75 → luma^0.75
-                   : (e == 2.0f) ? (lv * lv)
-                   : (e == 3.0f) ? (lv * lv * lv)
-                   : std::pow(std::max(lv, 1e-4f), e);
-            }
-            const float k = wt * boost * lw;
-            d[0] = s0 * k; d[1] = s1 * k; d[2] = s2 * k;
-            d[3] = wt * lw;
+    // **Hoisted out of the pixel loop, and provably value-identical.** The style
+    // and the boost knobs are per-call constants that the loop used to re-read
+    // 20 million times, and `lumaSqrt` was computed twice per pixel (once for the
+    // weight, once for the luminance weight) -- same arguments, same result.
+    const bool lin = (g_curStyle >= 0 && g_linStyle[g_curStyle]);
+    const float lwK = (g_lw >= 0.f) ? g_lw : kLumaW;
+    const float lwE = 2.f * lwK;
+    for (int x = 0; x < w; ++x) {
+        const float* s = rgb + size_t(x)*3;
+        float* d = out + size_t(x)*CH;
+        // 线性域：解码一次，后面全部用线性值（阈值表本来就是线性的）
+        float s0 = s[0], s1 = s[1], s2 = s[2];
+        if (lin) { s0 = to_lin(s0); s1 = to_lin(s1); s2 = to_lin(s2); }
+        const float R = std::max(s0, 0.f), G = std::max(s1, 0.f), B = std::max(s2, 0.f);
+        // ★ 实测反解：ext 在背景(luma 0.523, th 0.225) 必须是 0.062
+        //   -> w1 ≈ 0.22 -> t ≈ 0.29 -> 只有 t = luma - th 成立（除 0.18 或 th+0.18 都给 1.18→clamp 1）
+        // 分母 = knee 宽度 0.18（反汇编 0x2b0c2d4）
+        const float lv = lumaSqrt(s0, s1, s2);
+        const float wt = smoothstep(clamp01((lv - th) / kKneeWidth * kExtractGain));
+        // boost = 1 + v3 * smoothstep((sqrt(最小+中间) - 0.85) / -0.85)
+        float boost = 1.f;
+        if (gain > 0.f) {
+            const float minGB = std::min(G, B), maxGB = std::max(G, B);
+            const float secondMin = (minGB > R) ? R : minGB;
+            const float secondMax = (R > maxGB) ? R : maxGB;
+            const float sc = std::max((R + G + B) - secondMin - secondMax, 0.f);
+            const float w3 = smoothstep(clamp01((std::sqrt(sc) - 0.85f) / (-0.85f)));
+            boost = 1.f + gain * w3;
         }
+        // ★ 亮度权重：LR 的 bloom 在暗处 1.83（远大于自身 0.05），说明它只从「更亮的地方」取光
+        //   注意 luma^1.5 = (sqrt(luma))^3，而 lumaSqrt 刚算过 sqrt(luma) ⇒ 零成本
+        float lw = 1.f;
+        if (lwK > 0.f) {
+            lw = (lwE == 1.5f) ? (lv * std::sqrt(lv))    // 最常用：0.75 → luma^0.75
+               : (lwE == 2.0f) ? (lv * lv)
+               : (lwE == 3.0f) ? (lv * lv * lv)
+               : std::pow(std::max(lv, 1e-4f), lwE);
+        }
+        const float k = wt * boost * lw;
+        d[0] = s0 * k; d[1] = s1 * k; d[2] = s2 * k;
+        d[3] = wt * lw;
     }
+}
+
+Img extract(const float* rgb, int w, int h, float th) {
+    Img e(w,h);
+    for (int y=0; y<h; ++y) extractRow(rgb + size_t(y)*w*3,e.px(0,y),w,th);
     return e;
 }
 
@@ -622,20 +652,43 @@ Img buildCore(const Img& ext, float sigmaFull, Img& lowOut) {
     return c;
 }
 
-Img buildBloom(const Img& ext, const Params& p) {
-    const bool linearStyle = (p.style == kMotion || p.style == kStreak);
-    const float radius = spreadRadius(p.style, p.spread, std::min(ext.w, ext.h)) * g_radScale[(p.style>=0&&p.style<5)?p.style:1];  // 用短边（实测校准）
-    int L = chooseLevel(ext.w, ext.h, p.style, radius);
-
-    if (linearStyle) {
-        // **chooseLevel treats these two differently on purpose: it only
-        // coarsens once the frame is over 4.37 MP, because LR blurs on the GPU
-        // where a 512-tap pass is free. Here it is O(R) on the CPU, and a
-        // 3.1 MP frame at level 0 cost 9 seconds.** Pin them to 1/8..1/16:
-        // 8 px bar on a 2048 frame, ~6 M samples, well under a second.
-        L = std::min(std::max(L, 2), 3);
-        if (g_lineLevel >= 0) L = g_lineLevel;
+struct BloomSetup {
+    const bool linearStyle;
+    const int si;
+    const float radius;
+    int L;
+    BloomSetup(int w, int h, const Params& p)
+        : linearStyle(p.style == kMotion || p.style == kStreak),
+          si((p.style >= 0 && p.style < 5) ? p.style : 1),
+          radius(spreadRadius(p.style, p.spread, std::min(w,h)) * g_radScale[si]),
+          L(chooseLevel(w,h,p.style,radius)) {
+        if (linearStyle) {
+            // **chooseLevel treats these two differently on purpose: it only
+            // coarsens once the frame is over 4.37 MP, because LR blurs on the GPU
+            // where a 512-tap pass is free. Here it is O(R) on the CPU, and a
+            // 3.1 MP frame at level 0 cost 9 seconds.** Pin them to 1/8..1/16:
+            // 8 px bar on a 2048 frame, ~6 M samples, well under a second.
+            L = std::min(std::max(L, 2), 3);
+            if (g_lineLevel >= 0) L = g_lineLevel;
+        }
     }
+    float sigma(int k) const {
+        float sg = radius / float(1 << k) * kSigmaScale;
+        if (k == 0) sg = std::min(radius * g_s0[si], kCoarseSigma);
+        else if (k <= kFineLevels) sg = std::min(sg, kCoarseSigma * 2.f);
+        return std::max(0.6f, sg);
+    }
+    float weight(int k) const { return std::pow(g_lbStyle[si], -float(k)); }
+};
+
+float directionalLength(int w,int h, const Params& p, int si) {
+    return std::max(2.f,p.spread * float(std::max(w,h)) * 0.5f * g_radScale[si]);
+}
+
+Img buildBloom(const Img& ext, const Params& p) {
+    const BloomSetup setup(ext.w,ext.h,p);
+    int L=setup.L;
+    const bool linearStyle=setup.linearStyle;
     if (linearStyle) {
         auto t0 = std::chrono::steady_clock::now();
         Img cur = ext;
@@ -646,7 +699,7 @@ Img buildBloom(const Img& ext, const Params& p) {
         // smear's finest detail (invisible at 4 % of the frame).
         float lenPx = 0.f;
         for (int tries = 0; tries < 4; ++tries) {
-            lenPx = std::max(2.f, p.spread * float(std::max(cur.w, cur.h)) * 0.5f * g_radScale[(p.style>=0&&p.style<5)?p.style:1]);
+            lenPx = directionalLength(cur.w,cur.h,p,setup.si);
             const double work = double(cur.w) * cur.h * (2.0 * lenPx + 1.0);
             if (work <= 8.0e7) break;
             cur = downsample(cur);
@@ -679,24 +732,50 @@ Img buildBloom(const Img& ext, const Params& p) {
     for (int k = 1; k <= L; ++k) lv.push_back(downsample(lv.back()));
     // ★ 性能：全分辨率层只做小 sigma 补细节；大 sigma 放在粗层
     //   k=0 上跑 radius(=900)*0.4=360 的卷积是 16 秒的根源（721 tap × 3.7MP）
-    for (int k = 0; k <= L; ++k) {
-        float sg = radius / float(1 << k) * kSigmaScale;
-        if (k == 0) sg = radius * g_s0[(p.style>=0&&p.style<5)?p.style:1];   // **细核**：LR 的 PSF 是「紧核 + 宽裙」
-        if (k == 0) sg = std::min(sg, kCoarseSigma);      // 细节层封顶
-        else if (k <= kFineLevels) sg = std::min(sg, kCoarseSigma * 2.f);
-        blurGaussFast(lv[k], std::max(0.6f, sg));
-    }
-    // ★ 逐级上采样：从最粗层开始，每级只放大到上一层的尺寸
-    //   （原来是 5 次都跑到全分辨率 = 5×3.7MP 的双线性）
-    const float LB = g_lbStyle[(p.style>=0&&p.style<5)?p.style:1];
-    Img acc = scaled(lv[L], std::pow(LB, -float(L)));
+    for (int k = 0; k <= L; ++k) blurGaussFast(lv[k],setup.sigma(k));
+    Img acc = scaled(lv[L],setup.weight(L));
     for (int k = L - 1; k >= 0; --k) {
-        acc = resizedTo(acc, lv[k].w, lv[k].h);
-        accumulateScaled(acc, lv[k], std::pow(LB, -float(k)));
+        acc = resizedTo(acc,lv[k].w,lv[k].h);
+        accumulateScaled(acc,lv[k],setup.weight(k));
     }
     if (acc.w != ext.w || acc.h != ext.h) acc = resizedTo(acc, ext.w, ext.h);
     return acc;
 }
+
+#ifdef LRGLOW_HAS_GPU_PLAN
+// The numbers `extract` + `buildBloom` are about to use, in the form the device
+// path wants. Directional styles stay on the host: their pyramid is a different
+// machine (one axis, fractional taps, a seal pass).
+bool buildPlan(int w, int h, const Params& p, float th, spk::glow::Plan& plan) {
+    if (p.style == kMotion || p.style == kStreak) return false;
+    const int si = (p.style >= 0 && p.style < 5) ? p.style : 1;
+    const float radius = spreadRadius(p.style, p.spread, std::min(w, h)) * g_radScale[si];
+    const int L = chooseLevel(w, h, p.style, radius);
+    if (L < 0 || L > 7) return false;
+    plan.levels = L;
+    const float LB = g_lbStyle[si];
+    for (int k = 0; k <= L; ++k) {
+        float sg = radius / float(1 << k) * kSigmaScale;
+        if (k == 0) sg = std::min(radius * g_s0[si], kCoarseSigma);
+        else if (k <= kFineLevels) sg = std::min(sg, kCoarseSigma * 2.f);
+        sg = std::max(0.6f, sg);
+        int r = 0;
+        if (sg >= 0.3f) {
+            const float t = sg * sg * 12.f / float(kBoxIters) + 1.f;
+            r = std::max(1, int(std::lround((std::sqrt(t) - 1.f) * 0.5f)));
+        }
+        plan.box_r[k] = r;
+        plan.level_w[k] = std::pow(LB, -float(k));
+    }
+    plan.th = th;
+    plan.knee = kKneeWidth;
+    plan.boost_gain = p_boost_gain;
+    plan.lw_e = 2.f * ((g_lw >= 0.f) ? g_lw : kLumaW);
+    plan.extract_gain = kExtractGain;
+    plan.linear = (g_curStyle >= 0 && g_linStyle[g_curStyle]) ? 1 : 0;
+    return true;
+}
+#endif
 
 } // anonymous namespace
 
@@ -795,11 +874,14 @@ void warmthGain(int style, float warmth, float o[3]) {
     o[0] = c[0]; o[1] = c[1]; o[2] = c[2];
 }
 
+GpuHooks g_hooks;
+
 void set_boost_gain(float g) { p_boost_gain = g; }
 void set_sigma_scale(float v) { kSigmaScale = v; }
 void set_amount_scale(float v) { kAmountScale = v; }
 void set_norm_floor(float v) { kNormFloor = v; }
 void set_extract_gain(float v) { kExtractGain = v; }
+void set_gpu_hooks(const GpuHooks& hooks) { g_hooks = hooks; }
 void set_th(float hi, float lo) { kThHi = hi; kThLo = lo; }
 void set_layer_base(float v) { kLayerBase = v; }
 
@@ -819,13 +901,10 @@ void debugStageTiming(int w,int h,const Params&p,const std::vector<float>&rgbIn)
     printf("  apply(total) : %7.1f ms\n", ms(t2));
 }
 
-void apply(float* rgb, int w, int h, const Params& p, const float* mask) {
-    const bool amountStyleLerp = (p.style == kDiffusion);   // Process_32 分支 C
-    const bool linearStyle = (p.style == kMotion || p.style == kStreak);
-    if (!rgb || w <= 0 || h <= 0) return;
-    const float amount = clamp01(p.amount);
-    if (amount <= 0.f) return;
-
+namespace {
+// Preview and export read the same per-style globals, never concurrently.
+std::mutex render_mutex;
+void initGlowEnvironment() {
     static bool envDone = false;
     if (!envDone) {
         envDone = true;
@@ -867,218 +946,486 @@ void apply(float* rgb, int w, int h, const Params& p, const float* mask) {
             if (const char* e = getenv(b)) g_lbStyle[i] = atof(e);
         }
     }
+}
+} // namespace
 
-    const float th = thresholdFor(p.style, clamp01(p.range));
-    g_curStyle = (p.style >= 0 && p.style < 5) ? p.style : 1;
-    Img ext = extract(rgb, w, h, th);
-    Img acc = buildBloom(ext, p);
-
-    const int siC = (p.style >= 0 && p.style < 5) ? p.style : 1;
-    const float coreK = g_coreK[siC] * amount;
-    Img core, coreLow;
-    bool haveCore = false;
-    if (coreK > 0.f) {
-        core = buildCore(ext, std::max(1.5f, g_coreSig * float(std::min(w, h))), coreLow);
-        haveCore = true;
+namespace {
+class Composite {
+    const Params& p;
+    const Img& core;
+    const Img& coreLow;
+    const float amount;
+    const int siC;
+    const bool haveCore, linearStyle;
+    const float coreK;
+    float gTint[3], sAdd, hpGain;
+    FILE* dF;
+    static constexpr float numBase = 0.f;
+public:
+    Composite(int w, int h, const Params& p_, const Img& c, const Img& low)
+        : p(p_), core(c), coreLow(low), amount(clamp01(p.amount)),
+          siC((p.style >= 0 && p.style < 5) ? p.style : 1),
+          haveCore(c.w > 0), linearStyle(p.style==kMotion || p.style==kStreak),
+          coreK(g_coreK[siC]*amount) {
+        static FILE* dump = NULL;
+        if (g_dumpField && !dump) { dump=fopen(g_dumpField,"wb"); if (dump) { fwrite(&w,4,1,dump); fwrite(&h,4,1,dump); } }
+        warmthGain(p.style, p.warmth, gTint);
+    
+        // ★ 常量提到循环外（原来每像素一次 pow + 一次 getenv，慢了约 2 倍）
+        const float rng = clamp01(p.range);
+        sAdd = kAddS1 + std::pow(rng, kAddP) * (kAddS0 - kAddS1);
+        hpGain = clamp01(std::pow(rng, kHiProtP));
+        // 分子常数：默认 = kBloomBase * 分母C，保证「无参与像素时 bloom = kBloomBase」
+        // **A streak has no constant floor.** kBloomBase exists because a halo lifts
+        // the whole frame a little even where no highlight is near (that is what LR
+        // does at range 0). A directional smear is the opposite: only the lit parts
+        // travel, everything else must stay put -- with the floor it just brightened
+        // the shadows and looked like nothing happened.
+        dF = dump;
     }
 
-    static FILE* dF = NULL;
-    if (g_dumpField && !dF) { dF = fopen(g_dumpField, "wb"); if (dF) { fwrite(&w,4,1,dF); fwrite(&h,4,1,dF); } }
-    float gTint[3]; warmthGain(p.style, p.warmth, gTint);
+    void pixel(int x, int y, const float* a, float* o, float maskWeight) const {
+        const float wavg = a[3];
+        // **Never skip on a small weight.** Skipping made "no highlight"
+        // pixels keep bloom = 0 while their neighbours (weight 1e-7) got the
+        // constant floor 0.45 -- a hard edge shaped like the highlight's
+        // dilated outline, 32 px wide when the coarse level is 1/32. The
+        // formula already fades smoothly to kBloomBase as the weight goes to
+        // zero, so the skip was only ever a bug.
+        // **True convolution, not a normalised average.** Dividing by Σw makes
+        // the glow's strength independent of how much light is around -- which is
+        // why spread and amount barely changed the total in our model while LR's
+        // scaled 0.32x..1.0x. With a constant divisor the strength follows the
+        // light that is actually there, and the far field decays to nothing on
+        // its own (no floor needed).
+        // **Two normalisations, on purpose.** A directional smear is an average
+        // *along a path*: dividing by the summed weights keeps a uniform streak
+        // at the same brightness no matter how long it is (that is what a real
+        // motion blur does, and what our Motion/Streak calibration was fitted
+        // against). An isotropic bloom is a convolution: its magnitude follows
+        // the light that is actually nearby. Using the convolution for the
+        // streaks too made Motion's |d| go 5.67 -> 10.02, so the split stays.
+        const float wsum = (linearStyle || g_normStyle[(p.style>=0&&p.style<5)?p.style:1])
+                         ? (wavg * sAdd + kDenomFloor) : sAdd;
 
-    // ★ 常量提到循环外（原来每像素一次 pow + 一次 getenv，慢了约 2 倍）
-    const float rng = clamp01(p.range);
-    const float sAdd = kAddS1 + std::pow(rng, kAddP) * (kAddS0 - kAddS1);
-    const float hpGain = clamp01(std::pow(rng, kHiProtP));
-    // 分子常数：默认 = kBloomBase * 分母C，保证「无参与像素时 bloom = kBloomBase」
-    // **A streak has no constant floor.** kBloomBase exists because a halo lifts
-    // the whole frame a little even where no highlight is near (that is what LR
-    // does at range 0). A directional smear is the opposite: only the lit parts
-    // travel, everything else must stay put -- with the floor it just brightened
-    // the shadows and looked like nothing happened.
-    const float numBase = 0.f;
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const float* a = acc.px(x, y);
-            const float wavg = a[3];
-            // **Never skip on a small weight.** Skipping made "no highlight"
-            // pixels keep bloom = 0 while their neighbours (weight 1e-7) got the
-            // constant floor 0.45 -- a hard edge shaped like the highlight's
-            // dilated outline, 32 px wide when the coarse level is 1/32. The
-            // formula already fades smoothly to kBloomBase as the weight goes to
-            // zero, so the skip was only ever a bug.
-            // **True convolution, not a normalised average.** Dividing by Σw makes
-            // the glow's strength independent of how much light is around -- which is
-            // why spread and amount barely changed the total in our model while LR's
-            // scaled 0.32x..1.0x. With a constant divisor the strength follows the
-            // light that is actually there, and the far field decays to nothing on
-            // its own (no floor needed).
-            // **Two normalisations, on purpose.** A directional smear is an average
-            // *along a path*: dividing by the summed weights keeps a uniform streak
-            // at the same brightness no matter how long it is (that is what a real
-            // motion blur does, and what our Motion/Streak calibration was fitted
-            // against). An isotropic bloom is a convolution: its magnitude follows
-            // the light that is actually nearby. Using the convolution for the
-            // streaks too made Motion's |d| go 5.67 -> 10.02, so the split stays.
-            const float wsum = (linearStyle || g_normStyle[(p.style>=0&&p.style<5)?p.style:1])
-                             ? (wavg * sAdd + kDenomFloor) : sAdd;
-            float* o = &rgb[(size_t(y) * w + x) * 3];
+        // ★★ Process_32 的真实主线是**分支 B（纯加性）**，实测确认：
+        //   shim32 直接调 LR 的 Process_32：out = 0.8 + k*bloom（线性，无 clamp、无 lerp）
+        //   公式：out[c] += k * bloom[c]，k = amount（没有 wself、没有 min(bloom,1)）
+        //   暗部不动的原因不是 lerp 抵消，而是那里 bloom = 0（extract 的 w1 = 0）。
+        // ★ 关键：无高光处应退回 out（而不是常数），否则 bloom 被压缩抬底
+        // ★ 累积式（LR 实测 bloom 可达 2.5 > 1，只有 Σ 能做到）：bloom = Σ(rgb·w1)·gain
+        // ★ 常数底兜底：无参与像素时 bloom → kBloomBase（不是 0），否则整幅会被拉暗
+        float bv[3] = {(a[0]*kBloomGain + numBase)/wsum,
+                       (a[1]*kBloomGain + numBase)/wsum,
+                       (a[2]*kBloomGain + numBase)/wsum};
+        // ★ 高光保护：亮处 bloom 拉回 out（LR r=100 时亮部 −1、暗部 +67）
+        const float lmA = lumaSqrt(o[0], o[1], o[2]);
+        // 保护强度随 range 增长（LR: r=0 时亮部 −15.5，r=100 时 −1.0）
+        const float hp = clamp01((lmA - kHiProtLo) / (kHiProtHi - kHiProtLo))
+                       * hpGain * g_hpScale;
+        if (hp > 0.f) for (int c = 0; c < 3; ++c) bv[c] += hp * (o[c] - bv[c]);
+        // ★ bloom 的对比度拉伸：我的 bloom 太"平"（中间调 +14、中高调 −8.6），
+        //   LR 保留更多对比度 ⇒ 绕 kBloomMid 拉开
+        for (int c = 0; c < 3; ++c)
+            bv[c] = kBloomMid + (bv[c] - kBloomMid) * kBloomContrast;
+        // **Motion and streak keep their own colour.** A halo is neutral and
+        // greyscale plus the warmth ramp is right for it, but a streak is the
+        // picture smeared along one axis -- greyscaling it left only a faint
+        // overall lift, which is why the panel looked dead. Everything else
+        // still goes through the ramp (measured 2.98 against 3.99 in RGB).
+        if (linearStyle) {
+            for (int c = 0; c < 3; ++c) bv[c] *= kBloomGray;
+        } else {
+            const float bl = 0.25f * (bv[0] + 2.f * bv[1] + bv[2]) * kBloomGray;
+            for (int c = 0; c < 3; ++c) bv[c] = bl * gTint[c];
+        }
 
-            // ★★ Process_32 的真实主线是**分支 B（纯加性）**，实测确认：
-            //   shim32 直接调 LR 的 Process_32：out = 0.8 + k*bloom（线性，无 clamp、无 lerp）
-            //   公式：out[c] += k * bloom[c]，k = amount（没有 wself、没有 min(bloom,1)）
-            //   暗部不动的原因不是 lerp 抵消，而是那里 bloom = 0（extract 的 w1 = 0）。
-            // ★ 关键：无高光处应退回 out（而不是常数），否则 bloom 被压缩抬底
-            // ★ 累积式（LR 实测 bloom 可达 2.5 > 1，只有 Σ 能做到）：bloom = Σ(rgb·w1)·gain
-            // ★ 常数底兜底：无参与像素时 bloom → kBloomBase（不是 0），否则整幅会被拉暗
-            float bv[3] = {(a[0]*kBloomGain + numBase)/wsum,
-                           (a[1]*kBloomGain + numBase)/wsum,
-                           (a[2]*kBloomGain + numBase)/wsum};
-            // ★ 高光保护：亮处 bloom 拉回 out（LR r=100 时亮部 −1、暗部 +67）
-            const float lmA = lumaSqrt(o[0], o[1], o[2]);
-            // 保护强度随 range 增长（LR: r=0 时亮部 −15.5，r=100 时 −1.0）
-            const float hp = clamp01((lmA - kHiProtLo) / (kHiProtHi - kHiProtLo))
-                           * hpGain * g_hpScale;
-            if (hp > 0.f) for (int c = 0; c < 3; ++c) bv[c] += hp * (o[c] - bv[c]);
-            // ★ bloom 的对比度拉伸：我的 bloom 太"平"（中间调 +14、中高调 −8.6），
-            //   LR 保留更多对比度 ⇒ 绕 kBloomMid 拉开
-            for (int c = 0; c < 3; ++c)
-                bv[c] = kBloomMid + (bv[c] - kBloomMid) * kBloomContrast;
-            // **Motion and streak keep their own colour.** A halo is neutral and
-            // greyscale plus the warmth ramp is right for it, but a streak is the
-            // picture smeared along one axis -- greyscaling it left only a faint
-            // overall lift, which is why the panel looked dead. Everything else
-            // still goes through the ramp (measured 2.98 against 3.99 in RGB).
-            if (linearStyle) {
-                for (int c = 0; c < 3; ++c) bv[c] *= kBloomGray;
-            } else {
-                const float bl = 0.25f * (bv[0] + 2.f * bv[1] + bv[2]) * kBloomGray;
-                for (int c = 0; c < 3; ++c) bv[c] = bl * gTint[c];
+        // **Per-style gain.** With a true convolution the bloom's magnitude is
+        // the light that is actually there, and a two-sided streak spreads the
+        // same light over twice the path -- so the five styles no longer share
+        // one scale. Each number below is fitted so our field matches LR's on
+        // the same base (glow-off export), see the table in the memory entry.
+        // ★ 1.6.13 标定（照片 |d|：光华 2.96→1.22、动感 5.77→3.92、拖影 8.44→7.05、
+        //   光晕：脉冲 r=20 5.5→62，照片仍为零误触）
+        // 光华/动感/拖影在**线性域**合成（LR 的做法），增益按照片全局重标；
+        // 漫射/光晕留在 gamma 域（见 g_linStyle）。
+        static const float kStyleGain[5] = { 0.090f, 1.510f, 10.40f, 2.100f, 2.500f };
+        const int si = (p.style >= 0 && p.style < 5) ? p.style : 1;
+        const float kR = kStyleGain[si] * amount * spreadGain(p.style, p.spread) * g_gainScale[si];
+        float k = kR;
+        k *= maskWeight;
+        if (dF) { fwrite(bv, 4, 3, dF); const float lv2 = o[0]*0.25f+o[1]*0.5f+o[2]*0.25f; fwrite(&lv2, 4, 1, dF); }
+        if (k <= 0.f) return;
+
+        // ★★★ 归一化卷积：bloom = Σ(rgb·w) / Σw（亮部不摊薄、暗部取高光色）
+        // ★★ 真值定案（DCIM/1794777539029 + LR 导出）：
+        //   暗部 +17、亮部 -10、全局 +2 —— 是 lerp 的特征（加性会全图 +70）。
+        //   所以所有 style 都是 lerp：out += k*(bloom - min(out,1))
+        // ★ 无 clamp 的 lerp：min(oc,1) 会让亮部的负 delta 永远为 0（实测亮部要 -10）
+        // **A smear adds light, it does not move the frame towards it.**
+        // lerp darkened every pixel with no bloom by k (40 % at amount 100),
+        // so the shadows fell instead of the highlights spreading.
+        {
+            // **The light is white; only the gate is luminance.**
+            //
+            // Measured against LR on the same base (its own glow-off export
+            // as the reference, so the develop cancels): Bloom adds
+            // 3.69 / 3.40 / 3.57 and Motion 8.71 / 8.82 / 8.55 -- the same
+            // amount to every channel. Comparing each channel with *its own*
+            // value (what this used to do) pulled green down 1.8 levels and
+            // pushed red and blue up: the frame went magenta, and that is
+            // the half of "the export looks different" that was ours.
+            const float lo = o[0] * 0.25f + o[1] * 0.5f + o[2] * 0.25f;
+            const float bl0 = (gTint[0] > 1e-5f) ? bv[0] / gTint[0] : 0.f;
+            const int  md = g_mode ? g_mode : g_comp[si];
+            const float lit = (md == 1) ? bl0 : (bl0 - lo);
+            const float gm = neutralMean(p.style);  // 固定锚点，不是当前染色的均值
+            if (g_linStyle[si]) {
+                // ★★★ **LR adds light in linear; we used to add it to the gamma
+                // value.** A shadow pixel at 8-bit 12 is linear 0.0039: +0.001 of
+                // linear light is +3.3 levels on screen, while the same +0.001
+                // added to the gamma value is +0.26. That factor of 12.9 is why
+                // our point-source response was 4-8x weaker than LR's on a pulse
+                // while large areas matched, and why LR's own field reads as a
+                // veil that is *stronger in the dark* (0.059) than in the light
+                // (0.038) -- an ordering that cannot come out of a gamma-domain
+                // blend. Modes 0/1/3 map one-to-one onto the gamma versions.
+                float lin[3] = { to_lin(o[0]), to_lin(o[1]), to_lin(o[2]) };
+                const float lol = 0.25f * lin[0] + 0.5f * lin[1] + 0.25f * lin[2];
+                const float bl0l = (gTint[0] > 1e-5f) ? bv[0] / gTint[0] : 0.f;
+                float dl[3] = {0.f, 0.f, 0.f};
+                if (md == 3) {
+                    const float pe = g_pexp[siC];
+                    const float gate = (pe == 1.f) ? std::max(1.f - lol, 0.f)
+                                                   : std::pow(std::max(1.f - lol, 0.f), pe);
+                    for (int c = 0; c < 3; ++c) dl[c] = k * bv[c] * gate;
+                } else if (md == 1) {
+                    for (int c = 0; c < 3; ++c) dl[c] = k * bv[c];
+                } else if (bl0l - lol > 0.f && gm > 1e-5f) {
+                    const float t = k * (bl0l - lol) / gm;
+                    for (int c = 0; c < 3; ++c) dl[c] = t * gTint[c];
+                }
+                if (dl[0] > 0.f || dl[1] > 0.f || dl[2] > 0.f) {
+                    for (int c = 0; c < 3; ++c) o[c] = clamp01(to_srgb(lin[c] + dl[c]));
+                }
+            } else if (md == 3) {
+                for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * bv[c] * (1.f - lo));
+            } else if (md == 4) {
+                for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * std::min(bv[c], 1.f - lo));
+            } else if (md == 5) {
+                for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * bv[c] * (1.f - lo * lo));
+            } else if (md == 2) {
+                for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * (bv[c] - o[c]));
+            } else if (lit > 0.f && gm > 1e-5f) {
+                const float t = k * lit / gm;
+                for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + t * gTint[c]);
             }
-
-            // **Per-style gain.** With a true convolution the bloom's magnitude is
-            // the light that is actually there, and a two-sided streak spreads the
-            // same light over twice the path -- so the five styles no longer share
-            // one scale. Each number below is fitted so our field matches LR's on
-            // the same base (glow-off export), see the table in the memory entry.
-            // ★ 1.6.13 标定（照片 |d|：光华 2.96→1.22、动感 5.77→3.92、拖影 8.44→7.05、
-            //   光晕：脉冲 r=20 5.5→62，照片仍为零误触）
-            // 光华/动感/拖影在**线性域**合成（LR 的做法），增益按照片全局重标；
-            // 漫射/光晕留在 gamma 域（见 g_linStyle）。
-            static const float kStyleGain[5] = { 0.090f, 1.510f, 10.40f, 2.100f, 2.500f };
-            const int si = (p.style >= 0 && p.style < 5) ? p.style : 1;
-            const float kR = kStyleGain[si] * amount * spreadGain(p.style, p.spread) * g_gainScale[si];
-            float k = kR;
-            if (mask) k *= clamp01(mask[size_t(y)*w + x]);
-            if (dF) { fwrite(bv, 4, 3, dF); const float lv2 = o[0]*0.25f+o[1]*0.5f+o[2]*0.25f; fwrite(&lv2, 4, 1, dF); }
-            if (k <= 0.f) continue;
-
-            // ★★★ 归一化卷积：bloom = Σ(rgb·w) / Σw（亮部不摊薄、暗部取高光色）
-            // ★★ 真值定案（DCIM/1794777539029 + LR 导出）：
-            //   暗部 +17、亮部 -10、全局 +2 —— 是 lerp 的特征（加性会全图 +70）。
-            //   所以所有 style 都是 lerp：out += k*(bloom - min(out,1))
-            // ★ 无 clamp 的 lerp：min(oc,1) 会让亮部的负 delta 永远为 0（实测亮部要 -10）
-            // **A smear adds light, it does not move the frame towards it.**
-            // lerp darkened every pixel with no bloom by k (40 % at amount 100),
-            // so the shadows fell instead of the highlights spreading.
-            {
-                // **The light is white; only the gate is luminance.**
-                //
-                // Measured against LR on the same base (its own glow-off export
-                // as the reference, so the develop cancels): Bloom adds
-                // 3.69 / 3.40 / 3.57 and Motion 8.71 / 8.82 / 8.55 -- the same
-                // amount to every channel. Comparing each channel with *its own*
-                // value (what this used to do) pulled green down 1.8 levels and
-                // pushed red and blue up: the frame went magenta, and that is
-                // the half of "the export looks different" that was ours.
-                const float lo = o[0] * 0.25f + o[1] * 0.5f + o[2] * 0.25f;
-                const float bl0 = (gTint[0] > 1e-5f) ? bv[0] / gTint[0] : 0.f;
-                const int  md = g_mode ? g_mode : g_comp[si];
-                const float lit = (md == 1) ? bl0 : (bl0 - lo);
-                const float gm = neutralMean(p.style);  // 固定锚点，不是当前染色的均值
-                if (g_linStyle[si]) {
-                    // ★★★ **LR adds light in linear; we used to add it to the gamma
-                    // value.** A shadow pixel at 8-bit 12 is linear 0.0039: +0.001 of
-                    // linear light is +3.3 levels on screen, while the same +0.001
-                    // added to the gamma value is +0.26. That factor of 12.9 is why
-                    // our point-source response was 4-8x weaker than LR's on a pulse
-                    // while large areas matched, and why LR's own field reads as a
-                    // veil that is *stronger in the dark* (0.059) than in the light
-                    // (0.038) -- an ordering that cannot come out of a gamma-domain
-                    // blend. Modes 0/1/3 map one-to-one onto the gamma versions.
-                    float lin[3] = { to_lin(o[0]), to_lin(o[1]), to_lin(o[2]) };
-                    const float lol = 0.25f * lin[0] + 0.5f * lin[1] + 0.25f * lin[2];
-                    const float bl0l = (gTint[0] > 1e-5f) ? bv[0] / gTint[0] : 0.f;
-                    float dl[3] = {0.f, 0.f, 0.f};
-                    if (md == 3) {
-                        const float pe = g_pexp[siC];
-                        const float gate = (pe == 1.f) ? std::max(1.f - lol, 0.f)
-                                                       : std::pow(std::max(1.f - lol, 0.f), pe);
-                        for (int c = 0; c < 3; ++c) dl[c] = k * bv[c] * gate;
-                    } else if (md == 1) {
-                        for (int c = 0; c < 3; ++c) dl[c] = k * bv[c];
-                    } else if (bl0l - lol > 0.f && gm > 1e-5f) {
-                        const float t = k * (bl0l - lol) / gm;
-                        for (int c = 0; c < 3; ++c) dl[c] = t * gTint[c];
-                    }
-                    if (dl[0] > 0.f || dl[1] > 0.f || dl[2] > 0.f) {
-                        for (int c = 0; c < 3; ++c) o[c] = clamp01(to_srgb(lin[c] + dl[c]));
-                    }
-                } else if (md == 3) {
-                    for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * bv[c] * (1.f - lo));
-                } else if (md == 4) {
-                    for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * std::min(bv[c], 1.f - lo));
-                } else if (md == 5) {
-                    for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * bv[c] * (1.f - lo * lo));
-                } else if (md == 2) {
-                    for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + k * (bv[c] - o[c]));
-                } else if (lit > 0.f && gm > 1e-5f) {
-                    const float t = k * lit / gm;
-                    for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + t * gTint[c]);
+            // 紧核（只给漫射）：归一化卷积 —— 分母是「参与像素的权重和」，
+            // 所以一个白点周围能保持源亮度的 ~70%（LR 实测），常数分母做不到。
+            if (haveCore) {
+                float cs[4], cl[4];
+                sampleBilinear(core,    float(x) * 0.5f + 0.25f, float(y) * 0.5f + 0.25f, cs);
+                if (g_coreHP) {
+                    sampleBilinear(coreLow, float(x) * 0.5f + 0.25f, float(y) * 0.5f + 0.25f, cl);
+                    for (int c = 0; c < 4; ++c) cs[c] -= cl[c];   // 高通
                 }
-                // 紧核（只给漫射）：归一化卷积 —— 分母是「参与像素的权重和」，
-                // 所以一个白点周围能保持源亮度的 ~70%（LR 实测），常数分母做不到。
-                if (haveCore) {
-                    float cs[4], cl[4];
-                    sampleBilinear(core,    float(x) * 0.5f + 0.25f, float(y) * 0.5f + 0.25f, cs);
-                    if (g_coreHP) {
-                        sampleBilinear(coreLow, float(x) * 0.5f + 0.25f, float(y) * 0.5f + 0.25f, cl);
-                        for (int c = 0; c < 4; ++c) cs[c] -= cl[c];   // 高通
-                    }
-                    const float den = cs[3] * sAdd + g_coreFloor;
-                    if (den > 1e-5f) {
-                        const float head = g_coreHead
-                                ? 1.f - (cs[3] > 1.f ? 1.f : cs[3])
-                                : 1.f - (o[0] * 0.25f + o[1] * 0.5f + o[2] * 0.25f);
-                        const float kc = coreK * (head > 0.f ? head : 0.f);
-                        if (kc > 0.f) {
-                            bool any = false;
-                            float add[3];
-                            for (int c = 0; c < 3; ++c) {
-                                const float v = (g_coreHP && cs[c] <= 0.f) ? 0.f : cs[c] / den;
-                                add[c] = kc * v;
-                                if (add[c] > 0.f) any = true;
-                            }
-                            if (any) for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + add[c]);
+                const float den = cs[3] * sAdd + g_coreFloor;
+                if (den > 1e-5f) {
+                    const float head = g_coreHead
+                            ? 1.f - (cs[3] > 1.f ? 1.f : cs[3])
+                            : 1.f - (o[0] * 0.25f + o[1] * 0.5f + o[2] * 0.25f);
+                    const float kc = coreK * (head > 0.f ? head : 0.f);
+                    if (kc > 0.f) {
+                        bool any = false;
+                        float add[3];
+                        for (int c = 0; c < 3; ++c) {
+                            const float v = (g_coreHP && cs[c] <= 0.f) ? 0.f : cs[c] / den;
+                            add[c] = kc * v;
+                            if (add[c] > 0.f) any = true;
                         }
+                        if (any) for (int c = 0; c < 3; ++c) o[c] = clamp01(o[c] + add[c]);
                     }
                 }
-                // **Diffusion is not a neutral lift.** Measured against LR's own
-                // glow-0 export, its field is neutral in the highlights (+12.4 /
-                // +12.6 / +11.5 at 180-256) but pulls the *midtones away from their
-                // own luma*: at 120-180 the field is (-1.9 / +3.1 / -2.9). That is a
-                // saturation increase that grows with brightness, not a tint.
-                if (p.style == kDiffusion) {
-                    const float lum = 0.25f * o[0] + 0.5f * o[1] + 0.25f * o[2];
-                    const float ramp = (lum - 0.314f) / 0.431f;
-                    const float s = kDiffSatK * amount * (ramp < 0.f ? 0.f : (ramp > 1.f ? 1.f : ramp));
-                    if (s > 0.f) for (int c = 0; c < 3; ++c) {
-                        o[c] = clamp01(lum + (o[c] - lum) * (1.f + s));
-                    }
+            }
+            // **Diffusion is not a neutral lift.** Measured against LR's own
+            // glow-0 export, its field is neutral in the highlights (+12.4 /
+            // +12.6 / +11.5 at 180-256) but pulls the *midtones away from their
+            // own luma*: at 120-180 the field is (-1.9 / +3.1 / -2.9). That is a
+            // saturation increase that grows with brightness, not a tint.
+            if (p.style == kDiffusion) {
+                const float lum = 0.25f * o[0] + 0.5f * o[1] + 0.25f * o[2];
+                const float ramp = (lum - 0.314f) / 0.431f;
+                const float s = kDiffSatK * amount * (ramp < 0.f ? 0.f : (ramp > 1.f ? 1.f : ramp));
+                if (s > 0.f) for (int c = 0; c < 3; ++c) {
+                    o[c] = clamp01(lum + (o[c] - lum) * (1.f + s));
                 }
             }
         }
     }
+};
+} // namespace
+
+void apply(float* rgb, int w, int h, const Params& p, const float* mask) {
+    if (!rgb || w <= 0 || h <= 0 || clamp01(p.amount) <= 0.f) return;
+    std::lock_guard<std::mutex> lock(render_mutex);
+    initGlowEnvironment();
+
+    const float th = thresholdFor(p.style, clamp01(p.range));
+    g_curStyle = (p.style >= 0 && p.style < 5) ? p.style : 1;
+    Img ext, acc;
+    bool fromDevice = false;
+#ifdef LRGLOW_HAS_GPU_PLAN
+    if (g_hooks.run && !scratch::directory) {
+        spk::glow::Plan plan;
+        if (buildPlan(w, h, p, th, plan)) {
+            std::vector<float> e, a;
+            std::string why;
+            if (g_hooks.run(g_hooks.user, rgb, w, h, &plan, srgbTables().dec, e, a, why) &&
+                e.size() == size_t(w) * h * CH && a.size() == size_t(w) * h * CH) {
+                ext.w = w; ext.h = h; ext.v = std::move(e);   // no copy: the vectors come
+                acc.w = w; acc.h = h; acc.v = std::move(a);   // straight off the readback
+                fromDevice = true;
+            }
+        }
+    }
+#endif
+    if (!fromDevice) {
+        ext = extract(rgb, w, h, th);
+        acc = buildBloom(ext, p);
+    }
+
+    const int siC = (p.style >= 0 && p.style < 5) ? p.style : 1;
+    const float coreK = g_coreK[siC] * clamp01(p.amount);
+    Img core, coreLow;
+    if (coreK > 0.f)
+        core = buildCore(ext,std::max(1.5f,g_coreSig*float(std::min(w,h))),coreLow);
+
+    const Composite composite(w,h,p,core,coreLow);
+    for (int y=0; y<h; ++y) for (int x=0; x<w; ++x) {
+        const size_t i=size_t(y)*w+x;
+        composite.pixel(x,y,acc.px(x,y),rgb+i*3,mask ? clamp01(mask[i]) : 1.f);
+    }
+}
+
+namespace {
+using PullRow = std::function<void(int,float*)>;
+
+// Exactly one legacy horizontal + vertical box pass. Vertical accumulators
+// live from the very first row to the last, so a row window does not reset
+// floating-point running sums or change edge extension at a strip boundary.
+// A ring keeps only the horizontal rows still needed by this pass. Very
+// wide windows spill so the three finest passes don't require three giant
+// RAM allocations. Neither the storage choice nor the capacity changes math.
+class BoxRows {
+    PullRow source_;
+    const int w_, h_, r_, capacity_;
+    const size_t stride_;
+    const float inv_;
+    scratch::Plane ring_;
+    std::vector<float> input_, acc_;
+    int nextInput_=0, nextOutput_=0;
+
+    const float* horizontal(int y) const { return ring_.data() + size_t(y % capacity_) * stride_; }
+    void warm(int through) {
+        for (; nextInput_<=through; ++nextInput_) {
+            source_(nextInput_,input_.data());
+            float* dst=ring_.data() + size_t(nextInput_ % capacity_) * stride_;
+            float a[CH]={0,0,0,0};
+            for (int i=-r_; i<=r_; ++i) {
+                const float* p=input_.data()+size_t(std::clamp(i,0,w_-1))*CH;
+                for(int c=0;c<CH;++c) a[c]+=p[c];
+            }
+            for (int x=0;x<w_;++x) {
+                float* d=dst+size_t(x)*CH;
+                for(int c=0;c<CH;++c) d[c]=a[c]*inv_;
+                const float* add=input_.data()+size_t(std::min(x+r_+1,w_-1))*CH;
+                const float* sub=input_.data()+size_t(std::max(x-r_,0))*CH;
+                for(int c=0;c<CH;++c) a[c]+=add[c]-sub[c];
+            }
+        }
+    }
+public:
+    BoxRows(int w,int h,int r,PullRow source)
+        : source_(std::move(source)),w_(w),h_(h),r_(r),capacity_(std::min(h,2*r+2)),
+          stride_(size_t(w)*CH),inv_(1.f/float(2*r+1)),
+          ring_(size_t(capacity_)*stride_,32u<<20),input_(stride_),acc_(stride_,0.f) { }
+
+    void row(int y,float* dst) {
+        if (y!=nextOutput_ || y>=h_) throw std::logic_error("glow rows out of order");
+        warm(std::min(y+r_,h_-1));
+        if (y==0) {
+            for (int i=-r_;i<=r_;++i) {
+                const float* p=horizontal(std::clamp(i,0,h_-1));
+                for (size_t k=0;k<stride_;++k) acc_[k]+=p[k];
+            }
+        } else {
+            const float* add=horizontal(std::min(y+r_,h_-1));
+            const float* sub=horizontal(std::max(y-1-r_,0));
+            for (size_t k=0;k<stride_;++k) acc_[k]+=add[k]-sub[k];
+        }
+        for (size_t k=0;k<stride_;++k) dst[k]=acc_[k]*inv_;
+        ++nextOutput_;
+    }
+};
+
+PullRow boxChain(int w,int h,int r,PullRow source) {
+    if (!r) return source;
+    for (int i=0;i<kBoxIters;++i) {
+        auto stage=std::make_shared<BoxRows>(w,h,r,std::move(source));
+        source=[stage](int y,float* dst){ stage->row(y,dst); };
+    }
+    return source;
+}
+
+// No second image-sized horizontal pass, even for the half-resolution
+// field. BoxRows retains the horizontal rows a vertical pass still needs;
+// the destination can therefore overwrite the same image top to bottom.
+void blurRowsInPlace(Img& im,float sigma) {
+    const int r=boxRadius(sigma);
+    if (!r) return;
+    const size_t step=size_t(im.w)*CH;
+    const PullRow src=[&](int y,float* out){ std::copy_n(im.px(0,y),step,out); };
+    for (int i=0;i<kBoxIters;++i) {
+        BoxRows pass(im.w,im.h,r,src);
+        for(int y=0;y<im.h;++y) pass.row(y,im.px(0,y));
+    }
+}
+
+Img halfFromRows(int w,int h,const PullRow& src) {
+    Img image((w+1)/2,(h+1)/2);
+    const size_t step=size_t(w)*CH;
+    std::vector<float> top(step), bottom(step);
+    for (int y=0;y<image.h;++y) {
+        src(2*y,top.data());
+        if(2*y+1<h) src(2*y+1,bottom.data());
+        halfRow(image.px(0,y),top.data(),2*y+1<h?bottom.data():top.data(),w);
+    }
+    return image;
+}
+
+// L0 is never allocated. Work down to the same coarse levels, then merge
+// into the finest row as it is composed. No change to either pyramid sizing
+// or arithmetic at odd edges. Directional styles only retain their actual
+// coarse plane; they do not need a second full-resolution accumulator.
+Img coarseBloom(Img&& half,const Params& p,const BloomSetup& plan) {
+    if (plan.linearStyle) {
+        Img cur=std::move(half);
+        for(int k=1;k<plan.L;++k) cur=downsample(cur);
+        float len=0.f;
+        for(int tries=0;tries<4;++tries) {
+            len=directionalLength(cur.w,cur.h,p,plan.si);
+            if (double(cur.w)*cur.h*(2.0*len+1.0)<=8.0e7) break;
+            cur=downsample(cur);
+        }
+        blurDirectional(cur,len,p.direction,g_streak2s?(p.style==kStreak):(p.style==kMotion),p.softness);
+        blurRowsInPlace(cur,g_seal>=0.f?g_seal:kLineSealSigma);
+        return cur;
+    }
+    if (!plan.L) return {};
+    std::vector<Img> lv;
+    lv.reserve(size_t(plan.L));
+    lv.push_back(std::move(half));
+    for (int k=1;k<plan.L;++k) lv.push_back(downsample(lv.back()));
+    for (int k=0;k<plan.L;++k) blurRowsInPlace(lv[k],plan.sigma(k+1));
+    Img acc=std::move(lv.back());
+    const float coarseWeight=plan.weight(plan.L);
+    for (size_t i=0;i<acc.v.size();++i) acc.v[i]*=coarseWeight;
+    for (int k=plan.L-2;k>=0;--k) {
+        // old: resize to a fresh buffer, then add the current level. Each
+        // input sample is used just once on the right; write to its slot.
+        Img& fine=lv[k];
+        const float sx=float(acc.w)/fine.w, sy=float(acc.h)/fine.h;
+        const float weight=plan.weight(k+1);
+        for(int y=0;y<fine.h;++y) for(int x=0;x<fine.w;++x) {
+            float up[CH]; sampleBilinear(acc,(x+0.5f)*sx,(y+0.5f)*sy,up);
+            float* dst=fine.px(x,y);
+            for(int c=0;c<CH;++c) dst[c]=up[c]+dst[c]*weight;
+        }
+        acc=std::move(fine);
+    }
+    return acc;
+}
+} // namespace
+
+void applyExportRows(int w,int h,const Params& p,void* user,ReadRow read,WriteRow write) {
+    if(w<1||h<1||!read||!write) throw std::invalid_argument("invalid glow rows");
+    std::vector<float> row(size_t(w)*3);
+    if(clamp01(p.amount)<=0.f) {
+        for(int y=0;y<h;++y) { read(user,y,row.data()); write(user,y,row.data()); }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(render_mutex);
+    initGlowEnvironment();
+    const float th=thresholdFor(p.style,clamp01(p.range));
+    const BloomSetup plan(w,h,p);
+    g_curStyle=plan.si;
+    const PullRow source=[&](int y,float* dst){ read(user,y,row.data()); extractRow(row.data(),dst,w,th); };
+    Img half, core, coreLow;
+    const bool haveCore=g_coreK[plan.si]*clamp01(p.amount)>0.f;
+    // The debug directional override can request a real level zero. It is
+    // inherently nonlocal; use the old arithmetic in that explicit mode.
+    if(plan.linearStyle && plan.L<=0) {
+        scratch::Plane full(size_t(w)*h*3);
+        for(int y=0;y<h;++y) read(user,y,full.data()+size_t(y)*w*3);
+        Img ext=extract(full.data(),w,h,th);
+        Img acc=buildBloom(ext,p);
+        if(haveCore) core=buildCore(ext,std::max(1.5f,g_coreSig*float(std::min(w,h))),coreLow);
+        const Composite composite(w,h,p,core,coreLow);
+        for(int y=0;y<h;++y) {
+            float* line=full.data()+size_t(y)*w*3;
+            for(int x=0;x<w;++x) composite.pixel(x,y,acc.px(x,y),line+size_t(x)*3,1.f);
+            write(user,y,line);
+        }
+        return;
+    }
+    if(plan.L>0 || haveCore) half=halfFromRows(w,h,source);
+    if(haveCore) {
+        core=half;
+        blurRowsInPlace(core,std::max(0.8f,std::max(1.5f,g_coreSig*float(std::min(w,h)))*0.5f));
+        if(g_coreHP) coreLow=half;
+    }
+    Img coarse=coarseBloom(std::move(half),p,plan);
+    half=Img{}; // no retained half when L0 only needs the compact core
+    PullRow fine;
+    std::vector<float> fineValues;
+    if(!plan.linearStyle) {
+        fine=boxChain(w,h,boxRadius(plan.sigma(0)),source);
+        fineValues.resize(size_t(w)*CH);
+    }
+    const float sx=float(coarse.w)/w, sy=float(coarse.h)/h, weight=plan.weight(0);
+    const Composite composite(w,h,p,core,coreLow);
+    for(int y=0;y<h;++y) {
+        if(fine) fine(y,fineValues.data()); // get all lookahead before writing any RGB
+        read(user,y,row.data());
+        for(int x=0;x<w;++x) {
+            float a[CH]={0,0,0,0};
+            if(coarse.w) sampleBilinear(coarse,(x+0.5f)*sx,(y+0.5f)*sy,a);
+            if(!plan.linearStyle) {
+                for(int c=0;c<CH;++c) {
+                    const float f=fineValues[size_t(x)*CH+c]*weight;
+                    a[c]=coarse.w ? a[c]+f : f;
+                }
+            } else for(int c=0;c<CH;++c) a[c]=0.f+a[c]*1.f;
+            composite.pixel(x,y,a,row.data()+size_t(x)*3,1.f);
+        }
+        write(user,y,row.data());
+    }
+}
+
+void applyExportRgb8(std::uint8_t* rgb,int w,int h,const Params& p) {
+    if(!rgb||w<1||h<1||p.amount<=0.f) return;
+    struct Rows { uint8_t* bytes; size_t n; } rows{rgb,size_t(w)*3};
+    applyExportRows(w,h,p,&rows,
+        [](void* context,int y,float* out){
+            const auto& a=*static_cast<Rows*>(context);
+            const uint8_t* s=a.bytes+size_t(y)*a.n;
+            for(size_t i=0;i<a.n;++i) out[i]=float(s[i])*(1.f/255.f);
+        },
+        [](void* context,int y,const float* in){
+            const auto& a=*static_cast<Rows*>(context);
+            uint8_t* d=a.bytes+size_t(y)*a.n;
+            for(size_t i=0;i<a.n;++i) d[i]=uint8_t(std::clamp(in[i],0.f,1.f)*255.f+0.5f);
+        });
 }
 
 void closeDump() { }

@@ -1,0 +1,3 @@
+engine,run,stock,paper,route,tier,ui_bitmap_w,ui_bitmap_h,output_w,output_h,tap_to_engine_ms,tap_to_jpeg_closed_ms,tap_to_media_insert_ms,tap_to_media_publish_ms,tap_to_media_readable_ms,jpeg_to_publish_ms,jpeg_to_readable_ms,attempts,row_matches_temp,row_sha256
+SPK,1,fujifilm_c200,fujifilm_crystal_archive_typeii,unobserved,full,8192,6144,8192,6144,2259.299,13031.838,13504.048,13602.013,13614.301,570.175,582.463,1,True,0e5280f30f3ebe839c021098f4f5413b563ff843768b921d96ef08b38993ba21
+FOTU,2,c200,crystal-archive,exact-static,full,7014,5261,8192,6144,25.445,17243.235,17352.379,17431.269,17439.333,188.034,196.098,1,True,6e4be32303d090a6c152cae0d2adc2c2913dd1843eb6a5dc93ee8c65cdc51e4c

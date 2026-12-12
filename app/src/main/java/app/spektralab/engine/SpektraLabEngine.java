@@ -248,6 +248,9 @@ public class SpektraLabEngine implements AutoCloseable {
         nativeFillRow(addr, pixelOffset, argb, count);
     }
 
+    /** Caller owns width*height*3 floats. Only opaque sRGB RGBA_8888 is eligible. */
+    public static native boolean fillOpaqueBitmap(long address, Bitmap bitmap, int width, int height);
+
     private static native long nativeAllocPixels(long bytes);
     private static native void nativeFreePixels(long addr);
     private static native void nativeFillRow(long addr, long pixelOffset, int[] argb, int count);
@@ -275,6 +278,150 @@ public class SpektraLabEngine implements AutoCloseable {
         long sessionHandle = nativeOpenSession(handle, pixels, width, height, channels, pixelsBytes);
         if (sessionHandle == 0) throw new RuntimeException("Failed to open session");
         return new Session(sessionHandle, width, height);
+    }
+
+    /** Exact EXIF quarter-turn/reflection used by both the editor and the large JPEG reader. */
+    public static android.graphics.Matrix jpegOrientationMatrix(int orientation) {
+        if (orientation < 2 || orientation > 8) return null;
+        final android.graphics.Matrix matrix = new android.graphics.Matrix();
+        switch (orientation) {
+            case 2: matrix.postScale(-1, 1); break;
+            case 3: matrix.postRotate(180); break;
+            case 4: matrix.postScale(1, -1); break;
+            case 5: matrix.postRotate(90); matrix.postScale(-1, 1); break;
+            case 6: matrix.postRotate(90); break;
+            case 7: matrix.postRotate(-90); matrix.postScale(-1, 1); break;
+            case 8: matrix.postRotate(270); break;
+            default: throw new AssertionError(orientation);
+        }
+        return matrix;
+    }
+
+    /** Same sRGB float conversion as liftRows, uploaded through reusable staging. */
+    public static boolean canUploadOpaqueBitmap(android.graphics.Bitmap bmp) {
+        return bmp != null && !bmp.hasAlpha()
+                && bmp.getConfig() == android.graphics.Bitmap.Config.ARGB_8888
+                && (android.os.Build.VERSION.SDK_INT < 26
+                    || (bmp.getColorSpace() != null && bmp.getColorSpace().isSrgb()));
+    }
+
+    public Session openOpaqueBitmap(android.graphics.Bitmap bmp) {
+        if (!canUploadOpaqueBitmap(bmp)) throw new IllegalArgumentException("opaque sRGB bitmap required");
+        final long h = nativeOpenOpaqueBitmap(handle, bmp);
+        if (h == 0) throw new IllegalStateException("SPK bitmap row upload returned no session");
+        return new Session(h, bmp.getWidth(), bmp.getHeight());
+    }
+
+    public static boolean isLargeJpeg(String path) {
+        if (path == null) return false;
+        final android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(path, o);
+        return "image/jpeg".equals(o.outMimeType) && (long) o.outWidth * o.outHeight >= 60_000_000L;
+    }
+
+    // Match the editor's BitmapFactory + EXIF turn + getPixels path, but
+    // operate on slabs. EXIF 5–8 read a vertical slab of the file instead.
+    private static final class JpegBands implements AutoCloseable {
+        final android.graphics.BitmapRegionDecoder decoder;
+        final int width, height;
+        final boolean transposed, reverseAlong;
+        final android.graphics.Matrix turn;
+        Bitmap slab;
+        int top, thick;
+        int[] codes;
+        JpegBands(String path) throws java.io.IOException {
+            final int orientation;
+            // The filename constructor can consult MediaProvider; the stream
+            // constructor works without it and matches the editor's importer.
+            try (java.io.InputStream in = new java.io.BufferedInputStream(new java.io.FileInputStream(path))) {
+                orientation = new android.media.ExifInterface(in).getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION, 1);
+            }
+            transposed = orientation >= 5 && orientation <= 8;
+            reverseAlong = orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8;
+            turn = jpegOrientationMatrix(orientation);
+            decoder = android.graphics.BitmapRegionDecoder.newInstance(path, false);
+            if (decoder == null) throw new java.io.IOException("could not open original JPEG");
+            width = transposed ? decoder.getHeight() : decoder.getWidth();
+            height = transposed ? decoder.getWidth() : decoder.getHeight();
+        }
+        @SuppressWarnings("unused") // JNI: decode logical rows, with orientation applied
+        private int[] readRows(int first, int rows) throws java.io.IOException {
+            if (first < 0 || rows <= 0 || first > height - rows)
+                throw new java.io.IOException("invalid JPEG row request");
+            final int a = reverseAlong ? height - first - rows : first;
+            final int lower = Math.max(0, (a & ~31) - 32);
+            final int upper = Math.min(height, ((a + rows + 31) & ~31) + 32);
+            if (slab == null || lower < top || upper > top + thick) {
+                if (slab != null) slab.recycle();
+                // Keep one MCU's chroma context outside what we hand to the
+                // engine, including the two edges of a vertically cut slab.
+                final int slabRows = Math.max(96, (8_388_608 / width) & ~31);
+                top = reverseAlong ? Math.max(0, Math.min(lower, upper - slabRows) & ~31) : lower;
+                final int end = reverseAlong ? upper : Math.min(height, Math.max(upper, top + slabRows));
+                thick = end - top;
+                final android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                final android.graphics.Rect rect = transposed
+                        ? new android.graphics.Rect(top, 0, end, width)
+                        : new android.graphics.Rect(0, top, width, end);
+                final Bitmap encoded = decoder.decodeRegion(rect, opts);
+                if (encoded == null || encoded.getWidth() != rect.width() || encoded.getHeight() != rect.height()) {
+                    if (encoded != null) encoded.recycle();
+                    throw new java.io.IOException("original JPEG region did not decode at 1:1");
+                }
+                slab = encoded;
+                if (turn != null) {
+                    // Match the importer's transform before getPixels. Just
+                    // permuting sRGB ints differed by one code on wide-gamut
+                    // JPEGs for which Android copies the wide-gamut bitmap.
+                    slab = Bitmap.createBitmap(encoded, 0, 0, rect.width(), rect.height(), turn, true);
+                    if (slab != encoded) encoded.recycle();
+                }
+            }
+            final int need = Math.multiplyExact(width, rows);
+            if (codes == null || codes.length < need) codes = new int[need];
+            final int localY = reverseAlong ? top + thick - a - rows : a - top;
+            slab.getPixels(codes, 0, width, 0, localY, width, rows);
+            return codes;
+        }
+        @Override public void close() {
+            if (slab != null) slab.recycle();
+            decoder.recycle();
+        }
+    }
+
+    public Session openJpegRows(String path) throws java.io.IOException {
+        try (JpegBands reader = new JpegBands(path)) {
+            synchronized (Session.RENDER_LOCK) {
+                final long h = nativeOpenJpegRows(handle, reader.width, reader.height, reader);
+                if (h == 0) throw new java.io.IOException("SPK JPEG row upload returned no session");
+                return new Session(h, reader.width, reader.height);
+            }
+        }
+    }
+
+    /**
+     * The whole RAW, at the file's own size, through the row pipeline.
+     *
+     * <p>Why this exists at all: `openRawSession` goes through `spk_open`, and a
+     * source plane is 12 B/px -- a 100 MP negative is 1.2 GB of device memory
+     * before the pipeline has any working set, and a canvas past 84 MP is
+     * refused by name. `openJpegRows` has no such ceiling because it spills into
+     * disk-backed planes; LibRaw hands back one float buffer, so a RAW can ride
+     * the same reader. The values are already in the working space the session
+     * declares for a RAW, so nothing is converted.
+     *
+     * <p>`maxPixels` is the decode hint, 0 for the file's own size.
+     */
+    public Session openRawRows(String path, int maxPixels) {
+        final int[] dims = new int[2];
+        synchronized (Session.RENDER_LOCK) {
+            final long h = nativeOpenRawRows(handle, path, maxPixels, dims);
+            if (h == 0) throw new IllegalStateException("SPK RAW row export returned no session");
+            return new Session(h, dims[0], dims[1]);
+        }
     }
 
     /**
@@ -554,6 +701,30 @@ public class SpektraLabEngine implements AutoCloseable {
             try { return nativeStageSnapshot(handle); } catch (Throwable t) { return null; }
         }
 
+        /**
+         * The renderer's own counters, read without the session lock.
+         *
+         * <p>{@link #progressJson()} cannot answer this while a render runs: it
+         * takes `RENDER_LOCK`, which the render holds from `renderBegin` to
+         * `renderEnd`, so a poll would return after the thing it was asking
+         * about. The engine publishes the same numbers as atomics for exactly
+         * this caller.
+         *
+         * <p>Returns `{fired, total, band, bands, cancelled, done}`; `bands == 0`
+         * means the current run is not banded (show a dash, not "0 of 0").
+         * Null when the session is gone.
+         */
+        public int[] progressTick() {
+            if (handle == 0) return null;
+            try { return nativeProgressTick(handle); } catch (Throwable t) { return null; }
+        }
+
+        /** Ask the engine to unwind at its next node or band boundary. */
+        public void cancelRender() {
+            if (handle == 0) return;
+            try { nativeCancelRender(handle); } catch (Throwable ignored) { }
+        }
+
         public void renderEnd() {
             synchronized (RENDER_LOCK) { nativeRenderEnd(); }
         }
@@ -582,6 +753,9 @@ public class SpektraLabEngine implements AutoCloseable {
         public String solve(String target) {
             return nativeSolve(handle, target);
         }
+
+        /** Only for a fresh, disposable session after its last solve. */
+        public void markOneShotExport() { nativeMarkOneShotExport(handle); }
 
         /** Full-resolution render + JPEG write, all native. Returns {w, h, renderMs, totalMs}. */
         public int[] exportJpeg(String path, int quality, int stripRows, String tier) {
@@ -707,9 +881,28 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native String nativeCapabilities(long handle);
     private static native String nativeMemoryReport(long handle);
     private static native long nativeTrimPool(long handle);
+    private static native long nativeOpenJpegRows(long engineHandle, int width, int height, JpegBands reader);
+    private static native long nativeOpenRawRows(long engineHandle, String filePath, int maxPixels, int[] outDims);
+    private static native long nativeOpenOpaqueBitmap(long engineHandle, android.graphics.Bitmap bitmap);
+    private static native void nativeMarkOneShotExport(long sessionHandle);
     private static native long nativeOpenSession(long engineHandle, long pixels, int width, int height, int channels, long pixelsBytes);
     /** The GPU as JSON: binding range, heaps, workgroup limits. */
     public String deviceProfile() { return nativeDeviceProfile(handle); }
+
+    /**
+     * What the driver supports, as JSON: the extension watchlist, the core
+     * feature flags a kernel could branch on, the subgroup shape and the
+     * compute limits.
+     *
+     * <p>`deviceProfile` answers "how big a frame may this device take"; this
+     * answers "which code paths are legal on it". The pair is what a graphics
+     * report needs before any other question makes sense -- `cooperative_matrix
+     * is available` was measured to mean `not faster here`, so a rule that
+     * turns it on has to name the device, not the extension.
+     *
+     * <p>Never null; `{}` when the engine is gone.
+     */
+    public String deviceCaps() { return nativeDeviceCaps(handle); }
 
     /**
      * Does this driver enforce the range it reports, or only say it?
@@ -740,6 +933,7 @@ public class SpektraLabEngine implements AutoCloseable {
     public static int[] rawSourceSize() { ensureLoaded(); return nativeRawSourceSize(); }
 
     private native String nativeDeviceProfile(long engineHandle);
+    private native String nativeDeviceCaps(long engineHandle);
     private static native int nativeErrorCode(String message);
     private static native int[] nativeRawSourceSize();
     private static native String nativeRawExifJson(long sessionHandle);
@@ -879,6 +1073,14 @@ public class SpektraLabEngine implements AutoCloseable {
         try { nativeSetSourceDisplayEv(ev, autoLevel); } catch (Throwable ignored) { }
     }
 
+    // The pixels and their actual dimensions may not exist yet. The worker's
+    // writer fills its own dimensions (including crop/print-frame) at encode.
+    public static void setExportCapture(byte[] app1) {
+        if (!nativeSetExportCapture(app1)) throw new IllegalArgumentException("invalid export capture EXIF");
+    }
+
+    private static native boolean nativeSetExportCapture(byte[] app1);
+
     /** Source EXIF for the next export; empty strings mean "do not write". */
     public static void setExportExif(String make, String model, String datetime,
                                      String shutter, String aperture, String iso, String focal) {
@@ -897,6 +1099,26 @@ public class SpektraLabEngine implements AutoCloseable {
     public static void setExportGps(String line) {
         try { nativeSetExportGps(line == null ? "" : line); } catch (Throwable ignored) { }
     }
+
+    /**
+     * The Exif APP1 the **first** engine writes, for a file the second one encoded.
+     *
+     * <p>{@code ffc_encode} carries the source camera's own record through, and
+     * that block is the only metadata difference left between the two engines'
+     * exports -- one is read as a motion photo by every reader tested, the other
+     * is not. Building the block here, from the same C++ that writes the first
+     * engine's, is what makes them the same bytes rather than merely similar.
+     *
+     * <p>Returns the complete segment (marker, length, "Exif\0\0", TIFF), ready
+     * for {@code JpegExif.inject}; null when the library is not loaded.
+     */
+    public static byte[] buildExifSegment(int width, int height) {
+        try { return nativeBuildExifSegment(width, height); }
+        catch (Throwable t) { return null; }
+    }
+
+    private static native byte[] nativeBuildExifSegment(int width, int height);
+
 
     /** The source JPEG's own EXIF, seven fields; empty strings when unreadable. */
     public static String[] readJpegExif(byte[] head) {
@@ -923,6 +1145,8 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native String nativeSceneLatitude(long sessionHandle, String requestJson);
 
     private static native String nativeStageSnapshot(long sessionHandle);
+    private static native int[] nativeProgressTick(long sessionHandle);
+    private static native void nativeCancelRender(long sessionHandle);
     private static native int[] nativeGetSessionDimensions(long sessionHandle);
     private static native double nativeRenderToBuffer(long sessionHandle, String tier, ByteBuffer outBuffer, int outWidth, int outHeight);
     private static native int nativeGetLastRowStride();
@@ -962,6 +1186,21 @@ public class SpektraLabEngine implements AutoCloseable {
     public static void setHdrFloor(float stops) { nativeSetHdrFloor(stops); }
 
     private static native void nativeSetHdrFloor(float stops);
+
+    /**
+     * A finished JPEG plus an ISO 21496-1 gain map, written beside it.
+     *
+     * <p>The primary is copied byte for byte -- its Exif, its ICC, its own
+     * encoding -- so a reader without gain-map support shows exactly the file
+     * the export would have written. Returns `{1, bytes}`; throws with the
+     * reason when the container cannot be assembled.
+     */
+    public static int[] wrapUltraHdr(String primaryPath, String outPath, float[] curve) {
+        return nativeWrapUltraHdr(primaryPath, outPath, curve);
+    }
+
+    private static native int[] nativeWrapUltraHdr(String primaryPath, String outPath,
+                                                   float[] curve);
 
     /**
      * **A print on a lit panel.** The SDR bitmap, rewritten as what comes out

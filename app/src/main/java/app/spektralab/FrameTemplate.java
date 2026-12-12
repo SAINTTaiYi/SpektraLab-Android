@@ -80,7 +80,9 @@ public final class FrameTemplate {
         if (all != null) return all;
         final List<Spec> out = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                context.getAssets().open("frames/index.txt"), "UTF-8"))) {
+                new java.io.FileInputStream(new java.io.File(
+                        app.spektralab.engine.AssetPack.ensure(context, "core"),
+                        "frames/index.txt")), "UTF-8"))) {
             String line;
             while ((line = r.readLine()) != null) {
                 line = line.trim();
@@ -108,7 +110,9 @@ public final class FrameTemplate {
     /** `slot|boxX|boxY|boxW|boxH|RRGGBB`, one per line. Absent for cards with no lettering. */
     private static void readTexts(Context context, Spec s) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                context.getAssets().open("frames/" + s.id + "/text.txt"), "UTF-8"))) {
+                new java.io.FileInputStream(new java.io.File(
+                        app.spektralab.engine.AssetPack.ensure(context, "core"),
+                        "frames/" + s.id + "/text.txt")), "UTF-8"))) {
             String line;
             while ((line = r.readLine()) != null) {
                 line = line.trim();
@@ -147,8 +151,9 @@ public final class FrameTemplate {
         try {
             final BitmapFactory.Options o = new BitmapFactory.Options();
             o.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            b = BitmapFactory.decodeStream(context.getAssets().open(
-                    "frames/" + s.id + "/" + part + ".png"), null, o);
+            b = BitmapFactory.decodeStream(new java.io.FileInputStream(new java.io.File(
+                    app.spektralab.engine.AssetPack.ensure(context, "core"),
+                    "frames/" + s.id + "/" + part + ".png")), null, o);
         } catch (IOException e) {
             DebugSink.text("frame", "missing " + s.id + "/" + part + ": " + e);
         }

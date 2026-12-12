@@ -25,7 +25,10 @@ mkdir -p "$OUT/fotufilm"
 # the honest build and the one a fork should use. Without them the release
 # stages the binary those same sources produced, so a machine without the SDK
 # can still reproduce the shipped bytes.
-if [ "${FOTU_FROM_SOURCE:-0}" = "1" ]; then
+# Prefer the locally reproducible API-24 host when the artefacts are present.
+# An explicit override is still supported; check-libs rejects an incompatible prebuild.
+from_source="${FOTU_FROM_SOURCE:-auto}"
+if [[ "$from_source" == 1 || ( "$from_source" == auto && -f "${FOTU_ART:-$HOME/spk-debug/fotu/art}/engine/FotufilmHalideAndroid.cpp" ) ]]; then
   echo "libfotufilmhost.so: compiling app/src/main/cpp/fotufilm/ (FOTU_ART=${FOTU_ART:-$HOME/spk-debug/fotu/art})"
   bash app/build/build-fotu-from-source.sh
   cp "$SRC/libfotufilmcodecs.so" "$OUT/fotufilm/"
@@ -34,11 +37,7 @@ else
   cp "$SRC/libfotufilmhost.so" "$SRC/libfotufilmcodecs.so" "$OUT/fotufilm/"
 fi
 
-# The port was linked on a Termux host, so its RUNPATH points at
-# /data/data/com.termux/files/usr/lib. On a phone that path belongs to a
-# different uid (and to an app that may not exist at all); leaving it in makes
-# the loader try a directory it must not read. Blank the string in place: the
-# replacement is the same length, so no offset moves.
+# Remove host search paths from the ELF dynamic table before staging.
 python3 app/build/clear-runpath.py \
   "$OUT/fotufilm/libfotufilmhost.so" "$OUT/fotufilm/libfotufilmcodecs.so"
 
@@ -76,6 +75,28 @@ for lib in "$OUT/fotufilm/libfotufilmhost.so" "$OUT/fotufilm/libfotufilmcodecs.s
     exit 1
   fi
 done
+
+# **What the tables were baked from.**
+#
+# The table cache is keyed by names only (`<stock>__<medium>__film.f32`), so a
+# host that changed a formula would read the old numbers as if they were still
+# its own -- silently, and every picture would be wrong in a way nothing
+# reports. The app retires the cache when this file's content changes (it is
+# folded into the asset tree's own id, which `build-apk.sh` computes).
+#
+# **A build time would not do.** A release rebuilds this JNI on every version,
+# so `__DATE__`/`__TIME__` would retire eighty megabytes of tables for nothing.
+# Source bytes are the thing that actually decides what a table means.
+{
+  find app/src/main/cpp/fotufilm -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.c' \) -print0 \
+    | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16 \
+    > app/src/main/assets/fotufilm/build.id
+} || true
+if [ -s app/src/main/assets/fotufilm/build.id ]; then
+  echo "build.id $(cat app/src/main/assets/fotufilm/build.id)"
+else
+  echo "!! app/src/main/assets/fotufilm/build.id was not written" >&2
+fi
 
 echo '--- fotufilm staged ---'
 ls -l "$OUT/fotufilm" "$OUT/libfotufilm_jni.so"

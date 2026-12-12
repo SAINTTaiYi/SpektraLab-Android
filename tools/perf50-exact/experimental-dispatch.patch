@@ -1,0 +1,50 @@
+--- a/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
++++ b/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
+@@ -11,6 +11,7 @@
+ #include "FotufilmResolvedFrameParams.h"
+ #include "Pipeline/FilmTileStore.h"
+ #include "FotufilmBakeDump.h"
++#include "fh_develop_narrow.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -49,7 +50,38 @@
+     auto extra = Buffer<float>::make_interleaved(
+         additional_exposure ? const_cast<float *>(additional_exposure) : zero,
+         additional_exposure ? width : 1, additional_exposure ? height : 1, 4);
+-    return fotufilm_halide_android_develop(
++    auto develop = fotufilm_halide_android_develop;
++    if(feature_mask==0x802062e && !monochrome && !film_on && !additional_exposure &&
++       configuration[FOTUFILM_CONFIG_GRAIN_MODE]==0.0f && !getenv("FH_GENERIC")) develop=fh_develop_narrow;
++    if(getenv("FH_DECODE_LOG"))std::fprintf(stderr,"[develop] %s mask=%x tiles=%d mode=%g extra=%d\n",develop==fh_develop_narrow?"exact-static":"generic",feature_mask,int(film_on),configuration[FOTUFILM_CONFIG_GRAIN_MODE],additional_exposure!=nullptr);
++    if(develop == fh_develop_narrow) {
++        halide_buffer_t rr = *red.raw_buffer(); rr.type.reserved = 1;
++        halide_buffer_t gg = *green.raw_buffer(); gg.type.reserved = 1;
++        halide_buffer_t bb = *blue.raw_buffer(); bb.type.reserved = 1;
++        halide_buffer_t cf = *config.raw_buffer(); cf.type.reserved = 1;
++        halide_buffer_t ex = *exposure.raw_buffer(); ex.type.reserved = 1;
++        halide_buffer_t ft = *film_tiles.raw_buffer(); ft.type.reserved = 1;
++        halide_buffer_t xt = *extra.raw_buffer(); xt.type.reserved = 1;
++        halide_buffer_t de = *density.raw_buffer(); de.type.reserved = 1;
++    return fh_develop_narrow(
++        &rr, &gg, &bb, &cf, &ex, width, height,
++        resolved.mtf_sigma_0, resolved.mtf_sigma_1, resolved.mtf_sigma_2, resolved.mtf_luma_sigma,
++        resolved.mtf_radius_0, resolved.mtf_radius_1, resolved.mtf_radius_2, resolved.mtf_luma_radius,
++        resolved.halation_stride_0, resolved.halation_stride_1, resolved.halation_stride_2,
++        resolved.halation_strided_radius_0, resolved.halation_strided_radius_1, resolved.halation_strided_radius_2,
++        resolved.coupler_sigma, resolved.coupler_radius, resolved.adjacency_sigma, resolved.adjacency_radius,
++        resolved.adjacency_secondary_sigma, resolved.adjacency_secondary_radius,
++        resolved.fringe_sigma, resolved.fringe_radius,
++        resolved.grain_sigma, resolved.grain_radius, resolved.grain_lambda, resolved.print_mtf_radius,
++        seed, resolved.reversal, monochrome, origin_x, origin_y,
++        int32_t(configuration[FOTUFILM_CONFIG_GRAIN_MODE]),
++        resolved.mottle_radius, resolved.mottle_lambda,
++        resolved.diffusion_stride_0, resolved.diffusion_stride_1, resolved.diffusion_stride_2,
++        resolved.diffusion_strided_radius_0, resolved.diffusion_strided_radius_1,
++        resolved.diffusion_strided_radius_2, feature_mask,
++        &ft, film_on ? 1 : 0, &xt, additional_exposure ? 1 : 0, &de);
++    }
++    return develop(
+         red, green, blue, config, exposure, width, height,
+         resolved.mtf_sigma_0, resolved.mtf_sigma_1, resolved.mtf_sigma_2, resolved.mtf_luma_sigma,
+         resolved.mtf_radius_0, resolved.mtf_radius_1, resolved.mtf_radius_2, resolved.mtf_luma_radius,

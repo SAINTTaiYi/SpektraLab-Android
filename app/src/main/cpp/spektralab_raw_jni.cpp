@@ -321,6 +321,106 @@ JNI(jlong, nativeOpenRawSessionTuned)(JNIEnv* env, jclass, jlong engineHandle, j
     return open_raw_impl(env, engineHandle, filePath, paramsJson, maxPixels, maxLongEdge, &channels);
 }
 
+// **The file's own size, through the row pipeline.**
+//
+// `spk_open` cannot take this frame whole: a source plane is 12 B/px and a
+// canvas past `SPK_MAX_CANVAS_PIXELS` (84 MP) is refused outright, so a 102 MP
+// Hasselblad 3FR has nowhere to land -- the export fell back to the imported
+// size and wrote 25 MP while the sheet said 102. `spk_open_export_rgb_rows` is
+// the path the 201 MP JPEG export already runs: it pulls rows, spills them into
+// disk-backed planes, and that ceiling does not apply. LibRaw leaves the whole
+// frame in one float buffer, so a RAW can feed the very same reader.
+//
+// The numbers are `spk_image`'s own -- LibRaw's linear working space -- which is
+// exactly what `applyParamsTo` declares for a RAW (`ProPhoto RGB`, no CCTF
+// decoding). Nothing is converted here, and nothing may be: a transfer applied
+// twice would be a different photograph.
+namespace {
+struct RawRgbRows {
+    const float* data;
+    uint32_t width;
+    // `spk_open_export_rgb_rows` reads every row once, during the call, and
+    // does not retain this context. Measured against the JPEG reader above,
+    // which has the same contract.
+    static int pull(void* context, uint32_t first_row, uint32_t rows, float* out) {
+        const auto& c = *static_cast<const RawRgbRows*>(context);
+        const size_t stride = size_t(c.width) * 3u;
+        std::memcpy(out, c.data + size_t(first_row) * stride,
+                    size_t(rows) * stride * sizeof(float));
+        return 1;
+    }
+};
+}  // namespace
+
+JNI(jlong, nativeOpenRawRows)(JNIEnv* env, jclass, jlong engineHandle, jstring filePath,
+                              jint maxPixels, jintArray outDims) {
+    auto* engine = reinterpret_cast<spk_engine*>(engineHandle);
+    if (!engine) { throw_runtime(env, "engine is null"); return 0; }
+    const char* path = env->GetStringUTFChars(filePath, nullptr);
+    if (!path) { throw_runtime(env, "filePath is null"); return 0; }
+
+    spk::io::DecodedRaw raw;
+    std::string error;
+    spk::io::RawDecodeThreadScope scope;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
+        ok = g_raw_cache.decode(path, nullptr, raw, error,
+                                size_t(maxPixels > 0 ? maxPixels : 0));
+    }
+    env->ReleaseStringUTFChars(filePath, path);
+    if (!ok) {
+        std::string msg = "RAW decode failed: " + error;
+        throw_runtime(env, msg.c_str());
+        return 0;
+    }
+    LOGI("RAW row export: %ux%u, %zu floats", raw.width, raw.height, raw.rgb.size());
+
+    RawSessionInfo info;
+    info.source_width = raw.width;
+    info.source_height = raw.height;
+    info.raw_flip = raw.metadata.raw_flip;
+    info.exif.make = raw.metadata.make;
+    info.exif.model = raw.metadata.model;
+    info.exif.datetime = raw.metadata.capture_datetime;
+    info.exif.shutter = raw.metadata.shutter;
+    info.exif.aperture = raw.metadata.aperture;
+    info.exif.iso = raw.metadata.iso;
+    info.exif.focal_mm = raw.metadata.focal_mm;
+    info.exif.present = true;
+    info.width = raw.width;
+    info.height = raw.height;
+    info.has_matrix = true;
+    std::copy(raw.metadata.camera_from_xyz.begin(), raw.metadata.camera_from_xyz.end(),
+              info.camera_from_xyz);
+
+    RawRgbRows rows{raw.rgb.data(), raw.width};
+    spk_session* session = nullptr;
+    try {
+        session = spk_open_export_rgb_rows(engine, raw.width, raw.height,
+                                           RawRgbRows::pull, &rows);
+    } SPK_GUARD(env, "spk_open_export_rgb_rows")
+
+    if (!session) {
+        char msg[512];
+        std::snprintf(msg, sizeof msg,
+                      "spk_open_export_rgb_rows failed after RAW decode: %s",
+                      spk_last_error(engine));
+        throw_runtime(env, msg);
+        return 0;
+    }
+    const jlong handle = reinterpret_cast<jlong>(session);
+    {
+        std::lock_guard<std::mutex> lock(g_raw_info_mutex);
+        g_raw_info[handle] = info;
+    }
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        const jint dims[2] = {jint(raw.width), jint(raw.height)};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    return handle;
+}
+
 // **A blackbody at `kelvin`, expressed as channel gains for this sensor.**
 //
 // The chromaticity comes from the CIE approximations (Planckian below 4000 K,

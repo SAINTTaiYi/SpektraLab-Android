@@ -29,6 +29,24 @@ public final class SpkError {
      * is the one with a cure (a smaller session), and a string compare on the
      * wording would break the moment the wording improves.
      */
+    /**
+     * **A shader the engine cannot open is not a frame that is too big.**
+     *
+     * <p>`spk_geometry_resample_df.spv` sits in the unpacked resource tree. When
+     * it is missing, the Vulkan call fails with -5, which the engine reports as
+     * 1009 -- "a Vulkan call failed", whose advice is "the picture is too big,
+     * try smaller". That sent a 24 MP frame down a resize path whose real cause
+     * was a mirror directory that had lost a file (SL-261207-A902).
+     */
+    public static boolean isMissingShader(String raw) {
+        return raw != null && raw.contains("cannot open Vulkan shader");
+    }
+
+    /** Not the picture's fault, and not something a smaller import fixes. */
+    private static final String MISSING_SHADER =
+            "引擎自己的着色器文件读不到（安装包解压不完整，不是这张图太大）。"
+            + "重启 App 会自动补齐这个目录；还不行就重装一次";
+
     public static int codeOf(String raw) {
         if (raw == null || raw.isEmpty()) return 0;
         try { return SpektraLabEngine.errorCode(raw); } catch (Throwable ignored) { return 0; }
@@ -69,7 +87,16 @@ public final class SpkError {
             + "关掉其它应用再试一次；如果每次都这样，把这条连同记录号发给我";
 
     static boolean isOutOfMemory(String raw) {
-        return raw != null && raw.contains("out of memory");
+        if (raw == null || raw.isEmpty()) return false;
+        // JNI uses these phrases for allocation failures before a stable engine
+        // code exists; Fotufilm uses the last two for a canvas/heap refusal.
+        return raw.contains("out of memory")
+                || raw.contains("std::bad_alloc")
+                || raw.contains("buffer too small")
+                || raw.contains("cannot allocate")
+                || raw.contains("single-frame ceiling")
+                || raw.contains("above half of this device's GPU memory")
+                || raw.contains("内存不足");
     }
 
     static boolean isPermissionFailure(String raw) {
@@ -78,21 +105,35 @@ public final class SpkError {
                 || raw.contains("that is not exported") || raw.contains("not exported from UID");
     }
 
+    /**
+     * The user pressed the HUD's ×. Not a failure, so it carries no error
+     * code: the render unwound itself at a node boundary and the canvas still
+     * holds the last good frame.
+     */
+    static boolean isCancelled(String raw) {
+        return raw != null && raw.contains("render cancelled");
+    }
+
     public static String format(String raw) {
         if (raw == null || raw.isEmpty()) return "[E-0000] 未知错误";
+        if (isCancelled(raw)) return Lang.t("渲染已中断（用户取消）");
         if (isParamsRejection(raw)) {
             // The code the engine gave, or 1106 (the import path) when it gave none.
             final int pc = codeOf(raw);
-            return "[E-" + (pc == 0 ? 1106 : pc) + "] " + PARAMS_REJECT + "（" + raw + "）";
+            return "[E-" + (pc == 0 ? 1106 : pc) + "] " + Lang.t(PARAMS_REJECT) + "（" + raw + "）";
         }
-        if (isPermissionFailure(raw)) return "[E-1304] " + IMPORT_PERMISSION + "（" + raw + "）";
-        if (isAlbumWriteFailure(raw)) return "[E-1306] " + ALBUM_WRITE + "（" + raw + "）";
-        if (isOutOfMemory(raw)) return "[E-1003] " + OUT_OF_MEMORY + "（" + raw + "）";
+        if (isPermissionFailure(raw)) return "[E-1304] " + Lang.t(IMPORT_PERMISSION) + "（" + raw + "）";
+        if (isAlbumWriteFailure(raw)) return "[E-1306] " + Lang.t(ALBUM_WRITE) + "（" + raw + "）";
+        if (isOutOfMemory(raw)) return "[E-1003] " + Lang.t(OUT_OF_MEMORY) + "（" + raw + "）";
+        if (isMissingShader(raw)) return "[E-1012] " + Lang.t(MISSING_SHADER) + "（" + raw + "）";
+        // The engine names the ceiling in its own sentence; read it instead of
+        // filing the one actionable error class as an unclassified E-9000.
+        if (textureLimitPx(raw) > 0) return "[E-1006] " + explain(1006) + "（" + raw + "）";
         int code = codeOf(raw);
         if (code == 0) code = 9000;
         if (code == 9000 && isNativeLoadFailure(raw)) {
-            if (raw.contains("libvulkan.so")) return "[E-9000] " + NO_VULKAN + "（" + raw + "）";
-            return "[E-9000] " + NATIVE_LOAD + "（" + raw + "）";
+            if (raw.contains("libvulkan.so")) return "[E-9000] " + Lang.t(NO_VULKAN) + "（" + raw + "）";
+            return "[E-9000] " + Lang.t(NATIVE_LOAD) + "（" + raw + "）";
         }
         return "[E-" + code + "] " + explain(code) + "（" + raw + "）";
     }
@@ -143,22 +184,60 @@ public final class SpkError {
     public static String shortForm(String raw) { return Lang.t(shortFormRaw(raw)); }
 
     private static String shortFormRaw(String raw) {
-        if (isPermissionFailure(raw)) return "[E-1304] 照片权限已失效，请重新导入";
+        if (isPermissionFailure(raw)) return "[E-1304] " + Lang.t("照片权限已失效，请重新导入");
         if (isParamsRejection(raw)) {
             final int pc = codeOf(raw);
-            return "[E-" + (pc == 0 ? 1106 : pc) + "] 引擎没能读入这组参数（程序的问题，不是照片）· 请把这条发给我";
+            return "[E-" + (pc == 0 ? 1106 : pc) + "] " + Lang.t("引擎没能读入这组参数（程序的问题，不是照片）· 请把这条发给我");
         }
         int code = codeOf(raw);
         if (code == 0) code = 9000;
-        if (code == 9000 && isNativeLoadFailure(raw)) return "[E-9000] 引擎库没有加载成功";
-        if (code == 1010) return "[E-1010] 画布超过单帧上限（约 42 MP）";
-        if (code == 1108) return "[E-1108] 解码未授权：请把相机改成「无损压缩」";
-        if (code == 1109) return "[E-1109] 缺少解码器：请先转成普通 DNG";
-        if (code == 1110) return "[E-1110] 机型未收录：请把原始文件发我";
+        if (code == 9000 && isNativeLoadFailure(raw)) return "[E-9000] " + Lang.t("引擎库没有加载成功");
+        if (code == 9000) {
+            // **Say what happened.** This used to fall through to `explain(9000)`,
+            // so the one line a failed batch frame leaves behind read only
+            // 「[E-9000] 未归类的错误，请把这条截图发给开发者」 -- no return code, no
+            // file, no stage. The raw sentence is the only thing the user can
+            // forward, and it already names the failure (e.g.
+            // "fotufilm 渲染失败（返回 3）" or "写出的 JPEG 未通过内容自检").
+            final String raw0 = raw == null ? "" : raw.trim();
+            final String cut = raw0.length() > 88 ? raw0.substring(0, 88) + "…" : raw0;
+            return cut.isEmpty() ? "[E-9000] " + Lang.t(explainRaw(9000))
+                                 : "[E-9000] " + cut;
+        }
+        if (code == 1010) return "[E-1010] " + Lang.t("画布超过单帧上限（约 42 MP）");
+        if (code == 1108) return "[E-1108] " + Lang.t("解码未授权：请把相机改成「无损压缩」");
+        if (code == 1109) return "[E-1109] " + Lang.t("缺少解码器：请先转成普通 DNG");
+        if (code == 1110) return "[E-1110] " + Lang.t("机型未收录：请把原始文件发我");
+        if (textureLimitPx(raw) > 0) {
+            return "[E-1006] " + Lang.f("长边超过本机 GPU 纹理上限 %d px", textureLimitPx(raw));
+        }
         return "[E-" + code + "] " + explain(code);
     }
 
     public static String explain(int code) { return Lang.t(explainRaw(code)); }
+
+    /**
+     * The texture ceiling named by the engine's refusal, or 0.
+     *
+     * <p>{@code spk_open} says it in one sentence -- `frame is too large for
+     * this GPU: its 9351 px long edge is above the device's 8192 px texture
+     * limit` -- and until now the app read that as an unclassified E-9000,
+     * which is the one error class a user cannot act on. The number is in the
+     * message; take it from there rather than guessing a per-GPU constant.
+     */
+    public static int textureLimitPx(String raw) {
+        if (raw == null || !raw.contains("texture limit")) return 0;
+        int i = raw.indexOf("the device's ");
+        if (i < 0) return 0;
+        i += 13;
+        int n = 0, digits = 0;
+        while (i < raw.length() && Character.isDigit(raw.charAt(i))) {
+            n = n * 10 + (raw.charAt(i) - '0');
+            ++i;
+            ++digits;
+        }
+        return digits > 0 ? n : 0;
+    }
 
     private static String explainRaw(int code) {
         switch (code) {
@@ -183,7 +262,9 @@ public final class SpkError {
             case 1005: return "本机没有可用的 Vulkan 驱动，或驱动版本低于引擎要求"
                              + "（需要 Vulkan 1.1 以上的计算管线）。"
                              + "换个系统版本更新的机器试试；同一台机器升级系统也可能解决";
-            case 1006: return "本机驱动能力低于本程序的最低要求";
+            case 1006: return "这张图的长边超过了本机 GPU 的纹理上限（常见 8192 px），"
+                             + "渲染器拿不到这么大的一块纹理。导入时选「缩到建议尺寸」即可；"
+                             + "导出不受这个上限限制，仍按原图尺寸写文件";
             case 1007: return "该效果在当前图形后端上尚未实现";
             case 1008: return "图形资源创建失败";
             // 1009 is what the engine reports when a Vulkan call itself failed
@@ -238,6 +319,7 @@ public final class SpkError {
             // the cure, and there are two ways to make one, so name both.
             case 1305: return "片门与照片比例不符：到「边框」页换一个同比例的片门，" +
                               "或到「构图」页裁成片门的比例";
+            case 1307: return "导出需要更多手机存储空间。请腾出空间后重试；原图和编辑均已保留。";
             // 2xxx — the update channel
             case 2001: return "检查更新失败：网络不可用，或公告地址被当前网络拦截";
             case 2002: return "更新公告格式错误";

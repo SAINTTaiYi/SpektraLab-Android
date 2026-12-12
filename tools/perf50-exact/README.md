@@ -1,0 +1,10 @@
+# 50 MP exact-colour experiments — not the release build
+
+Fotufilm code: MUAStudio Inc., Apache-2.0; upstream artifact source ref `b9049f3e8897a51ab8f917edb39f023cb340d2e2`. Android port and new RGB dictionary: GPL-3.0-or-later. No profiles or spectrum data in this kit. Retain all upstream notices. Nothing here changes the default Fotu APK build.
+
+* `codec-source.patch`: `git apply` at the above source root; rebuild the codec against its own headers. The measured bench uses this identical direct/dictionary branch in a separate decode entry linked to the original decoder and SceneConverter. Unusual RGB distributions fall back to the original row transform in the final allocation. No global image cache and no interpolation.
+* `private-generator-only.patch`: apply ONLY to a scratch copy for building the extra strict, colour, mode-zero, no-additional-exposure kernel for mask `0x802062e`; never apply it when building the all-features kernel. Put `generate-single-mask.cpp` beside `engine/` (copy of patched `Sources/FotufilmHalide`); run the generator with `0x802062e fh_develop_narrow`. The test used Halide v21.0.0 ARM64, strict float, no runtime in that archive.
+* `experimental-dispatch.patch` records the exact tested gate. Diagnostic only: its stack buffer descriptors bridge released Halide 21 scalar lanes and the newer pinned runtime reserved field. Do **not** ship this bridge. Regenerate all artifacts with the same pinned Halide ABI (`58868f0c7106f8e1214c8ae14f55e3157659b8e0`), remove the descriptor workaround and rerun the suite before default enablement. The generic companion must be built from **unmodified** headers.
+* Optional `bounded-output-experiment.patch`: apply after the dispatcher in a separate build. `FH_OUT_ROWS=1024` uses full input and unmodified geometry, only bounds the output/temporary storage. Do not enable for all photos on speed grounds.
+
+Commands, intermediate sources, pre-integration backups and raw outputs remain in the private session identified in the report. See `docs/PERF50-2026-11-27.md`.

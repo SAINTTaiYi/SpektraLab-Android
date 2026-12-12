@@ -712,7 +712,7 @@ spektrafilm — Andrea Volpato。胶片过程模型、实测彩色 profile 与�
 构图	Compose
 染料层之间的相互抑制，1 是原样；往上颜色变浓、暗部更紧	Inhibition between dye layers; 1 is unchanged, higher is denser colour and tighter shadows
 染料层之间的相互抑制，也就是浓度。1 是胶片本来的量，往左变淡，往右变浓。2 已经很浓了	Inhibition between dye layers, i.e. density. 1 is the film's own amount, left is thinner, right is denser. 2 is already heavy
-标准	100%
+标准	Standard
 样式	Style
 格式不对	Wrong format
 档位越大整幅越亮，纸白落在 SDR 白的 2^(%.1f+档位) 倍。	higher steps brighten the whole image; paper white sits at 2^(%.1f + step) times SDR white.
@@ -1324,3 +1324,753 @@ fotufilm 的解码在另一条链上，没有这一步降噪	fotufilm decodes on
 颗粒库：还没备 · 拨上面的开关会先铺，约十秒	Grain bank: not laid yet · the switch lays it first, about ten seconds
 颗粒库：正在铺 · 	Grain bank: laying · 
 颗粒库本来就在缓存里 · 这次只花了一次普通渲染	The grain bank was already cached · this tap cost one normal render
+无相纸的负片没有相纸肩部可还 · 换一张相纸，或改用反转片	A negative without paper has no shoulder to recover · pick a paper, or switch to a reversal film
+HDR 屏幕预览：这张图被设备拒绝了 · 换一张会重试	HDR screen preview: this device refused this frame · another photo will retry
+fotufilm 不写 Ultra HDR · 换第一引擎的胶片	fotufilm does not write Ultra HDR · use a first-engine film
+镜头畸变 / DISTORTION	Lens distortion
+畸变	Distortion
+把镜头拉直。往左校正桶形（广角、手机常见：直线往外鼓），往右校正枕形。它作用在负片上、裁切之前，所以裁过的画面也是在直的图上裁的；校正本身会让画面轻微收紧（四角仍在，不露黑边）	Straighten the lens. Left corrects barrel distortion (wide lenses, the usual phone case: straight lines bow outwards), right corrects pincushion. It acts on the negative, before the crop, so a cropped frame was cropped on a straight picture; and the correction itself pulls the frame in slightly (the corners stay, no black edges)
+镜头配置文件	Lens profile
+按 EXIF 的机身和镜头名查 Lensfun 数据库，自动校正畸变；文件自带的模型优先	Looks the lens up by the camera and lens name in the EXIF in the bundled Lensfun database and corrects distortion; a model in the file itself wins
+引擎忙，这张没开始	Engine busy, this one did not start
+没有写出文件	no file was written
+（没有选胶片）	 (no film chosen)
+打不开	will not open
+超时	timed out
+ 张失败	 failed
+光谱胶片冲印	Spectral film printing
+轻触跳过	Tap to skip
+正在备表	Preparing tables
+正在备表 · 	Preparing tables · 
+正在准备资源	Preparing resources
+兼容策略	Compatibility policy
+诊断包	Diagnostics bundle
+设备 / 兼容策略 / GPU 能力 / 帧统计	Device / policy / GPU caps / frame
+诊断包已上传	Diagnostics bundle uploaded
+实况容器	Live photo container
+只写 v2 / 只写 v1 —— 相册不显示徽标时换一种再导一次	v2 only, v1 only — if the gallery shows no badge, try the other one
+跟随策略（默认）	Follow policy
+只写 v2（MotionPhoto）	v2 only (MotionPhoto)
+只写 v1（MicroVideo，OPPO 相机那样）	v1 only (MicroVideo, as OPPO cameras write)
+诊断包未通过隐私检查，已取消	Diagnostics bundle failed the privacy check, cancelled
+\n\n已经上传，不用再发给我了。	\n\nAlready uploaded, no need to send it again.
+\n\n网络没通，请把这段复制发给我。	\n\nNo network — copy this block and send it to me.
+只写 v2（MotionPhoto）	v2 only (MotionPhoto)
+只写 v1（MicroVideo，OPPO 相机那样）	v1 only (MicroVideo, as OPPO cameras write)
+OPPO / 一加 / realme（Oplus 字段）	OPPO / OnePlus / realme (Oplus fields)
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来，因为这里减的是成片本身，不是染料。片边 / 画框打开时不混合（成片比原图多了边）	100 is the whole film; lower mixes back toward the source -- the skin tones return with it, because what is diluted here is the print, not the dye. Not mixed while a rebate or a frame is on (the print then has a border the source has not)
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来。片边 / 画框打开时不混合（成片比原图多了边）	100 is the whole film; lower mixes back toward the source, and the skin tones come with it. Not mixed while a rebate or a frame is on (the print then has a border the source has not)
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来，因为这里减的是成片本身，不是染料。片边 / 画框 / 裁切 / 旋转后不混合（成片与原图不再对齐）	100 is the whole film; lower mixes back toward the source -- the skin tones return with it, because what is diluted here is the print, not the dye. Not mixed while a rebate or a frame is on, or after a crop or a turn (the print and the source no longer line up)
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来。片边 / 画框 / 裁切 / 旋转后不混合（成片与原图不再对齐）	100 is the whole film; lower mixes back toward the source, and the skin tones come with it. Not mixed while a rebate or a frame is on, or after a crop or a turn (the print and the source no longer line up)
+导出中：Ultra HDR（写增益图）...	Exporting: Ultra HDR (writing the gain map)...
+导出失败：这张 RAW 的原始文件已不在 · 重新导入一次	Export failed: the original file of this RAW is gone · import it again
+未获得存储权限，未导出照片。可在应用设置中允许后重试。	Photo not exported. Allow storage access in app settings, then try again.
+请先完成存储权限确认	Please finish the storage permission request first.
+
+镜头配置未应用：校正会超出原图边缘	Lens profile skipped: correction would extend beyond the image
+白平衡吸管	White balance eyedropper
+取消取样	Cancel sampling
+清除取样	Clear sample
+请先显示正常成片，取样时关闭发光并将胶片强度调到 100%	Show a positive print with Glow off and film strength at 100% to sample.
+在成片上点一块有细节的中性灰	Tap a neutral grey area with visible detail.
+吸管校正成片的中性灰，不更改 RAW 解码白平衡。	The eyedropper neutralizes the print without changing RAW decode white balance.
+没有读到可用的取样区域	Could not read that sample.
+换一块均匀的中性灰，避开反光和深黑	Choose an even grey patch away from reflections and deep shadows.
+未能完成带发光的混合导出	Could not finish the blended export with Glow.
+查看原尺寸成片	Inspect the full-size print at 1:1
+原尺寸成片	Full-size print
+原尺寸成片，拖动查看细节	Full-size print. Drag to inspect details.
+原尺寸检查失败	Could not inspect the full-size print
+未能生成原尺寸成片	Could not render the full-size print
+没能生成原尺寸成片	Could not render the full-size print
+请等成片渲染完成	Wait until the print has finished rendering.
+区域读取失败	Could not read this area
+不会打开检查窗口，等待当前渲染收尾	Inspection cancelled. Waiting for the current render to finish.
+导出需要更多手机存储空间。请腾出空间后重试；原图和编辑均已保留。	Export needs more storage on this device. Free some space and try again; your original and edits are unchanged.
+把当前整套参数（胶片、相纸、冲印、颗粒、光晕、扫描、光学）存到创意工坊的「我的」。片边、裁切/旋转、画框和日期跟照片走，不进预设。只写在这台手机上，不联网、不发帖。	Saves the whole current set (film, paper, print, grain, halation, scan, optics) to My shelf in the workshop. Borders, crop/rotate, frames and the date stay with the photo and never enter a preset. Written on this phone only — no network, no post.
+开启后窗口进入 HDR 模式：面板、文字这些 SDR 内容会被系统按 HDR 容器映射，会暗一截——这是屏幕上看高光的代价。	Turns the window into an HDR container: SDR content (panels, text) is mapped by the system and goes a step darker — that is what seeing highlights on screen costs.
+SpektraLab — Hanze Qiu。把上面的引擎重写成 C++ / Metal 并做出 macOS 应用，	SpektraLab — Hanze Qiu. Rewrote the engines above in C++ / Metal and built the macOS app,
+在上方「当前照片栏」里点选，或按住拖动拉框选择（也可以直接开「框选」）：序号就是写入顺序，全选 / 反选都在同一行。	Tap in the filmstrip above, or press and drag a marquee (or switch on Marquee): the number is the write order; Select all / invert live on the same row.
+spektrafilm — Andrea Volpato。胶片过程模型、实测彩色 profile 与放大 LUT，	spektrafilm — Andrea Volpato. The film process model, measured colour profiles and enlarger LUTs,
+小波降噪（vkdt 的 a-trous）。1.0 是默认：噪点去掉约三分之一，干净片也会抹掉约 3 级	Wavelet denoise (vkdt's à-trous). 1.0 is the default: about a third of the noise goes, and a clean frame loses about 3 levels
+页片没有齿孔，只有右上角的缺口码；Instax 是一体式相纸，四周是白边 —— 这两类本来就没有齿孔。	Sheet film has no sprockets, only the notch code at the top right; Instax is an integral print with white borders — neither has ever had sprocket holes.
+需要 Super 35 / 16mm / Super 8 / 4×5 / Instax 的片门	Needs a Super 35 / 16mm / Super 8 / 4×5 / Instax gate
+上面两个 = 解码时改（等于换一种光拍，会重新解码）；下面两个 = 冲印后再偏色（立刻生效，	The two above change the decode (like shooting under another light, decodes again); the two below tint after the print (applies at once,
+把镜头衍射与低通滤镜造成的模糊算回（Richardson-Lucy）。它恢复被抹掉的细节，	Deconvolves lens diffraction and the low-pass filter (Richardson-Lucy). It restores detail that was blurred away,
+逐张按各自的胶片、相纸和裁切冲洗，格式与尺寸同上；实况照片与显影动画要写动图，批量不提供。	Develops each frame with its own film, paper and crop, same format and size; Live Photos and develop animations write a movie, which batch does not offer.
+Vision3 / Eterna / Double-X 这些电影片是 Super 35，	Vision3 / Eterna / Double-X are Super 35,
+发光要按原图尺寸渲染，而这一帧的原尺寸会话没有打开（批量不做发光：先关掉发光再批量导出）	Glow needs a full-size render and this frame's full-size session is not open (batch does not glow: turn Glow off before a batch export)
+ · HDR 提亮档位是 0（设置 → HDR 屏幕预览），这张存的是普通 JPEG	 · HDR lift is 0 (Settings → HDR screen preview), so this one is saved as a plain JPEG
+fotufilm 的片门由胶片本身决定：35mm 胶片是 135（36 × 24），	fotufilm's gate is decided by the film itself: a 35mm stock is 135 (36 × 24),
+数码中间片那条路上，把蓝层的偏移补回来。要先打开「数字中间片」，否则这一项不起作用	On the digital-intermediate path this puts the blue layer's offset back. Digital intermediate has to be on, or this does nothing
+Instax 两支是它们自己的相纸尺寸。要换片门，换一支别的画幅的胶片。\n\n	The two Instax stocks use their own print size. To change the gate, change to a stock of another format.\n\n
+两个引擎都能用，出片尺寸就是模板的尺寸 —— 它是一张印好的卡纸，不是缩放旋钮。	Both engines can use it; the output size is the template's size — it is a printed card, not a zoom knob.
+（/255）—— 只在噪点明显时用；2.0 以上是糊。只对第一引擎 RAW 生效	 (/255) — only when the noise is obvious; above 2.0 it is mush. First engine's RAW only
+[E-1003] 内存不足：fotufilm 需要的整幅浮点画布当前无法装下。	[E-1003] Out of memory: fotufilm's full-frame float canvas does not fit right now.
+ MP）和硬上限 42 MP 仍然有效。模拟驱动绑定让引擎按小绑定分带渲染，	 MP) and the hard 42 MP ceiling still apply. Emulating the driver's binding lets the engine band the render,
+本仓库。Vulkan 后端、JNI、界面、分带渲染与显存管理、色相校正标定，	this repository. The Vulkan backend, JNI, the interface, banded rendering and memory management, the hue-correction calibration,
+档位越大整幅越亮，纸白落在 SDR 白的 2^(%.1f+档位) 倍。\n	Higher values brighten the whole frame; paper white lands at 2^(%.1f+level) × SDR white.\n
+把镜头拉直。往左校正桶形（广角、手机常见：直线往外鼓），往右校正枕形。	Straightens the lens. Left corrects barrel (wide lenses and phones: straight lines bow out), right corrects pincushion.
+「相纸」是印出来那张纸的白边，「片夹边」是暗房把片夹锉宽留下的黑线，	Paper is the white edge of the printed sheet; carrier is the black line a darkroom leaves when it files a carrier wider,
+不是给边缘加光晕。只对第一引擎的 RAW 生效；改一次要重新解码一次	not a glow around the edges. First engine's RAW only; every change decodes the file again
+这张 RAW 自带镜头模型：k1 %+.4f，已经加在上面这个滑杆上	This RAW carries a lens model: k1 %+.4f, already added to the slider above
+（整幅浮点解码要一次装下）。释放内存后可重试，原文件没有被缩小或替换	 (a full float decode has to fit in one piece). Retry after freeing memory; the original was neither shrunk nor replaced
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来。	100 = the whole film; lower blends it with the original — skin comes back with it.
+100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来，	100 = the whole film; lower blends it with the original — skin comes back with it,
+[E-1003] 内存不足：这张图对 fotufilm 链来说太大	[E-1003] Out of memory: this picture is too large for the fotufilm chain
+点「导入」重新选择这张照片；新版本会把文件复制到应用自己的目录，	Tap Import and pick this photo again; new builds copy the file into the app's own directory,
+片边 / 画框 / 裁切 / 旋转后不混合（成片与原图不再对齐）	No blend after borders / frames / crop / rotate (the print and the original no longer line up)
+第二引擎没有「重解」这一步：色温和色调是乘在解码结果上的增益，	The second engine has no re-decode step: temperature and tint are gains multiplied onto the decoded result,
+exit: 读不到 ApplicationExitInfo（	exit: cannot read ApplicationExitInfo (
+像素上限只改「按绑定范围算」的那一道；内存上限（这台机器约 	The pixel cap only changes the binding-range gate; the memory cap (about 
+它作用在负片上、裁切之前，所以裁过的画面也是在直的图上裁的；	It works on the negative, before the crop, so a cropped frame is cropped out of a straight picture too;
+这一页改的是「拍的时候用的是什么光」：白平衡写在去马赛克里，	This page changes what light the shot was taken under: white balance is written into the demosaic,
+它的光谱反演标定还不准：实测绿色偏差 20 到 30 度，	its spectral inversion is not calibrated yet: green measures 20 to 30 degrees off,
+ · 这张相纸没有可还原的高光肩部，存的是普通 JPEG	 · this paper has no recoverable highlight shoulder, so it is saved as a plain JPEG
+以 5500 K 为中性，RAW 和 JPEG 都能用。	5500 K is neutral; works on RAW and JPEG.
+[E-1107] 读不到这个文件（可能已被移动或删除）	[E-1107] Cannot read this file (it may have been moved or deleted)
+尺子是原来的样子；轨道在下面印一排刻度，偶数位带数字。	The ruler keeps its shape; the track prints a row of ticks below it, numbered on even steps.
+\n\n「恢复放大机」会把亮度、黄、品红、预闪归零，	\n\n"Restore enlarger" zeroes brightness, yellow, magenta and pre-flash,
+（135 与 120 的片边用上面的「片边」开关画）	 (135 and 120 borders are drawn by the Border switch above)
+SIGINT · 结果已丢弃（host 不可中断）	SIGINT · result discarded (the host cannot be interrupted)
+导出面板已切到暗黑 · 暗房其它面板重新打开后生效	Export panel switched to dark · the rest of the darkroom picks it up when reopened
+导出面板已切到蓝白 · 暗房其它面板重新打开后生效	Export panel switched to blue-white · the rest of the darkroom picks it up when reopened
+模板自带尺寸和窗口：照片裁进窗口，装饰压在照片上。	The template carries its own size and window: the photo is cropped into the window and the decoration lies on top.
+ MP 重新导入并渲染？画面会小一些，但能出图。	 MP and render again? The picture will be smaller, but it will develop.
+ GB 内存（解码 + 显存），本机当前可用 	 GB of memory (decode + GPU) and this phone has 
+。没有生成缩小版本，原文件和当前编辑保持不变。	. No shrunken copy was made; the original file and the current edit are unchanged.
+校正本身会让画面轻微收紧（四角仍在，不露黑边）	Correction tightens the frame slightly (the corners stay, no black edges)
+选中的印刷边框会接管边框：一张图只有一层材料。	A chosen print border takes the border over: one picture, one layer of material.
+冲印中 · DEVELOP / ENCODE	Developing · DEVELOP / ENCODE
+批量逐张冲洗：请在上方照片栏选择要冲洗的底片	Batch develop: choose the negatives in the filmstrip above
+请复制下面的完整信息，方便定位问题。记录号 	Copy the whole block below so the problem can be located. Record 
+ 张单独冲印，格式与尺寸同上 · 预计约 	 frames developed one by one, same format and size · about 
+」· 点照片栏里的照片，或导入一张新的照片	" · tap a photo in the filmstrip, or import a new one
+已开启框选模式：在缩略图上任意拖动拉框选择	Marquee is on: drag across the thumbnails to select
+扫描负片 · 片基已去除 · 反差比相纸低	Scan negative · base removed · flatter than paper
+SIGINT · 导出在当前带结束后退出	SIGINT · the export exits after the current band
+SIGINT · 引擎在当前带结束后退出	SIGINT · the engine exits after the current band
+已保存到下载 · SpektraLab：	Saved to Downloads · SpektraLab: 
+批量导出进行中 · 用下面的「取消导出」	Batch export running · use Cancel export below
+点击单选 · 长按或开启「框选」拉框多选	Tap to select one · press and hold, or turn on Marquee, to drag a selection
+ MB 内存，本机现在给不出来（可用 	 MB of memory, which this phone cannot give right now (available 
++ 创建预设 · 存到创意工坊「我的」	+ Create preset · saved to My shelf in the workshop
+[E-1107] 这不是一张能解的图片	[E-1107] This is not an image that can be decoded
+导出中：fotufilm 全尺寸渲染 	Exporting: fotufilm full-size render 
+导出中：fotufilm 全尺寸渲染…	Exporting: fotufilm full-size render…
+已保存到下载 · SpektraLab	Saved to Downloads · SpektraLab
+DEVELOPING / 逐张冲印中	DEVELOPING / frame by frame
+如果每次都是同一张出问题，把记录号 	If the same photo fails every time, send the record 
+批量导出暂不支持实况照片，请切回单张	Batch export does not take Live Photos; switch back to a single export
+日间配色已切换 · 面板下次启动生效	Light palette on · panels pick it up on the next launch
+暗房配色已切换 · 面板下次启动生效	Darkroom palette on · panels pick it up on the next launch
+释放内存后可重试；没有生成缩小版本。	Retry after freeing memory; no shrunken copy was made.
+FOTUFILM 面板初始化失败：	FOTUFILM panel failed to initialise: 
+fotufilm 渲染失败（返回 	fotufilm render failed (returned 
+因为这里减的是成片本身，不是染料。	because what is reduced here is the print itself, not the dye.
+导出进行中 · 配色等这次写完再切	Export running · the palette switches after this write
+批量逐张冲洗，写不了动图与显影动画	Batch develops one by one and cannot write movies or develop animations
+正在渲染，完成后按新选择再画一次…	Rendering; the new choice is drawn once this finishes…
+ MB 连续内存，本机现在可用 	 MB of contiguous memory; this phone has 
+ · 动图未写入，已存静帧 · 	 · movie not written, still saved · 
+ · 按导入尺寸（原尺寸开不了）	 · at the imported size (native size will not open)
+COMPLETED / 冲印完成	COMPLETED / developed
+[E-1304] 照片已不可访问	[E-1304] The photo is no longer accessible
+fotufilm 不支持 DNG	fotufilm does not support DNG
+先在胶片页选一支胶片，再创建预设	Pick a film on the Film page before creating a preset
+写出的 JPEG 未通过内容自检	The written JPEG failed its content check
+导出内容异常，换一条路重导一次…	The export content looks wrong; re-exporting by another route…
+导出内容异常，正在自动重导一次…	The export content looks wrong; re-exporting automatically…
+所有滑杆和刻度盘都用这一套。\n	Every slider and dial uses this set.\n
+正在停止…（当前这一步完成就停）	Stopping… (this step finishes first)
+正在停止…（当前这张处理完就停）	Stopping… (this frame finishes first)
+（原图太大，按本机上限缩到长边 	 (the original is too large; scaled to the phone's limit, long edge 
+ 帧（fotufilm）...	 frames (fotufilm)…
+FAILED / 没有写入照片	FAILED / nothing was written
+STOPPING / 正在停止	STOPPING / stopping
+\n\n本机按可用内存建议约 	\n\nBy available memory this phone suggests about 
+引擎文件已补齐，正在重新渲染…	Engine files restored; rendering again…
+请等当前照片处理完成再批量导出	Wait until the current photo finishes before a batch export
+这组参数已经在「我的」里 · 	These settings are already on My shelf · 
+ 秒；交给 GPU 需要约 	 s; the GPU needs about 
+SIGINT · 已请求中断	SIGINT · interrupt requested
+[E-1107] 暂不支持 	[E-1107] Not supported yet: 
+fotufilm 介质 · 	fotufilm medium · 
+字号 · TYPE SIZE	TYPE SIZE
+导出内容异常，自动重导一次…	The export content looks wrong; re-exporting once…
+把这张的参数应用到其它照片…	Apply this frame's settings to other photos…
+ · 动图未写入，已存静帧	 · movie not written, still saved
+STOPPED / 已停止	STOPPED / stopped
+TIFF/DNG 仍按画布	TIFF/DNG stay at canvas size
+fotufilm 仍在渲染	fotufilm is still rendering
+不够时会直接闪退，渲染约 	Short of it the app just vanishes; the render takes about 
+批量导出没有写入任何照片：	Batch export wrote no photos: 
+无法获取 RAW 文件路径	Cannot resolve the RAW file path
+正在把照片复制到应用目录…	Copying the photo into the app directory…
+请等当前照片处理完成再删除	Wait until the current photo finishes before deleting
+重建失败，请手动重新打开：	Rebuild failed; open it again by hand: 
+：更快更稳，细节会少一些。	: faster and steadier, with a little less detail.
+ · 显影实况（含动图）	 · develop live (with movie)
+\n\n按原图：渲染约 	\n\nAt original size: render about 
+\n\n按原图：需要约 	\n\nAt original size: needs about 
+照片已从照片栏移除或替换	The photo was removed or replaced in the filmstrip
+等待中 · QUEUED	QUEUED
+行会更松，页面要滚得更多	Rows get roomier and pages scroll more
+要按文件重读一遍这张图（	has to read this picture from the file again (
+解码中 · DECODE	Decoding · DECODE
+ · RAW 工作尺寸	 · RAW working size
+ 张照片（点开时生效）	 photos (applies when opened)
+将在本张冲洗完成后暂停	Will pause after this frame finishes
+已存到创意工坊「我的」	Saved to My shelf in the workshop
+已收起至灵动岛后台冲洗	Minimised to the island, developing in the background
+批量导出有照片没写进去	Some photos in the batch were not written
+请选择至少 1 张照片	Choose at least 1 photo
+（一次成像没有乳剂边）	 (instant prints have no emulsion edge)
+ · 实况（动图 ≤	 · live (movie ≤ 
+ · 实况（含动图）	 · live (with movie)
+ 的比例，片门仍是 	 ratio, the gate is still 
+ 秒 · 参数已保存	 s · settings saved
+同样的句子占更少地方	The same sentence takes less room
+导出中：原图全尺寸…	Exporting: original full size…
+批量逐张冲洗：已选 	Batch develop: selected 
+按片门比例重试导出…	Retrying the export at the gate's ratio…
+无相纸 · 数字参考	No paper · digital reference
+显卡掉线，正在重建…	GPU lost; rebuilding…
+要写入的文件不见了：	The file to write is gone: 
+（创意工坊「我的」）	 (My shelf in the workshop)
+（按本机内存，长边 	 (by this phone's memory, long edge 
+）。照片已经渲染好，	). The photo is rendered, 
+ MP，渲染会慢）	 MP, the render is slower)
+另一个导入仍在进行	Another import is still running
+另一个导出正在进行	Another export is already running
+导出中：写入相册 	Exporting: writing to the album 
+导出没有走到写文件	The export never reached the write
+画框模板需单张导出	Frame templates need a single export
+这张 RAW 是 	This RAW is 
+ ms/帧 · 	 ms/frame · 
+ · 中画幅后背	 · medium-format back
+ · 导出 · 	 · export · 
+ · 点一下复制	 · tap to copy
+ · 照片放进 	 · the photo goes into 
+ · 片边已关闭	 · border off
+ 秒，其中渲染 	 s, of which render 
+RAW加载失败 	RAW load failed 
+原尺寸解码未完成	The native-size decode did not finish
+导入这张图需要 	Importing this picture needs 
+导出会话没有打开	The export session did not open
+导出文件是空的（	The exported file is empty (
+已创建预设 · 	Preset created · 
+批量 · 全部 	Batch · all 
+批量 · 已选 	Batch · selected 
+批量导出已停止：	Batch export stopped: 
+没有写入任何照片	No photos were written
+等待选择导入尺寸	Waiting for an import size
+这一页建不起来：	This page cannot be built: 
+这张照片裁不成 	This photo cannot be cropped to 
+选它会居中裁成 	Choosing it crops centred to 
+ MP（建议 	 MP (suggested 
+ · 上次启动	 · last launch
+ · 原图尺寸	 · original size
+ · 显影实况	 · develop live
+ · 画布尺寸	 · canvas size
+\n\n缩到 	\n\nScaled to 
+内容自检未通过	The content check failed
+删掉其中几张…	Remove a few of them…
+原图全尺寸导出	Export at the original size
+原始文件不在了	The original file is gone
+导出中：动图 	Exporting: movie 
+导出失败 · 	Export failed · 
+导出结构异常：	The export structure looks wrong: 
+已复制记录号 	Record copied 
+已继续冲洗队列	Resumed the develop queue
+批量导出完成：	Batch export finished: 
+模拟驱动绑定：	Emulating the driver binding: 
+画面异常 · 	Picture looks wrong · 
+相册写入失败（	Album write failed (
+镜头配置文件：	Lens profile: 
+，片边就能印了	, and the border can be printed
+  · 现在	 · now
+ · 分带 	 · banded 
+ · 命中 	 · hit 
+ · 品红 	 · magenta 
+ · 张数 	 · frames 
+ · 待生效	 · pending
+ · 漏光 	 · leak 
+ · 画布 	 · canvas 
+ · 绑定 	 · binding 
+ 的片门是 	 gate is 
+/ 导出照片	/ Export photo
+不可用 · 	Unavailable · 
+已保存到相册	Saved to the album
+已保存原图 	Saved the original 
+已完成 · 	Done · 
+已导出画框 	Exported the frame 
+没有写入相册	Not written to the album
+照片尚未就绪	The photo is not ready yet
+现在的胶片：	Current film: 
+准备动图…	Preparing the movie…
+导入未完成	Import did not finish
+已中断导出	Export interrupted
+已中断渲染	Render interrupted
+当前照片栏	Current filmstrip
+按原图导出	Export at original size
+正在中断…	Interrupting…
+正在停止…	Stopping…
+没有选胶片	No film chosen
+队列已停止	The queue stopped
+创建预设	Create preset
+原图尺寸	Original size
+取消 ×	Cancel ×
+取消导出	Cancel export
+扫描负片	Scan negative
+批量冲洗	Batch develop
+渲染中…	Rendering…
+画布尺寸	Canvas size
+配光中…	Balancing…
+已中断	Interrupted
+键入…	typing…
+人像	Portrait
+反选	Invert
+框选	Marquee
+清空	Clear
+特大	XL
+大	L
+小	S
+公开会送出配方参数、作者代号、这条说明，加一张缩小的对比图（左原图 / 右效果图，640 px，约 90 KB）。设备、位置、完整原图都不上传。发布之后可以在这里删掉。	Publishing sends the recipe settings, the author handle and this note, plus a downscaled comparison (original left / result right, 640 px, about 90 KB). Device, location and the full original are never uploaded. You can delete it here afterwards.
+每条都带着整套参数（胶片、光学、颗粒、曲线…）。样片只用来做对比图。	Each one carries the whole set (film, optics, grain, curves…). The sample is only used for the comparison image.
+给 SpektraLab 相册读取权限，或直接用 + 导入	Give SpektraLab access to your album, or just use + Import
+点任一印样直达观片台精检 · 灯箱、片条与放大镜都在那里	Tap any proof to open the light table · lightbox, strip and loupe all live there
+会从「我的」移除。这是随包预设，创意工坊里没有这一条。	Removes it from My shelf. This is a bundled preset; the workshop does not have this one.
+ARCHIVE SUBMISSION · 上传预设	ARCHIVE SUBMISSION · Upload preset
+检验单只记录这一帧的档案事实；要改色彩请进暗房。	The sheet records only this frame's archive facts; to change colour, go to the darkroom.
+会从创意工坊和这台设备上一起删除，不可撤回。	Deletes it from the workshop and this device together. It cannot be undone.
+它适合什么场景，对肤色、天空、颗粒做了什么	What it suits, and what it does to skin, sky and grain
+会从「我的」移除，创意工坊里这一条还在。	Removes it from My shelf; the workshop still has this one.
+先在导出页「+ 创建预设」，再回来上传	Create a preset in the export sheet first (+ Create preset), then come back to upload
+已存到我的 · 缺少胶卷信息，未上传	Saved to My shelf · no film information, not uploaded
+服务端已经没有这条 · 已从本机移除	The server no longer has it · removed from this device
+创意工坊暂时连不上 · 已存到我的	The workshop is unreachable · saved to My shelf
+导入一张底片，胶卷档案会自己排起来	Import a negative and the rolls will file themselves
+NO MEDIA · 相册是空的	NO MEDIA · the album is empty
+这条只存在本机，删除后不可找回。	This one exists only on this device; once deleted it cannot be recovered.
+UPLOAD · 选择一条预设	UPLOAD · Choose a preset
+这条不是这台设备上传的，删不掉	This one was uploaded by another device and cannot be deleted here
+已公开 · 其他用户可以点赞	Published · other users can like it
+近似预演 · 成片以暗房为准	Approximate preview · the darkroom's print is final
+DELETE · 删除预设	DELETE · Delete preset
+SHELF · 从我的移除	SHELF · Remove from My shelf
+再按一次 · 删除不可撤回	Tap again · deletion cannot be undone
+已公开 · 对比图稍后补传	Published · the comparison will be uploaded later
+正在上传 · 参数与说明…	Uploading · settings and note…
+再按一次 · 从我的移除	Tap again · remove from My shelf
+ROLL · 胶卷档案	ROLL · Roll archive
+已从「我的」移除 · 	Removed from My shelf · 
+样片 · 选择一张底片	Sample · choose a negative
+正在上传 · 对比图…	Uploading · comparison…
+这条不是这台设备上传的	This one was not uploaded by this device
+⊞ 进入观片台 ↗	⊞ Open light table ↗
+上传中 · 对比图	Uploading · comparison
+创意工坊还没有内容	The workshop is still empty
+成片 · 本机冲印	Print · developed here
+我的里面还没有预设	No presets on My shelf yet
+离线 · 显示缓存	Offline · showing the cache
+预设说明 · 选填	Preset note · optional
+ · 底片检验单	 · negative sheet
+ · 配方检验单	 · recipe sheet
+上传中 · 参数	Uploading · settings
+创意工坊还是空的	The workshop is still empty
+删除这条预设 ×	Delete this preset ×
+已存到我的 · 	Saved to My shelf · 
+已移出收藏 · 	Removed from favourites · 
+配方需要一个名字	The recipe needs a name
+ 条预设 · 	 presets · 
+上传到创意工坊	Upload to the workshop
+从我的移除 ×	Remove from My shelf ×
+先导入一张底片	Import a negative first
+创意工坊 · 	Workshop · 
+删除失败 · 	Delete failed · 
+已取消赞 · 	Like removed · 
+应用此预设 ↗	Apply this preset ↗
+本机还没有预设	No presets on this device yet
+本机预设 · 	On this device · 
+正在删除 · 	Deleting · 
+逛创意工坊 ↗	Browse the workshop ↗
+⋯\n全部 	⋯\nAll 
+上传一条预设	Upload a preset
+上传哪一条？	Which one to upload?
+存到我的 ↗	Save to My shelf ↗
+已公开 · 	Published · 
+已删除 · 	Deleted · 
+已收藏 · 	Favourited · 
+已点赞 · 	Liked · 
+进入暗房 ↗	Open the darkroom ↗
+■ 已收藏	■ Favourited
+已上传 ✓	Uploaded ✓
+按胶卷分类	By roll
++ 上传	+ Upload
++ 导入	+ Import
+← 相册	← Album
+□ 收藏	□ Favourite
+上传 ↗	Upload ↗
+上传预设	Upload preset
+作者代号	Author handle
+创意工坊	Workshop
+基底胶卷	Base film
+最近编辑	Recent edits
+配方名称	Recipe name
+ 个赞	 likes
+0 卷	0 rolls
+◐ 亮	◐ Light
+◐ 暗	◐ Dark
+仅本机	This device only
+已选片	Picked
+底片库	Negative library
+未标注	Untagged
+检验单	Contact sheet
+ 卷	 rolls
+ 张	 photos
+上传	Upload
+公开	Public
+我的	My shelf
+整套	Full set
+最新	Newest
+本机	This device
+点赞	Like
+热门	Popular
+精选	Featured
+JPEG · 24 MP · 完整 EXIF	JPEG · 24 MP · full EXIF
+SPEKTRALAB · 批量冲印完成	SPEKTRALAB · batch developed
+SPEKTRALAB · 批量冲洗	SPEKTRALAB · batch developing
+JPEG · 完整 EXIF	JPEG · full EXIF
+全部 %d 张底片显影完毕	all %d negatives developed
+冲印完成 · 已存入相册	Developed · saved to the album
+查看全部 %d 张 ↗	View all %d ↗
+约 %d 分 %d 秒	about %d min %d s
+ 张已全部存入相册	 saved to the album
+%d/%d 完成	%d/%d done
+ / %s 张	 / %s frames
+在相册查看 ↗	View in album ↗
+查看最近导出	View recent export
+约 %d 秒	about %d s
+收起至后台	Minimise
+取消队列	Cancel queue
+导出中断	Export interrupted
+暂停队列	Pause queue
+正在冲印	Developing
+继续冲洗	Resume develop
+估计中	Estimating
+冲洗中	Developing
+准备中	Preparing
+已保存	Saved
+已停止	Stopped
+已完成	Done
+排队中	Queued
+ 帧 · 送入暗房只带走当前帧	 frames · sending to the darkroom takes only the current frame
+亮度已复位 · 85%	Brightness reset · 85%
+已取消选片 · 	Unpicked · 
+已标记选片 · 	Picked · 
+已送入暗房 · 	Sent to the darkroom · 
+已选 0 帧	0 frames picked
+已选片 · 	Picked · 
+正片 POS	Positive POS
+灯箱亮度旋钮	Lightbox brightness
+灯箱电源开关	Lightbox power
+负片 NEG	Negative NEG
+送入暗房 ↗	Send to darkroom ↗
+光学放大镜	Optical loupe
+已选片 ●	Picked ●
+还没有选片	Nothing picked yet
+← 返回	← Back
+放大镜 	Loupe 
+灯箱色温	Lightbox temperature
+ 帧	 frames
+印样	Proofs
+片条	Strip
+电源	Power
+精检	Inspect
+选片	Pick
+字体资源 · 3×TTF · 73ms	Fonts · 3×TTF · 73ms
+主题色表 · Palette · 5ms	Palette · 5ms
+fotufilm 目录 · catalog · 2ms	fotufilm catalog · 2ms
+资产指纹 · assets.id · 1ms	Asset id · 1ms
+HDR 面板能力检测 · 1ms	HDR panel check · 1ms
+滑竿音效 · 5×WAV · 30ms	Slider sounds · 5×WAV · 30ms
+滑竿音效 · 5×WAV · CACHED	Slider sounds · 5×WAV · CACHED
+Vulkan 引擎 · create · 108ms	Vulkan engine · create · 108ms
+设备档案 · deviceProfile · 95ms	Device profile · 95ms
+fotufilm 资源树拷贝	fotufilm asset tree
+fotufilm 资源树拷贝 · CACHED	fotufilm asset tree · CACHED
+fotufilm 档案解包	fotufilm archives
+fotufilm 档案解包 · CACHED	fotufilm archives · CACHED
+Vulkan 探针 · canary · 200ms	Vulkan probe · canary · 200ms
+Vulkan 探针 · canary · SKIP	Vulkan probe · canary · SKIP
+fotufilm 资源树拷贝 · %d / %d	fotufilm asset tree · %d / %d
+fotufilm 档案解包 · %d / %d	fotufilm archives · %d / %d
+正在备表 · %d/%d%s	Preparing tables · %d/%d%s
+SpektraLab 导出	SpektraLab export
+导出 %s · %s	Export %s · %s
+ · 已用 %s	 · used %s
+导出%s %s	Export %s %s
+导出中 %s	Exporting %s
+正在导出照片	Exporting a photo
+导出 %s	Export %s
+已用 %s	Used %s
+用时 %s	Took %s
+导出完成	Export finished
+导出结束	Export ended
+导出进度	Export progress
+正在导出	Exporting
+导出中	Exporting
+结束	Ended
+这张图的长边超过了本机 GPU 的纹理上限（常见 8192 px），渲染器拿不到这么大的一块纹理。导入时选「缩到建议尺寸」即可；导出不受这个上限限制，仍按原图尺寸写文件	This picture's long edge is above this GPU's texture limit (commonly 8192 px) and the renderer cannot get a texture that large. Choose "Scale to the suggested size" when importing; exports are not bound by this limit and still write at the original size
+引擎自己的着色器文件读不到（安装包解压不完整，不是这张图太大）。重启 App 会自动补齐这个目录；还不行就重装一次	The engine's own shader file cannot be read (an incomplete unpack, not a picture that is too big). Restarting the app refills this directory; if that does not help, install it once more
+引擎没能读入这组参数（程序的问题，不是照片）· 请把这条发给我	The engine could not read the settings it was sent (a bug here, not the photo) · please send me this line
+长边超过本机 GPU 纹理上限 %d px	the long edge is above this GPU's texture limit of %d px
+解码未授权：请把相机改成「无损压缩」	Decode not authorised: set the camera to "lossless compression"
+画布超过单帧上限（约 42 MP）	The canvas is above the single-frame ceiling (about 42 MP)
+缺少解码器：请先转成普通 DNG	No decoder for this compression: convert it to a plain DNG first
+机型未收录：请把原始文件发我	Camera model not in the table: send me the original file
+照片权限已失效，请重新导入	The photo's read permission is gone; import it again
+渲染已中断（用户取消）	Render interrupted (cancelled by the user)
+内存不足	Out of memory
+屏幕余量 %.1f 档。\n0 = 只把相纸的肩部还回去，暗部一点不动（物理上最准确）；档位越大整幅越亮，纸白落在 SDR 白的 2^(%.1f+档位) 倍。\n开启后窗口进入 HDR 模式：面板、文字这些 SDR 内容会被系统按 HDR 容器映射，会暗一截——这是屏幕上看高光的代价。	Headroom %.1f stops.\n0 = only the paper's shoulder is given back, the shadows do not move (the most physically accurate); higher values brighten the whole frame and put paper white at 2^(%.1f+level) × SDR white.\nTurns the window into an HDR container: SDR content (panels, text) is mapped by the system and goes a step darker — that is what seeing highlights on screen costs.
+ · 画布	 · canvas
+当前	Current
+失败	Failed
+[E-1003] 内存不足：这张图对 fotufilm 链来说太大（整幅浮点解码要一次装下）。释放内存后可重试，原文件没有被缩小或替换	[E-1003] Out of memory: this picture is too large for the fotufilm chain (the full float decode has to fit in one piece). Retry after freeing memory; the original was neither shrunk nor replaced
+[E-1003] 内存不足：fotufilm 需要的整幅浮点画布当前无法装下。释放内存后可重试；没有生成缩小版本。	[E-1003] Out of memory: fotufilm's full-frame float canvas does not fit right now. Retry after freeing memory; no shrunken copy was made.
+超焦距	Hyperfocal
+雾	Fog
+日期	Date
+帧 · 送入暗房只带走当前帧	frames · sending to the darkroom takes only the current frame
+外观	Appearance
+预览	Preview
+工作区	Workspace
+关于	About
+字号	Type size
+配色	Palette
+维护	Support
+致谢与引擎	Credits
+全文	Licence
+竖屏	Portrait
+横屏	Landscape
+界面文字，改完需要重新打开应用	Interface language; reopening the app is required
+横屏时画布在左，参数在右	Landscape: the canvas on the left, the parameters on the right
+叠在画布左上角的分布	The distribution over the canvas's top-left corner
+现在用的是这一套，换另一套要重新打开应用；照片和参数会保留。	This is the palette in use. The other one takes effect after the app is reopened; photos and settings are kept.
+LIVE SPECIMEN · 实时字号预览	LIVE SPECIMEN · live type-size preview
+KODAK PORTRA 400 · 曝光 +0.35 EV	KODAK PORTRA 400 · exposure +0.35 EV
+暗房显影参数预览 — 行距与正文按比例同步缩放	Darkroom parameters preview — leading and body scale with it
+保存当前照片、参数和摆位，然后重建界面。	Saves the current photo, its settings and the layout, then rebuilds the interface.
+这台屏幕没有 HDR 显示：档位仍会保存，导出的 Ultra HDR 文件在别处有效。	This screen has no HDR display: the step is still saved, and the exported Ultra HDR file is valid elsewhere.
+界面文字，改完需要重新打开应用；照片和参数会保留。	Interface language; reopening the app is required. Photos and settings are kept.
+曝光预览已复位 · 0.00 EV	Exposure preview reset · 0.00 EV
+已同步 %d 张	Synced %d
+已同步	Synced
+已查询	Checked
+%d 组	%d sets
+已收录 %d 组本地预设	%d local presets
+已复制记录号 %s	Copied record %s
+已复制 QQ 群号 %s	Copied QQ group %s
+复制失败 · 请长按记录号	Copy failed · long-press the record number
+复制失败 · 请长按群号	Copy failed · long-press the group number
+屏幕余量 %.1f 档。0 = 只把相纸的肩部还回去，暗部一点不动（物理上最准确）；档位越大整幅越亮，纸白落在 SDR 白的 2^(%.1f+档位) 倍。开启后窗口进入 HDR 模式：面板、文字这些 SDR 内容会被系统按 HDR 容器映射，会暗一截——这是屏幕上看高光的代价。	This screen has %.1f stops of headroom. 0 puts back only the paper's shoulder and leaves the shadows untouched (the most physically accurate); higher steps brighten the whole frame, and paper white lands at 2^(%.1f+step) times SDR white. Turning it on puts the window into HDR mode: SDR content such as panels and type is mapped through the HDR container by the system and will read dimmer -- that is the price of seeing highlights on this screen.
+%.1f MP（内存上限）	%.1f MP (memory cap)
+只写 v2	v2 only
+只写 v1	v1 only
+ / 导出照片	 / Export photo
+ / 导出格式说明	 / Format guide
+← 返回导出	← Back to export
+⊞ 框选	⊞ Box
+批量导出 · %1$d / %2$d 张	Batch · %1$d / %2$d
+批量导出 · %2$d 张	Batch · %2$d
+批量导出 %1$d 张 · %2$s %3$s	Batch %1$d · %2$s %3$s
+当前照片栏 已选 %1$d / %2$d	Current roll · %1$d / %2$d selected
+请至少选择 1 张照片	Pick at least 1 photo
+照片栏只有 1 张，没有可批量导出的照片	Only one photo in the roll; nothing to batch
+spektrafilm 引擎 · 支持全尺寸与分级采样出片	spektrafilm engine · full size and graded tiers
+fotufilm 引擎 · 仅按原图尺寸出片，不提供 3400 / 实时档	fotufilm engine · full size only, no 3400 / live tier
+分块渲染 · 预计 %1$d 秒	banded render · ~%1$ds
+%1$s × %2$d · ~%3$d 秒	%1$s × %2$d · ~%3$ds
+%1$s · ~%2$d 秒	%1$s · ~%2$ds
+%1$d 张 · ~%2$d 秒	%1$d photos · ~%2$ds
+~%1$d 秒	~%1$ds
+JPEG · 通用 · 8 位	JPEG · General · 8-bit
+标准 8 位成片，兼顾文件体积与设备兼容性，适合直接分享与日常归档。	Standard 8-bit output: size and compatibility in balance, ready to share or archive.
+Ultra HDR · JPEG + 增益图	Ultra HDR · JPEG + gain map
+在兼容 JPEG 中内嵌 HDR Gainmap，支持 HDR 显示屏完整还原胶片高光肩部。	An HDR gain map inside a compatible JPEG, so an HDR display can show the film's whole highlight shoulder.
+实况照片 · 静帧 + 动图	Live photo · still + clip
+保留动态视频轨并套用胶片色彩（仅单张导出且 spektrafilm 引擎支持）。	Keeps the motion clip and develops it through the film (single export, spektrafilm engine only).
+显影 · 负片转正片	Develop · negative to positive
+针对翻拍彩色负片去除橙罩并反转显影，仅单张精调模式可用。	For a photographed colour negative: lifts the orange mask and reverses the develop. Single export only.
+TIFF 16位 · 编码 16 位	TIFF 16-bit · encoded
+16 位无损色彩深度成片，保留细腻明暗渐变，适合桌面端进一步调色。	16-bit lossless output with smooth tonal gradients, for further grading on a desktop.
+TIFF 线性 · 线性光	TIFF linear · light
+未经伽马曲线压缩的线性光度母版，适合专业后期节点合成与 LUT 校色。	A linear master with no transfer curve, for node compositing and LUT grading.
+开放标准数字负片母版，完整保留宽容度与白平衡元数据。	An open-standard digital negative master, keeping the full latitude and white balance metadata.
+取消冲洗	Cancel develop
+已写入系统相册	Saved to the gallery
+没有写入	Nothing written
+完成并返回	Done, back
+已导出至系统相册	Exported to the gallery
+已导出 %1$d 张，%2$d 张失败	Exported %1$d, %2$d failed
+第 %1$d 张	Frame %1$d
+冲印中	Developing
+已用 %1$d 秒	%1$ds elapsed
+ · 剩 %1$d 张	 · %1$d left
+Lensfun 没有 “%1$s” 的校准，畸变这一项要手动调	No Lensfun calibration for “%1$s”; set distortion by hand
+测光方式（在 fotu 自己的落位上平移）	Metering (offsets fotu's own placement)
+用 fotu 自己的测光：Auto Levels 把这一帧的中位放到相纸中点上	fotu's own metering: Auto Levels puts this frame's median on the paper mid-point
+注意 · 	Notice · 
+这条提示在新版本发布前会再次出现	This notice returns until the next release
+查看说明	Read more
+UPDATE / 发现新版本	UPDATE / NEW VERSION
+稍后更新	Later
+去下载	Download
+■ 已复制	■ Copied
+↓ 向下滑动查看完整更新 (%d)	↓ Scroll for the full changelog (%d)
+%d 项	%d items
+增加	Added
+优化	Improved
+修复	Fixed
+增加 · ADDED	Added
+优化 · IMPROVED	Improved
+修复 · FIXED	Fixed
+其它 · OTHER	Other
+下载地址 · URL	ADDRESS · URL
+本次更新没有逐条说明，下载地址在下面	No per-item notes this time; the address is below
+国内镜像	Mirror
+UPDATE / 检查更新	UPDATE / CHECK
+已是最新版本，无需更新	You're on the latest version — nothing to update
+已是最新	Up to date
+正在检查…	Checking…
+检查失败	Check failed
+有新版本 %s	Version %s available
+导出已结束	Export finished
+已写入 %1$d 张，%2$d 张失败	Wrote %1$d, failed %2$d
+，%1$d 张未处理	, %1$d not processed
+✓ 已存到「我的」	✓ Saved to My
+已创建「%1$s」· 存到创意工坊「我的」	Created "%1$s" · saved to Workshop › My
+这组参数已经在「我的」里 · %1$s	This look is already in My · %1$s
+字体索引 · fontCatalog · 18ms	Type index · fontCatalog · 18ms
+色彩空间 · paletteLUT · 24ms	Colour · paletteLUT · 24ms
+胶片目录 · filmCatalog · 42ms	Film catalog · filmCatalog · 42ms
+声学触感 · sliderAudio · 14ms	Sound & haptics · sliderAudio · 14ms
+显影引擎 · fotufilmUnpack · 128ms	Developer · fotufilmUnpack · 128ms
+核心资源 · assetBridge · 64ms	Assets · assetBridge · 64ms
+渲染管线 · vulkanProbe · 112ms	Pipeline · vulkanProbe · 112ms
+动态范围 · hdrHeadroom · 31ms	Dynamic range · hdrHeadroom · 31ms
+暗房就绪 · darkroomReady · 0ms	Darkroom ready · darkroomReady · 0ms
+显影引擎 · fotufilmUnpack · READY	Developer · fotufilmUnpack · READY
+显影引擎 · %d / %d	Developer · %d / %d
+字体索引 · fontCatalog	Type index · fontCatalog
+显影引擎 · fotufilmUnpack	Developing engine · fotufilmUnpack
+渲染管线 · vulkanProbe	Render pipeline · vulkanProbe
+暗房就绪 · darkroomReady	Darkroom ready · darkroomReady
+检验单观片台 · 集中挑片	Contact sheet · pick frames
+点「检验单」进入背光观片台对照选片；右下角 DARKROOM 可随时返回暗房精修。	Tap "Contact sheet" to compare frames on the backlit table.
+按胶卷自动分卷归档	Rolls file themselves
+所有显影作品会自动按胶片模拟装卷（每 36 张一卷），方便随时回溯整卷色调。	Frames file themselves 36 to a roll by film simulation.
+创意工坊 · 上传分享配方	Workshop · share a recipe
+浏览并套用社区胶片配方；点击「上传」可将你的显影参数与对比样片一键发布。	Apply community recipes; "Upload" posts your settings and a sample strip.
+跳过	Skip
+上一步	Back
+下一项 →	Next →
+开始使用	Start
+轻按左下「电源」开关灯箱 · 开启「放大镜」拖动检视颗粒与细节	Tap "Power" for the light box · turn on "Loupe" and drag to inspect grain.
+■ 已掌握 · 观片台操作提示已收起	■ Got it · the light table hint has been put away
+GUIDE · 三步发布胶片配方	GUIDE · publish a recipe in three steps
+收起 ×	Hide ×
+选样片	Pick a sample
+自动生成前后对比	Before / after
+读参数	Read settings
+读取当前显影配方	This recipe
+命名发布	Name & publish
+同步至创意工坊	To the workshop
+重置新手提示	Reset the guides
+重新看一遍取景器、观片台与上传引导	Show the album viewfinder, light table and upload hints again
+■ 已重置全部新手提示	■ All guide hints reset
+先导入一张底片，再看新手提示	Import a negative first, then the guide can point at it
+新手引导	Guide
+预设已全部上传，暂无新增预设	Every preset is already published — nothing new to upload
+已上传	Uploaded
+云端	Cloud
+这张 JPEG 已由相机校正过畸变，镜头配置文件不再叠加	This JPEG was already distortion-corrected by the camera — the lens profile is not applied again
+彩色负片	Colour negative
+电影卷	Cinema film
+反转片	Slide film
+胶卷档案库	Film archive
+档案库	Archive
+网格	Grid
+列表	List
+最近 ↕	Recent ↕
+张数 ↕	Count ↕
+名称 ↕	Name ↕
+已按「最近」排序	Sorted by recent
+已按「张数」排序	Sorted by frame count
+已按「名称」排序	Sorted by name
+当前筛选条件下暂无胶卷	No rolls under this filter
+可切换「全部」分类或品牌查看完整档案	Switch to All, or another brand, to see the whole archive
+进入胶卷档案库	Open the film archive
+全部 %d 卷 ↗	All %d rolls ↗
+在观片台检视整卷 (%d 张) ↗	Inspect the whole roll · %d frames ↗
+SPTV 水印	SPTV watermark
+SPTV 水印 / BROADCAST BUG	SPTV WATERMARK / BROADCAST BUG
+SPTV 趣味水印	SPTV novelty watermark
+SPTV 矢量台标精调	SPTV vector bug
+一键文案预设	One-tap copy presets
+广播文案编辑	On-air copy
+水印模块开关	Watermark modules
+台标风格	Bug style
+双线壁厚	Double-line weight
+台标透明度	Bug opacity
+整体缩放	Overall scale
+广电质感融合	Broadcast blend
+台标	Station bug
+直播标	LIVE badge
+底栏联播	Lower third
+频道号	Channel number
+频道名	Channel name
+直播标文字	LIVE text
+星期 / 时间	Day / time
+同步当前时间	Sync now
+节目名	Programme
+英文副标	English subtitle
+分类蓝条	Category strip
+主标题	Headline
+底栏滚动文字	Ticker
+更多资讯	More info
+↻ 现在	↻ Now
+经典双线	Classic double line
+高清透亮	HD clear
+实心红P	Solid red P
+纤细	Thin
+加粗	Bold
+经典联播	Classic bulletin
+城市漫游	City walk
+70 – 100，默认 93	70 – 100, default 93
+75 – 130，默认 100	75 – 130, default 100
+频道号（13 / 01 / 05）	Channel number (13 / 01 / 05)
+频道名（新闻 / 胶片 / 纪实）	Channel name (News / Film / Documentary)
+直播标文字（直播 / 显影 / 实拍）	LIVE text (Live / Develop / Shot)
+星期与时间（如 星期五  20:03）	Day and time (e.g. Friday  20:03)
+节目名（新闻联播 / 胶片联播）	Programme (News Bulletin / Film Bulletin)
+节目英文名（XINWEN LIANBO）	Programme in English (XINWEN LIANBO)
+分类蓝条（各地新貌·城市发展）	Category strip (Local · City growth)
+主标题（超长会自动等比缩小）	Headline (long copy shrinks to fit)
+底栏滚动文字（太长会截断成省略号）	Ticker (truncated with an ellipsis)
+底栏右侧那句（更多资讯，敬请关注）	Right-hand line (More to come)
+透明的广电台标 + 直播标 + 底栏联播；不裁切、不加白边	Transparent station bug, LIVE badge and lower third; no crop, no white edge
+广电级的趣味新闻水印，直接叠在成片的画面上 —— 不裁切、不加白边。	A broadcast-grade novelty news watermark drawn straight onto the finished picture — no crop, no white edge.
+开启它会接管边框：片边、印刷边框、画框模板都让位，因为水印只属于画面。	Turning it on takes the frame over: rebate, print frame and card step aside, because the stamp belongs to the picture.
+台标是四条手绘矢量字形（S / P / T / V），双线镂空在 3.5× 超采样上烘出来，	The bug is four hand-built vector glyphs (S / P / T / V); the hollow double line is baked at 3.5x supersampling,
+预览与导出走同一段绘制代码。只写进 JPEG 成片；TIFF / DNG 母版是底片，不带水印。	and preview and export run the same drawing code. Only the JPEG print carries it; TIFF / DNG are the negative.
+SPTV 水印只写进 JPEG 成片；这次 %s 不带水印	The SPTV watermark goes into the JPEG only; this %s export carries none
+SPTV 水印没有写进 fotufilm 成片	The SPTV watermark was not written into the fotufilm print
+光感微调	Optics
+光感微调 ▾	Optics ▾
+光感微调 ▴	Optics ▴
+环境反光强度	Specular
+溢光晕染	Light wrap
+片基微翘	Film curl
+光感微调滑杆	Optics fader

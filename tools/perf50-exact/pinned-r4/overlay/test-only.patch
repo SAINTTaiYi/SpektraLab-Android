@@ -1,0 +1,198 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    package="app.spektralab"
++    package="app.spektralab.perf50"
+     android:versionCode="902"
+     android:versionName="1.7.7e">
+     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" tools:ignore="GradleOverrides"/>
+@@ -13,7 +13,7 @@
+          hands back only the files the current install wrote. -->
+     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
+-    <uses-permission android:name="android.permission.INTERNET"/>
++    <!-- private offline benchmark build: no INTERNET permission -->
+     <!-- One 8 ms tick per detent; without this the view haptics are a no-op
+          on ROMs that keep "touch vibration" off. -->
+     <uses-permission android:name="android.permission.VIBRATE"/>
+@@ -43,12 +43,12 @@
+         android:networkSecurityConfig="@xml/network_security_config"
+         android:extractNativeLibs="true"
+         android:allowBackup="false"
+-        android:label="SpektraLab"
++        android:label="SpektraLab 50MP 测试"
+         android:icon="@mipmap/ic_launcher"
+         android:theme="@style/AppTheme"
+         android:hardwareAccelerated="true"
+         android:largeHeap="true">
+-        <activity android:name=".MainActivity"
++        <activity android:name="app.spektralab.MainActivity"
+             android:exported="true"
+             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+             android:launchMode="singleTop">
+--- a/app/src/main/java/app/spektralab/MainActivity.java
++++ b/app/src/main/java/app/spektralab/MainActivity.java
+@@ -687,6 +687,7 @@
+ 
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
++        Perf50Timeline.init(this);
+         markFile("onCreate enter");
+         super.onCreate(savedInstanceState);
+         markFile("after super");
+@@ -41679,6 +41680,7 @@
+         // that state: the canvas sat on 「fotufilm 渲染中…」 and never came back.
+         int rc;
+         synchronized (FOTU_HOST_LOCK) {
++        if ("x".equals(tag)) Perf50Timeline.enter();
+         rc = FotuFilm.process(root, prefix, source, out.getAbsolutePath(),
+                 id, FotuFilm.mediumBin(medium), maxEdge, FotuFilm.SCREEN.equals(medium),
+                 fotuEv, fotuHighlights, fotuShadows, fotuSaturation, fotuVibrance, quality,
+@@ -41691,6 +41693,7 @@
+                         // on the JPEG only. `extRow` was not consulted here, so
+                         // every TIFF export carried the rebate too.
+                         rebate));
++        if (rc==0 && "x".equals(tag) && Perf50Timeline.active()) { Perf50Timeline.encoded(); Perf50Timeline.route(FotuFilm.lastLog()); }
+         }
+         if (rc != 0) {
+             // 3 is the cancel this UI asked for; everything else is a failure
+@@ -42258,7 +42261,7 @@
+     }
+ 
+     private void exportFotu(String format, String tier, final Runnable onDone,
+-                            final int liveEdgeIn, final boolean devLive) {
++                            final int liveEdgeIn, final boolean devLive, final long p50Tap) {
+         final boolean tiff = "tifflin".equals(format) || "tiff".equals(format);
+         final boolean uhdr = "uhdr".equals(format);
+         final String ext = tiff ? ".tif" : ".jpg";
+@@ -42316,6 +42319,7 @@
+         final boolean[] liveDone = {false};
+         final boolean[] hdrDone = {false};
+         new Thread(() -> {
++            Perf50Timeline.attach(this,p50Tap,format,"FOTU",id,medium,tier,importedWidth,importedHeight);
+             java.io.File file = null;
+             Throwable failure = null;
+             try {
+@@ -42430,6 +42434,7 @@
+             // fell through to the album writer with a file that was already
+             // gone, and the user was told the gallery had refused it.
+             if (written == null || error != null) {
++                Perf50Timeline.failed(error);
+                 final String why = error == null ? "没有出图"
+                         : (error.getMessage() == null ? error.toString() : error.getMessage());
+                 if (written != null) written.delete();
+@@ -42464,6 +42469,7 @@
+                 // together those two took the LIVE badge away on HyperOS 3 (gallery
+                 // *and* WeChat). 1.7.5s reverts both: the name goes back to
+                 // `SpektraLab_<ms>.jpg`, which has shown live since 1.6.x.
++                Perf50Timeline.store();
+                 final Uri outUri = writeExportFile(written, base, ext, mime);
+                 exportWroteFile = true;
+                 runOnUiThread(() -> {
+@@ -42497,6 +42503,7 @@
+                     if (onDone != null) onDone.run();
+                 });
+             } catch (Throwable t) {
++                Perf50Timeline.failed(t);
+                 runOnUiThread(() -> {
+                     fotuRendering = false;
+                     hideBusy();
+@@ -46519,11 +46526,14 @@
+         if (store.pending) v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+         if (image && store.dateTaken) v.put("datetaken", System.currentTimeMillis());
+         if (image && store.widthHeight) putImageSize(v, file);
++        Perf50Timeline.attempt(image);
+         final Uri row = r.insert(collection, v);
++        if(row!=null)Perf50Timeline.inserted();
+         if (row == null) throw new java.io.IOException("MediaStore insert returned null");
+         boolean committed = false;
+         try {
+             copyInto(r, file, row);
++            Perf50Timeline.copied();
+             if (store.pending) {
+                 v.clear();
+                 v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+@@ -46536,6 +46546,7 @@
+                 }
+             }
+             committed = true;
++            Perf50Timeline.published();
+             return row;
+         } finally {
+             if (!committed) {
+@@ -46572,6 +46583,7 @@
+                     android.os.Environment.DIRECTORY_PICTURES), "SpektraLab");
+             final Uri uri = app.spektralab.compat.LegacyAlbumFile.publish(tmp, dir, baseName,
+                     f -> indexLegacyFile(resolver, f, mime, store));
++            Perf50Timeline.published(); Perf50Timeline.verify(resolver,uri,tmp);
+             if (store.mediaScan) rescan(uri);
+             if (store.verify) verifyAlbumRow(resolver, uri);
+             recordExport(uri, baseName, baseName);
+@@ -46589,6 +46601,7 @@
+                         downloads ? android.os.Environment.DIRECTORY_DOWNLOADS : android.os.Environment.DIRECTORY_PICTURES,
+                         name, mime, tmp, store, !downloads);
+             } catch (java.io.IOException | RuntimeException e) { lastError = e; continue; }
++            Perf50Timeline.verify(resolver,uri,tmp);
+             if (store.mediaScan && !downloads) rescan(uri);
+             if (store.verify) verifyAlbumRow(resolver, uri);
+             recordExport(uri, name, baseName);
+@@ -47682,6 +47695,7 @@
+     }
+ 
+     private void exportImage(String format, String tier, final Runnable onDone) {
++        final long p50Tap = Perf50Timeline.now();
+         CrashTrail.markNow(this, "export:begin");
+         // **What this call is going to do, said before it can return.** Read by
+         // `startBatchExport`: a frame counts as exported only when a file came
+@@ -47727,7 +47741,7 @@
+                 if (onDone != null) onDone.run();
+                 return;
+             }
+-            exportFotu(format, tier, onDone, liveEdge, devLive);
++            exportFotu(format, tier, onDone, liveEdge, devLive, p50Tap);
+             return;
+         }
+         // **One export at a time.** Two of these at once is two full renders of
+@@ -47800,6 +47814,7 @@
+         // is what used to come back as a flat grey.
+         stopPrefetch();
+         new Thread(() -> {
++            Perf50Timeline.attach(this,p50Tap,format,"SPK",filmStock,printStock,tier,importedWidth,importedHeight);
+             exportThread = Thread.currentThread();
+             // **The negative, before anything can take the session away.** The
+             // export path is allowed to suspend or close the preview session to
+@@ -48562,6 +48577,7 @@
+                             CrashTrail.markNow(this, "export:write " + tier + " " + format);
+                             Thread wtick = startTick("export", exportSession);
+                             try {
++                                Perf50Timeline.enter();
+                                 info = dng
+                                         ? exportSession.exportDng(tmp.getAbsolutePath(), tier)
+                                         : tiffLinear
+@@ -48580,6 +48596,7 @@
+                                         : strengthMixActive()
+                                         ? exportJpegMixed(exportSession, tmp.getAbsolutePath(), SPK_JPEG_Q, tier)
+                                         : exportSession.exportJpeg(tmp.getAbsolutePath(), SPK_JPEG_Q, 512, tier);
++                                Perf50Timeline.encoded();
+                             } finally {
+                                 stopTick(wtick);
+                             }
+@@ -48696,6 +48713,7 @@
+                         || "cineon-log".equals(printStock);
+                 String fileName = "SpektraLab_" + (negMedium ? "NEG_" : "")
+                         + System.currentTimeMillis() + ext;
++                Perf50Timeline.store();
+                 final Uri outUri = writeExportFile(tmp, fileName, ext, mime);
+                 lastExportOutUri = outUri;
+                 probeMotionPhotoOf(outUri, 0);
+@@ -48872,6 +48890,7 @@
+                     setStep(2);
+                 });
+             } catch (Throwable e) {
++                Perf50Timeline.failed(e);
+                 final String msg = describe(e);
+                 try {
+                     DebugSink.text("export-error", "tier=" + tier + " " + msg + traceHead(e));

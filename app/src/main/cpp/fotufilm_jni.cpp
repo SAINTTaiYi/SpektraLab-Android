@@ -29,6 +29,8 @@
 
 extern "C" void fh_cancel(void);
 
+extern "C" int fh_progress(int *out);
+
 extern "C" int fh_process(const char *resources, const char *config_prefix, const char *photo,
                           const char *out, const char *stock, const char *paper,
                           int max_edge, int screen_medium, float ev, float highlights,
@@ -242,6 +244,20 @@ Java_app_spektralab_engine_FotuFilm_nativePrewarmGrain(JNIEnv *env, jclass, jstr
     // No host lock: the bank is a pure function of these two paths, so this may
     // run while a render holds the host.
     return fh_prewarm_grain(records_s.c_str(), cache_s.c_str(), int(threads));
+}
+
+// **Where the host is, while it is there.** One blocking call, but three
+// phases inside it: the scene decode (rows into the spill), the develop (1080
+// row bands through the fused kernels) and the encode. The counters are atomics
+// published from those loops; a status bar reads them from another thread.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_app_spektralab_engine_FotuFilm_nativeProgress(JNIEnv *env, jclass) {
+    int v[3] = {0, 0, 0};
+    fh_progress(v);
+    jintArray out = env->NewIntArray(3);
+    if (!out) return nullptr;
+    env->SetIntArrayRegion(out, 0, 3, v);
+    return out;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

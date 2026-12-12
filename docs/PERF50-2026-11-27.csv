@@ -1,0 +1,32 @@
+engine,run,pass,scope,export_s,decode_ms,lift_ms,open_ms,halation_ms,dir_ms,grain_ms,render_ms,post_render_ms,planes_ms,kernel_ms,tones_ms,display_ms,encode_ms,peakRSS_MiB,verification
+SPK,sbase,0,historical detached,78.198,416,470,691,46211.7,27763.9,1026.5,77295,900,,,,,,965,pass-specific reference; EXIF DateTime only
+SPK,sbase,1,historical detached,78.217,,,,47290.9,25744.6,873.2,77217,996,,,,,,965,pass-specific reference; EXIF DateTime only
+SPK,a0,0,paired detached WG256,11.188,548,485,803,4498.2,2794.3,1009.0,10430,756,,,,,,979,pass-specific reference; EXIF DateTime only
+SPK,a0,1,paired detached WG256,12.123,,,,4163.1,2898.2,783.0,10635,1483,,,,,,979,pass-specific reference; EXIF DateTime only
+SPK,b0,0,paired detached WG64,9.597,431,438,1106,3308.9,2184.3,1042.3,8798,798,,,,,,1066,pass-specific reference; EXIF DateTime only
+SPK,b0,1,paired detached WG64,9.281,,,,3181.5,2180.2,786.0,8497,783,,,,,,1066,pass-specific reference; EXIF DateTime only
+SPK,a1,0,paired detached WG256,9.937,496,324,1023,3613.7,2456.2,1026.8,9173,761,,,,,,1004,pass-specific reference; EXIF DateTime only
+SPK,a1,1,paired detached WG256,10.669,,,,3485.0,2471.9,794.5,9362,1305,,,,,,1004,pass-specific reference; EXIF DateTime only
+SPK,b1,0,paired detached WG64,10.149,848,528,881,3257.5,2181.7,1050.6,8742,1405,,,,,,1076,pass-specific reference; EXIF DateTime only
+SPK,b1,1,paired detached WG64,10.257,,,,3226.0,2167.6,777.0,8772,1483,,,,,,1076,pass-specific reference; EXIF DateTime only
+SPK,b2,0,paired detached WG64,9.677,773,484,696,3301.2,2187.5,969.0,8553,1122,,,,,,1075,pass-specific reference; EXIF DateTime only
+SPK,b2,1,paired detached WG64,9.649,,,,3176.7,2184.0,766.4,8382,1266,,,,,,1075,pass-specific reference; EXIF DateTime only
+SPK,a2,0,paired detached WG256,10.526,754,376,580,3623.5,2463.2,996.4,9353,1171,,,,,,1072,pass-specific reference; EXIF DateTime only
+SPK,a2,1,paired detached WG256,10.825,,,,3543.8,2497.5,786.2,9595,1229,,,,,,1072,pass-specific reference; EXIF DateTime only
+SPK,production-spk,0,foreground integrated,9.843,350,335,492,3612.4,2446.4,1041.9,9271,571,,,,,,1054,pass-specific reference; EXIF DateTime only
+SPK,production-spk,1,foreground integrated,9.972,,,,3504.6,2435.8,785.9,9239,732,,,,,,1054,pass-specific reference; EXIF DateTime only
+SPK,registry50,0,foreground final,10.589,386,305,632,3883.9,2608.6,1018.8,9899,689,,,,,,992,pass-specific reference; EXIF DateTime only
+SPK,registry50,1,foreground final,10.215,,,,3637.7,2557.4,798.9,9422,791,,,,,,992,pass-specific reference; EXIF DateTime only
+SPK,spk-oldpack,0,foreground asset fallback,10.116,313,277,516,3717.5,2537.3,1049.4,9557,558,,,,,,869,pass-specific reference; EXIF DateTime only
+FOTU,orig-fg,0,foreground,17.065726,2371.4,,,,,,,,246.6,12816.0,206.4,181.6,1072.5,4440,"whole-file exact, fixed test wall clock"
+FOTU,orig-fg,1,foreground,21.405992,2270.6,,,,,,,,259.2,17253.2,194.6,162.7,1070.7,4440,"whole-file exact, fixed test wall clock"
+FOTU,narrow-fg,0,foreground,9.790265,582.0,,,,,,,,325.9,7437.3,187.0,148.7,989.1,2883,"whole-file exact, fixed test wall clock"
+FOTU,narrow-fg,1,foreground,9.878698,552.0,,,,,,,,244.2,7637.0,187.6,143.2,995.4,2883,"whole-file exact, fixed test wall clock"
+FOTU,narrow-again,0,foreground,10.670460,1071.5,,,,,,,,291.1,7839.1,191.9,135.4,1017.2,3077,"whole-file exact, fixed test wall clock"
+FOTU,narrow-again,1,foreground,10.548501,516.9,,,,,,,,249.4,8293.0,195.6,163.7,1008.6,3077,"whole-file exact, fixed test wall clock"
+FOTU,fastgen-fg,0,foreground,15.448087,611.6,,,,,,,,381.9,12641.4,214.1,153.4,1226.2,4695,"whole-file exact, fixed test wall clock"
+FOTU,fastgen-fg,1,foreground,,,,,,,,,,,,,,,4695,guard stopped; no timing or file
+FOTU,bounded-generic,0,foreground,19.429332,706.6,,,,,,,,325.1,16843.7,207.7,156.3,1053.6,2697,"whole-file exact, fixed test wall clock"
+FOTU,bounded-generic,1,foreground,18.417026,557.7,,,,,,,,258.2,15885.0,215.1,167.9,1184.6,2697,"whole-file exact, fixed test wall clock"
+FOTU,full-fast,0,detached,20.082508,888.3,,,,,,,,329.6,16848.3,263.6,197.0,1388.3,3966,"whole-file exact, fixed test wall clock"
+FOTU,full-fast,1,detached,19.904054,772.6,,,,,,,,408.2,16769.0,244.5,216.0,1303.6,3966,"whole-file exact, fixed test wall clock"

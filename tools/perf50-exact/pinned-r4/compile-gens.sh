@@ -1,0 +1,1 @@
+set -eu; export TMPDIR=$PWD/tmp; R=$PWD; for j in narrow generic; do p=$j-src; clang++ -std=c++17 -O1 -Ibuild/include -I"$p/engine" -I"$p/engine/include" "$p/gen.cpp" -L"$R/build/src" -lHalide -Wl,-rpath,"$R/build/src" -ldl -o "gen/$j"; done; cd gen; ./narrow 0x802062e fh_develop_narrow; ./generic "$R/gen" --no-runtime

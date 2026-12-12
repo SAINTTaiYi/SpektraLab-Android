@@ -4,5 +4,15 @@
         <item name="android:windowBackground">#FFE3E3E0</item>
         <item name="android:statusBarColor">#FFE3E3E0</item>
         <item name="android:navigationBarColor">#FFE3E3E0</item>
+        <!-- **The app owns its two palettes; the system must not paint a third.**
+             The light/dark choice is the switch in 设置 (`ui`/`dark`), not the
+             system's, and there is deliberately no `values-night`: this theme is
+             always "light" to the framework. With `targetSdk 36`, that made the
+             app a candidate for Android 10's force dark, and on a phone in dark
+             mode the ROM turned the paper panel grey and the blue bar navy —
+             but not the Bitmaps (thumbnails) or the self-drawn histogram, which
+             is exactly the screenshot a user sent. `android:forceDarkAllowed`
+             is API 29+; older releases ignore the attribute. -->
+        <item name="android:forceDarkAllowed">false</item>
     </style>
 </resources>

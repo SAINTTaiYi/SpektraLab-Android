@@ -11,8 +11,8 @@
 # FOTU_ART points at the upstream artefacts:
 #
 #   $FOTU_ART/include/            fotufilm_codecs.h, fotufilm.h
-#   $FOTU_ART/engine/include/     FotofilmConfigLayout.h, FotofilmHalide.h
-#   $FOTU_ART/engine/             FotofilmHalideAndroid.cpp + engine headers
+#   $FOTU_ART/engine/include/     FotufilmConfigLayout.h, FotufilmHalide.h
+#   $FOTU_ART/engine/             FotufilmHalideAndroid.cpp + engine headers
 #   $FOTU_ART/kernels/*.a         the AOT kernel archives
 #   $FOTU_ART/                    libfotufilmcodecs.so
 #   $FOTU_ART/jniLibs/arm64-v8a/  libc++_shared.so
@@ -26,21 +26,25 @@ SYS="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 OUT=app/build/native/fotufilm
 mkdir -p "$OUT"
 
-for need in "$ROOT/host.cpp" "$ART/engine/include/FotofilmHalide.h" "$ART/engine/FotofilmHalideAndroid.cpp"; do
+for need in "$ROOT/host.cpp" "$ART/engine/include/FotufilmHalide.h" "$ART/engine/FotufilmHalideAndroid.cpp"; do
   [ -e "$need" ] || { echo "missing $need" >&2
     echo "  set FOTU_ART to the fotufilm artefact directory" >&2; exit 1; }
 done
 
-clang++ --target=aarch64-linux-android29 -std=c++17 -O2 -fPIC -ffp-contract=off -shared \
+clang++ --target=aarch64-linux-android24 -std=c++17 -O2 -fPIC -ffp-contract=off -fvisibility=hidden \
+  -nostdinc++ -I"$SYS/usr/include/c++/v1" -I"$SYS/usr/include" \
+  -c "$ROOT/../lrglow.cpp" -o "$OUT/lrglow.o"
+
+clang++ --target=aarch64-linux-android24 -std=c++17 -O2 -fPIC -ffp-contract=off -shared \
   -nostdinc++ -I"$SYS/usr/include/c++/v1" -I"$SYS/usr/include" \
   -I"$ART/include" -I"$ART/engine/include" -I"$ART/kernels" \
-  -I"$ROOT" -I"$ROOT/rebate" -I"$ROOT/rebate/third_party/stb" \
+  -I"$PREFIX/include" -I"$ROOT" -I"$ROOT/.." -I"$ROOT/rebate" -I"$ROOT/rebate/third_party/stb" \
   -DFOTUFILM_HALIDE_ANDROID_AOT=1 -DFH_NO_MAIN=1 \
-  "$ROOT/host.cpp" "$ROOT/print_frame.cpp" \
+  "$ROOT/host.cpp" "$ROOT/print_frame.cpp" "$OUT/lrglow.o" \
   "$ROOT/rebate/rebate.cpp" "$ROOT/rebate/rebate_composite.cpp" "$ROOT/rebate/imprint_raster.cpp" \
-  "$ART/engine/FotofilmHalideAndroid.cpp" "$ART"/kernels/*.a \
+  "$ART/engine/FotufilmHalideAndroid.cpp" "$ART"/kernels/*.a \
   -L"$ART" -l:libfotufilmcodecs.so \
   -L"$ART/jniLibs/arm64-v8a" -l:libc++_shared.so \
-  -L"$SYS/usr/lib/aarch64-linux-android/29" -lc -lm -ldl -llog -lz \
-  -o "$OUT/libfotufilmhost.so"
+  -L"$SYS/usr/lib/aarch64-linux-android/24" -lc -lm -ldl -llog -lz \
+  -Wl,-z,max-page-size=16384,--no-undefined -o "$OUT/libfotufilmhost.so"
 ls -la "$OUT/libfotufilmhost.so"

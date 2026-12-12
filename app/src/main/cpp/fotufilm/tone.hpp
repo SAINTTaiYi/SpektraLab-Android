@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -154,6 +155,82 @@ struct Measurement {
         for (std::thread &t : pool) t.join();
     }
 
+    /// The same measurement, one horizontal band at a time.
+    ///
+    /// The RGB planes contain only `rows` tightly packed rows in this band.
+    /// Cell boundaries are still computed in full-frame coordinates. A row
+    /// in [top, top + rows) must be indexed relative to `top`, not the whole
+    /// image, or the second window reads outside all three RGB planes.
+    /// Process bands from top to bottom to retain the order of `add`'s sums.
+    [[nodiscard]] bool add_band(const float *red, const float *green, const float *blue,
+                                int width, int height, int top, int rows,
+                                bool parallel = false) {
+        if (!red || !green || !blue) return false;
+        if (width <= 0 || height <= 0 || top < 0 || top >= height
+                || rows <= 0 || rows > height - top) return false;
+        const size_t stride = size_t(width);
+        const int end = top + rows;
+        const size_t plane = size_t(grid_w) * size_t(grid_h);
+        const auto row = [&](int cy) {
+            const int cell_y0 = (cy * height + grid_h - 1) / grid_h;
+            const int cell_y1 = ((cy + 1) * height + grid_h - 1) / grid_h;
+            const int lo = std::max(cell_y0, top), hi = std::min(cell_y1, end);
+            if (hi <= lo) return;
+            for (int cx = 0; cx < grid_w; ++cx) {
+                const int x_low = (cx * width + grid_w - 1) / grid_w;
+                const int x_high = ((cx + 1) * width + grid_w - 1) / grid_w;
+                const size_t cell = size_t(cy) * size_t(grid_w) + size_t(cx);
+                double sum = log_sum[cell];
+                double each[3] = {0.0, 0.0, 0.0};
+                if (meters_colour)
+                    for (int c = 0; c < 3; ++c)
+                        each[c] = channel_sum[size_t(c) * plane + cell];
+                for (int y = lo; y < hi; ++y) {
+                    for (int x = x_low; x < x_high; ++x) {
+                        const size_t i = size_t(y - top) * stride + size_t(x);
+                        const float r = std::max(red[i], 0.0f);
+                        const float g = std::max(green[i], 0.0f);
+                        const float b = std::max(blue[i], 0.0f);
+                        const float metered = weight_r * r + weight_g * g + weight_b * b;
+                        sum += double(std::log2(std::max(metered, 1e-6f)));
+                        if (meters_colour) {
+                            each[0] += double(std::log2(std::max(channel_weight[0] * r, 1e-6f)));
+                            each[1] += double(std::log2(std::max(channel_weight[1] * g, 1e-6f)));
+                            each[2] += double(std::log2(std::max(channel_weight[2] * b, 1e-6f)));
+                        }
+                    }
+                }
+                log_sum[cell] = sum;
+                counts[cell] += (hi - lo) * (x_high - x_low);
+                if (meters_colour)
+                    for (int c = 0; c < 3; ++c)
+                        channel_sum[size_t(c) * plane + cell] = each[c];
+            }
+        };
+        if (!parallel || grid_h < 8) {
+            for (int cy = 0; cy < grid_h; ++cy) row(cy);
+            return true;
+        }
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 1;
+        int n = int(std::min<unsigned>(hw, 8u));
+        if (n > grid_h) n = grid_h;
+        if (n <= 1) {
+            for (int cy = 0; cy < grid_h; ++cy) row(cy);
+            return true;
+        }
+        std::vector<std::thread> pool;
+        pool.reserve(size_t(n - 1));
+        for (int t = 1; t < n; ++t) {
+            pool.emplace_back([&row, t, n, this]() {
+                for (int cy = t; cy < grid_h; cy += n) row(cy);
+            });
+        }
+        for (int cy = 0; cy < grid_h; cy += n) row(cy);
+        for (std::thread &t : pool) t.join();
+        return true;
+    }
+
     /// One percentile of a sample, linearly interpolated -- the engine's
     /// `ToneBaseMeasurement.percentile`. `scene_stops` only ever answers p50/p99.5/p0.5,
     /// and using its p50 as the *lower quartile* silently drops every cell below the
@@ -210,6 +287,257 @@ struct Measurement {
         return true;
     }
 };
+
+// --- the first engine's eight meters, on this engine's scene --------------------
+//
+// `Pipeline::exposure_evs_from` answers one question eight ways: which statistic
+// of the frame should sit on mid-grey, and therefore how many stops of light the
+// negative needs. Everything there comes from one sample of linear RGB, and this
+// is the same arithmetic on the same scene **in the same units** -- fotu's meter
+// already accumulates `log2(luminance / 0.18)`, which is exactly spk's `K`, the
+// negative of its EV.
+//
+// **A shift of fotu's own placement, never a replacement for it.** A print here
+// is timed by a per-stock, per-medium table that was measured against one
+// strategy; a mode moves that print by `own - key` stops, so "fotu's own meter"
+// stays bit-identical and each mode moves the picture by exactly the difference
+// between the statistic the user picked and the one fotu reads. That is why
+// nothing below touches a bake: `key` and `own` are measured in one pass, in one
+// coordinate system, and only their difference leaves this file.
+//
+// Deterministic by construction: the frame is cut into `kParts` fixed row ranges,
+// each summed into its own arrays and merged in part order, so two devices with
+// different core counts still add the same doubles in the same order and get the
+// same stops to the last bit.
+struct MeterStats {
+    static constexpr int kBins = 320;              // 1/16 stop, -14 .. +6 stops
+    static constexpr float kLowStops = -14.0f;
+    static constexpr float kStopsPerBin = 0.0625f;
+    static constexpr int kParts = 8;
+    /// Twelve stops under mid-grey: spk's own floor, in this engine's units.
+    static constexpr float kFloor = 2.44140625e-4f;
+
+    int width = 0, height = 0;
+    int grid_w = 0, grid_h = 0;
+    float weight[3] = {0, 0, 0};
+    std::vector<float> wx, wy;                     // centre-Gaussian, per column / row
+
+    std::vector<double> count, centre;             // kParts x kBins
+    std::vector<double> cell_sum;                  // kParts x cells (log2 stops)
+    std::vector<int> cell_n;                       // kParts x cells
+
+    bool valid = false;
+    float own = 0.0f;                              // fotu's own key: median of cell means
+    float balanced = 0, centre_key = 0, centre_weighted = 0, average = 0,
+          median = 0, highlight_weighted = 0, protect_highlights = 0, protect_shadows = 0;
+
+    void init(int frame_w, int frame_h, const float balance[3]) {
+        width = std::max(frame_w, 1);
+        height = std::max(frame_h, 1);
+        const int long_edge = std::max(width, height);
+        const auto cells = [&](int side) {
+            return std::min(side, std::max(1, (side * kGridEdge + long_edge / 2) / long_edge));
+        };
+        grid_w = cells(width);
+        grid_h = cells(height);
+        // **`/ 0.18`, exactly as `Measurement::init` does it.** The scene the host
+        // holds is normalised to white = 1, so this division is what makes a
+        // mid-grey read 0 and a white read +2.47 -- spk's own reference, and the
+        // one the protection modes' 2.5 / 3.5-stop constants are written in. (The
+        // deltas cancel this constant; the clamps do not, and they were 2.4 stops
+        // out before the measurement said so: a white frame answered 0.000.)
+        weight[0] = kLumaR * balance[0] / 0.18f;
+        weight[1] = kLumaG * balance[1] / 0.18f;
+        weight[2] = kLumaB * balance[2] / 0.18f;
+        const double m_edge = double(long_edge), sigma = 0.2;
+        wx.resize(size_t(width));
+        wy.resize(size_t(height));
+        for (int x = 0; x < width; ++x) {
+            const double n = (double(x) / double(width) - 0.5) * (double(width) / m_edge);
+            wx[size_t(x)] = float(std::exp(-(n * n) / (2.0 * sigma * sigma)));
+        }
+        for (int y = 0; y < height; ++y) {
+            const double n = (double(y) / double(height) - 0.5) * (double(height) / m_edge);
+            wy[size_t(y)] = float(std::exp(-(n * n) / (2.0 * sigma * sigma)));
+        }
+        count.assign(size_t(kParts) * kBins, 0.0);
+        centre.assign(size_t(kParts) * kBins, 0.0);
+        cell_sum.assign(size_t(kParts) * size_t(grid_w) * size_t(grid_h), 0.0);
+        cell_n.assign(size_t(kParts) * size_t(grid_w) * size_t(grid_h), 0);
+    }
+
+    /// One band, the same contract `Measurement::add_band` has: `top`/`rows` are
+    /// in full-frame rows and the planes hold only this band's rows.
+    bool add_band(const float *red, const float *green, const float *blue,
+                  int w, int h, int top, int rows) {
+        if (!red || !green || !blue) return false;
+        if (w != width || h != height || top < 0 || rows <= 0 || top + rows > height) return false;
+        const size_t stride = size_t(width);
+        std::vector<std::thread> pool;
+        const auto part = [&](int p) {
+            const int py0 = int(int64_t(p) * int64_t(height) / int64_t(kParts));
+            const int py1 = int(int64_t(p + 1) * int64_t(height) / int64_t(kParts));
+            const int lo = std::max(py0, top), hi = std::min(py1, top + rows);
+            if (hi <= lo) return;
+            double *cnt = count.data() + size_t(p) * kBins;
+            double *cen = centre.data() + size_t(p) * kBins;
+            for (int y = lo; y < hi; ++y) {
+                const int cy = std::min(grid_h - 1, (y * grid_h) / height);
+                double *cell = cell_sum.data() + (size_t(p) * size_t(grid_h) + size_t(cy)) * grid_w;
+                int *celln = cell_n.data() + (size_t(p) * size_t(grid_h) + size_t(cy)) * grid_w;
+                const double row_w = double(wy[size_t(y)]);
+                const size_t base = size_t(y - top) * stride;
+                for (int x = 0; x < width; ++x) {
+                    const size_t i = base + size_t(x);
+                    const float met = weight[0] * red[i] + weight[1] * green[i] + weight[2] * blue[i];
+                    const double lum = double(std::max(met, kFloor));
+                    const float lg = float(std::log2(lum));
+                    int bin = int((lg - kLowStops) / kStopsPerBin + 0.5f);
+                    if (bin < 0) bin = 0;
+                    else if (bin >= kBins) bin = kBins - 1;
+                    const double cxv = row_w * double(wx[size_t(x)]);
+                    cnt[bin] += 1.0;
+                    cen[bin] += cxv;
+                    // The three sums spk's highlight-weighted / average modes need,
+                    // and the centre-weighted arithmetic mean. `own - key` is what
+                    // leaves this struct, so the absolute scale does not matter --
+                    // only that both sides use the same `lum`.
+                    sum_lin[p] += lum;
+                    sum_sq[p] += lum * lum;
+                    sum_sq_log[p] += lum * lum * double(lg);
+                    centre_mass[p] += cxv;
+                    centre_lin[p] += lum * cxv;
+                    const int cellx = std::min(grid_w - 1, (x * grid_w) / width);
+                    cell[cellx] += double(lg);
+                    ++celln[cellx];
+                }
+            }
+        };
+        for (int p = 1; p < kParts; ++p) pool.emplace_back(part, p);
+        part(0);
+        for (std::thread &t : pool) t.join();
+        return true;
+    }
+
+    /// Merge the parts in a fixed order and answer all eight keys in stops above
+    /// mid-grey. `own` is the same median of cell means `region_stops` +
+    /// `scene_stops` produce, which is what fotu's placement is keyed on.
+    bool finish() {
+        std::vector<double> cnt(kBins, 0.0), cen(kBins, 0.0);
+        std::vector<double> cells(size_t(grid_w) * size_t(grid_h), 0.0);
+        std::vector<int> celln(size_t(grid_w) * size_t(grid_h), 0);
+        for (int p = 0; p < kParts; ++p) {
+            for (int b = 0; b < kBins; ++b) {
+                cnt[size_t(b)] += count[size_t(p) * kBins + size_t(b)];
+                cen[size_t(b)] += centre[size_t(p) * kBins + size_t(b)];
+            }
+            for (size_t c = 0; c < cells.size(); ++c) {
+                cells[c] += cell_sum[size_t(p) * cells.size() + c];
+                celln[c] += cell_n[size_t(p) * cells.size() + c];
+            }
+        }
+        double n = 0.0;
+        for (int b = 0; b < kBins; ++b) n += cnt[size_t(b)];
+        if (!(n > 0.0)) return false;
+
+        const auto at = [&](double q) {
+            const double want = q * (n - 1.0);
+            double seen = 0.0;
+            for (int b = 0; b < kBins; ++b) {
+                seen += cnt[size_t(b)];
+                if (seen > want) return kLowStops + float(b) * kStopsPerBin;
+            }
+            return kLowStops + float(kBins - 1) * kStopsPerBin;
+        };
+        const auto bin_of = [&](double q) {
+            const double want = q * (n - 1.0);
+            double seen = 0.0;
+            for (int b = 0; b < kBins; ++b) {
+                seen += cnt[size_t(b)];
+                if (seen > want) return b;
+            }
+            return kBins - 1;
+        };
+        const int b01 = bin_of(0.01), b99 = bin_of(0.99);
+        // The trimmed log mean, and the same statistic through the centre weights.
+        double trimmed = 0.0, trimmed_n = 0.0, trimmed_c = 0.0, trimmed_cn = 0.0;
+        for (int b = b01; b <= b99; ++b) {
+            const double k = double(kLowStops) + double(b) * double(kStopsPerBin);
+            trimmed += cnt[size_t(b)] * k;
+            trimmed_n += cnt[size_t(b)];
+            trimmed_c += cen[size_t(b)] * k;
+            trimmed_cn += cen[size_t(b)];
+        }
+        balanced = trimmed_n > 0.0 ? float(trimmed / trimmed_n) : at(0.5);
+        centre_key = trimmed_cn > 0.0 ? float(trimmed_c / trimmed_cn) : balanced;
+
+        double lin = 0.0, sq = 0.0, sq_log = 0.0, cmass = 0.0, clin = 0.0;
+        for (int p = 0; p < kParts; ++p) {
+            lin += sum_lin[p];
+            sq += sum_sq[p];
+            sq_log += sum_sq_log[p];
+            cmass += centre_mass[p];
+            clin += centre_lin[p];
+        }
+        average = lin > 0.0 ? float(std::log2(lin / n)) : balanced;
+        centre_weighted = cmass > 0.0 && clin > 0.0 ? float(std::log2(clin / cmass)) : balanced;
+        highlight_weighted = sq > 0.0 ? float(sq_log / sq) : balanced;
+        median = at(0.5);
+
+        // spk's two protection modes are **bounds on balanced**, not meters of
+        // their own: nothing at risk answers exactly `balanced`, and the clamps
+        // stop one specular highlight or one black border from deciding the print.
+        protect_highlights = std::min(std::max(at(0.995) - 2.5f, balanced), balanced + 3.0f);
+        protect_shadows = std::min(std::max(at(0.005) + 3.5f, balanced - 2.0f), balanced);
+
+        std::vector<float> means;
+        means.reserve(cells.size());
+        for (size_t c = 0; c < cells.size(); ++c)
+            if (celln[c] > 0) means.push_back(float(cells[c] / double(celln[c])));
+        if (means.empty()) means.push_back(median);
+        std::sort(means.begin(), means.end());
+        const float position = 0.5f * float(means.size() - 1);
+        const int low = int(position);
+        const int high = std::min(low + 1, int(means.size()) - 1);
+        own = means[size_t(low)] + (position - float(low)) * (means[size_t(high)] - means[size_t(low)]);
+        valid = true;
+        return true;
+    }
+
+    /// One mode's key in stops, or NaN when the name is not one of the eight.
+    float key_of(const char *name) const {
+        if (!name) return NAN;
+        if (!std::strcmp(name, "balanced")) return balanced;
+        if (!std::strcmp(name, "center")) return centre_key;
+        if (!std::strcmp(name, "center_weighted")) return centre_weighted;
+        if (!std::strcmp(name, "average")) return average;
+        if (!std::strcmp(name, "median")) return median;
+        if (!std::strcmp(name, "highlight_weighted")) return highlight_weighted;
+        if (!std::strcmp(name, "protect_highlights")) return protect_highlights;
+        if (!std::strcmp(name, "protect_shadows")) return protect_shadows;
+        return NAN;
+    }
+
+private:
+    double sum_lin[kParts] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double sum_sq[kParts] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double sum_sq_log[kParts] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double centre_mass[kParts] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double centre_lin[kParts] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+/// The mode as a shift of fotu's own placement, in stops of light on the negative.
+///
+/// Positive means *more light*, which prints **brighter** (a denser negative
+/// passes less light to the paper): "保留暗部" asks for that, "亮部重点" and
+/// "保护高光" for the other way. Clamped so one frame's percentile cannot push a
+/// stock's own exposure table four stops out of the range it was baked for.
+inline float meter_delta(const MeterStats &s, const char *name, float limit_stops = 4.0f) {
+    if (!s.valid) return 0.0f;
+    const float key = s.key_of(name);
+    if (std::isnan(key)) return 0.0f;
+    return std::min(std::max(s.own - key, -limit_stops), limit_stops);
+}
 
 // --- the film's own read ---------------------------------------------------------
 
@@ -390,7 +718,10 @@ inline Metered meter(const Measurement &measurement, const film::Spectra &stock,
     if (!scene_stops(stops, scene)) return out;
     const float white = retime_highlight(scene, exposure_ev);
     const float boost = film_boost(stock, white, exposure_ev);
-    const Levels levels = levels_for(stock, true, white + boost, exposure_ev);
+    // `levels.shift` is `gradedWhiteRead - scale * read(white - ev)`: the re-time shift reads the
+    // frame's own highlight. Handing it `white + boost` made the read a constant 3 stops, so every
+    // frame took the bake's shadow placement -- 13.7 levels on c200 at screen.
+    const Levels levels = levels_for(stock, true, white, exposure_ev);
     V3 medians{0, 0, 0};
     const bool has_medians = measurement.channel_medians(medians);
     V3 shifted = medians;

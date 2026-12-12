@@ -69,6 +69,22 @@ public final class Lang {
         load(app);
     }
 
+    /**
+     * Probe only: force English and load the tables, with no preferences
+     * store. The offscreen renderer has no package, so {@link #init(Context)}
+     * cannot read a language there -- and an interface nobody has ever seen in
+     * English is how a half-translated page ships.
+     */
+    static void probeEnglish(Context c) {
+        mode = EN;
+        english = true;
+        loaded = false;
+        exact.clear();
+        phrases.clear();
+        buckets.clear();
+        load(c);
+    }
+
     public static String mode() { return mode; }
 
     public static boolean english() { return english; }

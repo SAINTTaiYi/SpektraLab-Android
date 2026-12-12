@@ -46,7 +46,15 @@ else
   cp "$PREFIX/lib/libraw_r.so"      "$DST"/
 fi
 cp "$PREFIX/lib/libjpeg.so.8"     "$DST"/libjpeg_8.so
-cp "$PREFIX/lib/libz.so.1"        "$DST"/libz_1.so
+# Keep the private ABI/name LibRaw expects, without the 4-KiB Termux zlib.
+# The archive is NDK PIC code; link with API-24 shared stubs, never libc.a.
+ARCHLIB="$(dirname "$CXXLIB")"
+ld.lld -shared -soname libz_1.so -z max-page-size=16384 --no-undefined \
+  --hash-style=both --build-id=sha1 "$ARCHLIB/24/crtbegin_so.o" \
+  --whole-archive "$ARCHLIB/libz.a" --no-whole-archive -L"$ARCHLIB/24" -lc -ldl \
+  "$ARCHLIB/24/crtend_so.o" -o "$DST/libz_1.so"
+mkdir -p app/src/main/assets/licenses
+cp "$NDK/NOTICE" app/src/main/assets/licenses/Android-NDK-NOTICE.txt
 cp app/build/native/libspektrafilm_engine.so "$DST"/
 
 # The second engine. Its libraries do not need the jpeg/zlib rename: the codec
@@ -63,8 +71,16 @@ for f in libfotufilmhost.so libfotufilmcodecs.so libfotufilm_jni.so; do
   fi
 done
 
-# The five vendor libraries must be the ones 1.2.7 shipped -- byte for byte.
-# A different libraw here would be a different decoder in an emergency build.
+# The first-launch unpacker for assets/pack-*.lz.  Built by build-pack.sh and
+# linked against libc only: it must not need another library to load.
+if [ -f app/build/native/libspkpack.so ]; then
+  cp app/build/native/libspkpack.so "$DST"/
+else
+  echo "  libspkpack.so: MISSING (run app/build/build-pack.sh)" >&2
+  exit 1
+fi
+
+# Rewrite the historical vendor dependency strings without shifting offsets.
 python3 - "$DST" <<'PY'
 import sys, pathlib
 
@@ -76,7 +92,7 @@ for old, new in subs.items():
 
 # Every object that names them: the two libraries' own SONAME, and the
 # DT_NEEDED of everything that links against them.
-for name in ('libjpeg_8.so', 'libz_1.so',
+for name in ('libjpeg_8.so',
              'libraw.so', 'libraw_r.so', 'libspektrafilm_engine.so'):
     p = dst / name
     d = p.read_bytes()
@@ -89,6 +105,16 @@ for name in ('libjpeg_8.so', 'libz_1.so',
     p.write_bytes(d)
     print('  %-26s %d rewrite(s)' % (name, hits))
 PY
+
+# Every staged object ships stripped. The NDK sysroot's libc++_shared.so
+# arrives with full DWARF -- 9.2 MB of file for 1.2 MB of code -- and our own
+# objects still carry .symtab. Neither is loadable state: the crash handler
+# resolves frames through .dynsym, which strip keeps. This is 1.9 MiB of the
+# package for nothing.
+for f in "$DST"/*.so; do strip --strip-all "$f"; done
+
+python3 app/build/clear-runpath.py "$DST"/*.so
+python3 app/build/check-libs.py "$DST"
 
 echo '--- staged ---'
 ls -l "$DST"

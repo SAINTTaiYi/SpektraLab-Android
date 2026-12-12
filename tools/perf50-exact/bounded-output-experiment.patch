@@ -1,0 +1,70 @@
+--- a/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
++++ b/Sources/FotufilmHalide/FotufilmHalideAndroid.cpp
+@@ -14,6 +14,7 @@
+ #include "fh_develop_narrow.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <cmath>
+ 
+@@ -253,29 +254,36 @@
+             if (!std::isfinite(additional_record_exposure[i]) || additional_record_exposure[i] < 0) return -1;
+     }
+ 
+-    Buffer<float> density(width, height, 3);
+-    int error = run_develop(input_r, input_g, input_b, density, width, height,
+-                            configuration, exposure_lut, feature_mask, seed,
+-                            origin_x, origin_y, additional_record_exposure);
+-    if (error) return error;
+-    Buffer<float> result(interior_width, interior_height, 3);
+-    result.translate(0, interior_left);
+-    result.translate(1, interior_top);
+-    error = run_print(density, result, configuration, film_output_lut,
+-                      paper_output_lut, feature_mask);
+-    if (error) return error;
+-    float *destination[3] = {output_r, output_g, output_b};
+-    for (int channel = 0; channel < 3; ++channel) {
+-        for (int row = 0; row < interior_height; ++row) {
+-            const float *source = &result(interior_left, interior_top + row, channel);
+-            const int64_t target = compact_output
+-                        ? static_cast<int64_t>(row) * interior_width
+-                        : static_cast<int64_t>(origin_y + interior_top + row) * output_width
+-                            + origin_x + interior_left;
+-            std::memcpy(destination[channel] + target, source,
+-                        interior_width * sizeof(float));
+-        }
+-    }
++    // Test schedule ONLY. The input/geometry/origin/seed stay full-frame. Halide
++    // infers producer halos from the absolute mins/extents of each output tile.
++    // Unlike calling process_strip on cropped input, a border or noise coordinate
++    // cannot turn into a tile-local one. A frame-global reduction is not banded.
++    int error=0;
++    const int bh=std::getenv("FH_OUT_ROWS") ? std::atoi(std::getenv("FH_OUT_ROWS")) : 0;
++    const int bw=std::getenv("FH_OUT_COLS") ? std::atoi(std::getenv("FH_OUT_COLS")) : 0;
++    const auto now=[](){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();};
++    double dev_s=0, print_s=0, copy_s=0;
++    const bool tile=(bh>0 && !(feature_mask & FOTUFILM_FRAME_FLARE_MEASURE));
++    const int step_y=tile?std::min(bh,interior_height):interior_height;
++    const int step_x=tile && bw>0 ? std::min(bw,interior_width):interior_width;
++    float *dst[3]={output_r,output_g,output_b};
++    for(int y=0;y<interior_height;y+=step_y) for(int x=0;x<interior_width;x+=step_x){
++        const int rows=std::min(step_y,interior_height-y),cols=std::min(step_x,interior_width-x);
++        const int x0=interior_left+x,y0=interior_top+y;
++        Buffer<float> density(tile ? cols:width, tile ? rows:height, 3);
++        if(tile){density.translate(0,x0);density.translate(1,y0);}
++        double t=now(); error=run_develop(input_r,input_g,input_b,density,width,height,
++            configuration,exposure_lut,feature_mask,seed,origin_x,origin_y,additional_record_exposure);
++        dev_s+=now()-t;if(error)return error;
++        Buffer<float> result(cols,rows,3); result.translate(0,x0);result.translate(1,y0);
++        t=now();error=run_print(density,result,configuration,film_output_lut,paper_output_lut,feature_mask);
++        print_s+=now()-t;if(error)return error;
++        t=now();for(int c=0;c<3;++c) for(int dy=0;dy<rows;++dy){
++            const int64_t at=compact_output ? int64_t(y+dy)*interior_width+x : int64_t(origin_y+y0+dy)*output_width+origin_x+x0;
++            std::memcpy(dst[c]+at,&result(x0,y0+dy,c),size_t(cols)*sizeof(float));
++        }copy_s+=now()-t;
++    }
++    if(std::getenv("FH_TIME"))std::fprintf(stderr,"[tile] %dx%d output tile=%dx%d develop=%.3fs print=%.3fs planeCopy=%.3fs\n",width,height,step_x,step_y,dev_s,print_s,copy_s);
+     fotufilm::bake::dump_planar(
+         input_r, input_g, input_b, output_r, output_g, output_b,
+         compact_output ? 0

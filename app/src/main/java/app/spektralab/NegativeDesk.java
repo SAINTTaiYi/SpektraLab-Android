@@ -895,9 +895,8 @@ final class NegativeDesk extends View {
         if (panelPatch != null) panelPatch.recycle();
         panelPatch = null;
         try {
-            final Bitmap b = Bitmap.createBitmap(2, 2, Bitmap.Config.RGBA_F16);
-            b.setColorSpace(android.graphics.ColorSpace.get(
-                    android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB));
+            final Bitmap b = PreviewBitmaps.linearHalf(2, 2, true);
+            if (b == null) return null;
             if (app.spektralab.engine.SpektraLabEngine.fillHalf(b,
                     toLinear(((argb >> 16) & 255) / 255f) * gain,
                     toLinear(((argb >> 8) & 255) / 255f) * gain,
@@ -921,7 +920,7 @@ final class NegativeDesk extends View {
             text.setTextSize(sp(9f));
             text.setTextAlign(Paint.Align.CENTER);
             text.setColor(blend(0xFF8A7A66, 0xFF6B6B66, lit));
-            c.drawText("从下面的照片栏拖一张上来", w * 0.5f,
+            c.drawText(Lang.t("从下面的照片栏拖一张上来"), w * 0.5f,
                     safeMidY(h, safeTop, safeBottom), text);
         }
         if (spots.isEmpty()) return;
@@ -1278,7 +1277,7 @@ final class NegativeDesk extends View {
         text.setTextAlign(Paint.Align.CENTER);
         text.setColor(0xFFFFFFFF);
         text.setAlpha((int) (255f * a * 0.92f));
-        c.drawText(removeHotT > 0.5f ? "松手移出画布" : "拖到这里移出画布",
+        c.drawText(Lang.t(removeHotT > 0.5f ? "松手移出画布" : "拖到这里移出画布"),
                 w * 0.5f, h - dp(46f), text);
         text.setAlpha(255);
     }
@@ -1408,10 +1407,10 @@ final class NegativeDesk extends View {
         final float x0 = undoRect.left + dp(16f);
         text.setColor(blend(0xFFEDE6DC, 0xFF14161C, lit));
         text.setAlpha((int) (255 * a));
-        c.drawText(msg, x0, base, text);
+        c.drawText(Lang.t(msg), x0, base, text);
         text.setColor(blend(AMBER, AMBER_DEEP, lit));
         text.setAlpha((int) (255 * a));
-        c.drawText(act, x0 + m1 + gapT, base, text);
+        c.drawText(Lang.t(act), x0 + m1 + gapT, base, text);
         paint.setAlpha(255);
         text.setAlpha(255);
     }
@@ -2440,7 +2439,7 @@ final class NegativeDesk extends View {
      * 一张高清图的全尺寸副本就是 40 MB。
      */
     private void ensureSpotHdr(Spot s) {
-        if (!hdrOn || lit <= 0.05f || s.bmp == null || s.bmp.isRecycled()
+        if (Build.VERSION.SDK_INT < 26 || !hdrOn || lit <= 0.05f || s.bmp == null || s.bmp.isRecycled()
                 || s.hdr != null || s.hdrBusy) return;
         final Bitmap src = s.bmp;
         if (src.getWidth() < 8 || src.getHeight() < 8) return;
@@ -2458,10 +2457,8 @@ final class NegativeDesk extends View {
                             Math.max(8, Math.round(src.getHeight() * k)), true);
                     in = small;
                 }
-                out = Bitmap.createBitmap(in.getWidth(), in.getHeight(), Bitmap.Config.RGBA_F16);
-                out.setColorSpace(android.graphics.ColorSpace.get(
-                        android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB));
-                if (app.spektralab.engine.SpektraLabEngine.transilluminate(
+                out = PreviewBitmaps.linearHalf(in.getWidth(), in.getHeight(), true);
+                if (out != null && app.spektralab.engine.SpektraLabEngine.transilluminate(
                         in, out, 1.55f, 1.0f) != 1) {
                     out.recycle();
                     out = null;

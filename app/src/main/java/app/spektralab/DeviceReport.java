@@ -119,11 +119,11 @@ final class DeviceReport {
                 }
                 final int status = conn.getResponseCode();
                 if (status == 200) p.edit().putLong(KEY_LAST, now).apply();
-                p.edit().putString(KEY_SEEN, status + " · " + (status == 200 ? "已上报" : "未上报")).apply();
+                p.edit().putString(KEY_SEEN, status + " · " + Lang.t(status == 200 ? "已上报" : "未上报")).apply();
                 try { DebugSink.text("driver-report", status + "\n" + body); }
                 catch (Throwable ignored) { }
             } catch (Throwable t) {
-                p.edit().putString(KEY_SEEN, "失败 · " + t.getClass().getSimpleName()).apply();
+                p.edit().putString(KEY_SEEN, Lang.t("失败") + " · " + t.getClass().getSimpleName()).apply();
                 try { DebugSink.text("driver-report", "failed: " + t + "\n" + body); }
                 catch (Throwable ignored) { }
             } finally {

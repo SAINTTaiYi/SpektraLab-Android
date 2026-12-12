@@ -2,18 +2,32 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     package="app.spektralab"
-    android:versionCode="860"
-    android:versionName="1.7.5o">
+    android:versionCode="1062"
+    android:versionName="1.7.8eg">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" tools:ignore="GradleOverrides"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28"/>
     <!-- The desk reads this app's own album folder. Without this, scoped storage
          hands back only the files the current install wrote. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- One 8 ms tick per detent; without this the view haptics are a no-op
          on ROMs that keep "touch vibration" off. -->
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- **The export's lifeboat.** A 201 MP render is 45-115 s of
+         unbroken work; without a foreground service the process is one
+         low-memory pass from a SIGKILL the moment the user presses home.
+         `dataSync` is the type Android 14+ demands for this, and
+         POST_PROMOTED_NOTIFICATIONS is what lets the row be promoted to
+         a Live Update on Android 16 QPR1+ (a normal, non-runtime grant). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- **What the pickers are.** targetSdk is 36, so package visibility is in
          force: without these declarations `resolveActivity("…GET_CONTENT")`
          answers null even when the system picker exists, and every storage
@@ -38,6 +52,7 @@
     </queries>
     <application
         android:networkSecurityConfig="@xml/network_security_config"
+        android:extractNativeLibs="true"
         android:allowBackup="false"
         android:label="SpektraLab"
         android:icon="@mipmap/ic_launcher"
@@ -60,5 +75,10 @@
                 <data android:mimeType="image/*"/>
             </intent-filter>
         </activity>
+        <!-- The row that owns the export while it runs. Not exported:
+             nothing outside the app has any business starting it. -->
+        <service android:name=".ExportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
     </application>
 </manifest>

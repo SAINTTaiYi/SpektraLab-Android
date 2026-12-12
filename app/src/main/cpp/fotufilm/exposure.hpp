@@ -11,6 +11,7 @@
 #include "film.hpp"
 #include "locus.hpp"
 #include "spectral.hpp"
+#include "par.hpp"
 
 #include <algorithm>
 #include <array>
@@ -263,24 +264,23 @@ inline void build(const film::Spectra &stock, const spectral::ReflectanceTable &
     // every table has always carried.
     const film::Donor *donor = stock.donors.empty() ? nullptr : &stock.donors.front();
     out.assign(cells * 4, 0.0f);
-    for (int z = 0; z < kLutDimension; ++z) {
-        for (int y = 0; y < kLutDimension; ++y) {
-            for (int x = 0; x < kLutDimension; ++x) {
-                const float point[3] = {float(x) / float(kLutDimension - 1),
-                                        float(y) / float(kLutDimension - 1),
-                                        float(z) / float(kLutDimension - 1)};
-                float v[3];
-                exposure_at(point, stock, reference, reference, model, v);
-                const size_t i = ((size_t(z) * size_t(kLutDimension) + size_t(y))
-                                  * size_t(kLutDimension) + size_t(x)) * 4;
-                out[i] = v[0];
-                out[i + 1] = v[1];
-                out[i + 2] = v[2];
-                out[i + 3] = donor ? domain_donor_exposure(point, *donor, reference, reference, model)
-                                   : 1.0f;
-            }
-        }
-    }
+    const size_t side = size_t(kLutDimension);
+    par::cells(cells, side * side, [&](size_t cell) {
+        const size_t x = cell % side;
+        const size_t y = (cell / side) % side;
+        const size_t z = cell / (side * side);
+        const float point[3] = {float(x) / float(kLutDimension - 1),
+                                float(y) / float(kLutDimension - 1),
+                                float(z) / float(kLutDimension - 1)};
+        float v[3];
+        exposure_at(point, stock, reference, reference, model, v);
+        const size_t i = cell * 4;
+        out[i] = v[0];
+        out[i + 1] = v[1];
+        out[i + 2] = v[2];
+        out[i + 3] = donor ? domain_donor_exposure(point, *donor, reference, reference, model)
+                           : 1.0f;
+    });
 }
 
 }  // namespace exposure

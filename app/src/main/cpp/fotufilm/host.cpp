@@ -10,11 +10,17 @@
 // byte: pass the dump's own blocks and the output must equal its output-*.f32.
 
 #include "fotufilm_codecs.h"
+#include "s60_fotu_route.hpp"
+#include "jpeg_scene_rows.hpp"
+#include "cpu_scratch.hpp"
 #include "FotufilmConfigLayout.h"
 #include "FotufilmHalide.h"
+#include "records_api.hpp"
 
 #include <cstring>
 #include "view_adjust.hpp"
+#include "lrglow.hpp"
+#include "glow_scratch.hpp"
 #include "camera_profile.hpp"
 #include "physics.hpp"
 #include "tables.hpp"
@@ -33,6 +39,8 @@
 #include <atomic>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -43,6 +51,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "rebate/rebate.hpp"
@@ -54,6 +63,38 @@ namespace {
 /// be interrupted, so the flag is read before and after: a cancelled render hands back an error
 /// instead of writing the file the caller no longer wants.
 std::atomic<bool> g_cancelled{false};
+
+// --- progress -------------------------------------------------------------
+//
+// **What the export can honestly say it is doing.** The strip used to be
+// indeterminate for this engine because `fh_process` is one blocking call. It
+// is one call, but it is not one piece of work: the scene decode fills a band
+// at a time, the develop runs 1080-row bands through the fused kernels, and the
+// encoder is a third step. These counters publish that from inside, and the UI
+// divides by them.
+//
+// Phase 0 decode, 1 develop, 2 encode. `total` is the current phase's own
+// band/row count (0 means "this phase has no countable unit"). Relaxed atomics:
+// a reader one band behind is a reader, not a bug.
+std::atomic<uint32_t> g_prog_phase{0}, g_prog_done{0}, g_prog_total{0};
+
+static inline void prog_begin(int phase, int total) {
+    g_prog_phase.store(uint32_t(phase < 0 ? 0 : phase), std::memory_order_relaxed);
+    g_prog_done.store(0, std::memory_order_relaxed);
+    g_prog_total.store(uint32_t(total > 0 ? total : 0), std::memory_order_relaxed);
+}
+static inline void prog_step() { g_prog_done.fetch_add(1, std::memory_order_relaxed); }
+static inline void prog_add(int n) {
+    if (n > 0) g_prog_done.fetch_add(uint32_t(n), std::memory_order_relaxed);
+}
+
+extern "C" int fh_progress(int *out) {
+    if (!out) return 0;
+    out[0] = int(g_prog_phase.load(std::memory_order_relaxed));
+    out[1] = int(g_prog_done.load(std::memory_order_relaxed));
+    out[2] = int(g_prog_total.load(std::memory_order_relaxed));
+    return 1;
+}
 
 /**
  * Runs `body(row)` for each of `rows`, on up to eight threads.
@@ -109,6 +150,12 @@ static float g_printer_lamp = 3200.0f, g_printer_m = 0.40f, g_printer_y = 0.50f;
 static float g_printer_ev = 0.0f;
 /// `PrinterLights`: the release printer's three lights, in printer points (25 = the stock's aim).
 static float g_printer_rgb[3] = {25.0f, 25.0f, 25.0f};
+/// **The first engine's meter, borrowed.** Empty means fotu's own placement, which is
+/// what every caller that does not ask for a mode gets -- and that path is unchanged
+/// to the byte. One of `balanced / center / center_weighted / average / median /
+/// highlight_weighted / protect_highlights / protect_shadows` shifts the print by
+/// `own - key` stops (see `tone::MeterStats`).
+static std::string g_meter_mode;
 
 std::vector<float> read_f32(const std::string &path, size_t count) {
     std::vector<float> values(count);
@@ -126,7 +173,7 @@ std::vector<float> read_f32(const std::string &path, size_t count) {
     return values;
 }
 
-bool write_ppm(const std::string &path, const std::vector<uint8_t> &rgb, int width, int height) {
+bool write_ppm(const std::string &path, const fh_rows::OutputPlane<uint8_t> &rgb, int width, int height) {
     std::FILE *file = std::fopen(path.c_str(), "wb");
     if (!file) return false;
     std::fprintf(file, "P6\n%d %d\n255\n", width, height);
@@ -216,10 +263,9 @@ inline uint8_t srgb_byte_fast(const SrgbByteTable &t, float v) {
     return uint8_t(b);
 }
 
-void display_p3(const float *linear, int count, std::vector<uint8_t> &out) {
+void display_p3_into(const float *linear, int count, uint8_t *out) {
     // The develop kernels already deliver Display P3 (their output matches a bake's
     // output-*.f32 planes to 1e-6), so this is the transfer alone -- no matrix.
-    out.resize(size_t(count) * 3);
     if (!g_code_values) {
         const SrgbByteTable &table = srgb_byte_table();
         // A byte is independent of every other byte here, so the range splits
@@ -247,6 +293,263 @@ void display_p3(const float *linear, int count, std::vector<uint8_t> &out) {
         }
     }
 }
+
+void display_p3(const float *linear, int count, std::vector<uint8_t> &out) {
+    out.resize(size_t(count) * 3);
+    display_p3_into(linear, count, out.data());
+}
+
+// --- the frame on the card --------------------------------------------------
+//
+// A hundred-megapixel strip is 1.8 GB of associated RGBA at 16 B a pixel, and
+// every reader of it -- the rebate's composite, the meter, the develop -- wants
+// a band of rows at a time, never the whole thing. Written as raw floats and
+// read back the same way, so the bits are the bits: nothing about the picture
+// depends on this, and a render that does not spill produces the same bytes.
+struct SceneSpill {
+    std::FILE *file = nullptr;
+    int width = 0, height = 0, rows_held = 0;
+    float* turn_map = nullptr;
+    size_t turn_bytes = 0;
+    std::unique_ptr<fh_rows::PackedColours> palette;
+    mutable std::vector<uint8_t> read_codes;
+    uint8_t* id_turn=nullptr;
+    size_t id_turn_bytes=0;
+    uint32_t id_input_rows=0;
+    void drop_id_turn() noexcept {
+        if (id_turn) ::munmap(id_turn,id_turn_bytes);
+        id_turn=nullptr;
+        id_turn_bytes=0;
+    }
+    bool write_ids(uint32_t w,uint32_t h,uint32_t y,uint32_t n,int orientation,const uint8_t* ids) {
+        const bool transpose=orientation>=5;
+        if (!file || !ids || orientation<1 || orientation>8 || !w || !h || !n || y!=id_input_rows || y>=h || n>h-y ||
+            uint32_t(width)!=(transpose?h:w) || uint32_t(height)!=(transpose?w:h)) {
+            errno=EINVAL;return false;
+        }
+        if (orientation==1) {
+            const auto bytes=size_t(n)*w*3u;
+            if (std::fwrite(ids,1,bytes,file)!=bytes) return false;
+            id_input_rows=y+n;
+            rows_held=int(y+n);
+            return true;
+        }
+        // Permute all ID values exactly as the baseline permutes float colours.
+        // Allocate storage before mapping; do not rely on faults to grow files.
+        if (!id_turn && y==0) {
+            const uint64_t bytes=uint64_t(w)*h*3u;
+            if (bytes>SIZE_MAX || bytes>uint64_t(INT64_MAX)) { errno=EOVERFLOW;return false; }
+            const int fd=::fileno(file);
+            const int rc=::posix_fallocate(fd,0,off_t(bytes));
+            if (rc) { errno=rc;return false; }
+            void* p=::mmap(nullptr,size_t(bytes),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+            if (p==MAP_FAILED) return false;
+            id_turn=static_cast<uint8_t*>(p);id_turn_bytes=size_t(bytes);
+        }
+        if (!id_turn) { errno=EINVAL;return false; }
+        if (transpose) {
+            const bool fy=orientation==7 || orientation==8, fx=orientation==6 || orientation==7;
+            constexpr uint32_t tile=32;
+            parallel_rows(int((w+tile-1u)/tile),[&](int k){
+                const uint32_t x0=uint32_t(k)*tile,x1=std::min(w,x0+tile);
+                for (uint32_t r0=0;r0<n;r0+=tile) {
+                    const uint32_t r1=std::min(n,r0+tile);
+                    for (uint32_t x=x0;x<x1;++x) {
+                        uint8_t* row=id_turn+size_t(fy?w-1u-x:x)*width*3u;
+                        for (uint32_t r=r0;r<r1;++r) {
+                            const uint32_t dx=fx?h-1u-y-r:y+r;
+                            std::memcpy(row+size_t(dx)*3u,ids+(size_t(r)*w+x)*3u,3u);
+                        }
+                    }
+                }
+            });
+        } else {
+            const bool fy=orientation==3 || orientation==4, fx=orientation==2 || orientation==3;
+            parallel_rows(int(n),[&](int rr){
+                const uint32_t r=uint32_t(rr),dy=fy?h-1u-y-r:y+r;
+                const uint8_t* src=ids+size_t(r)*w*3u;
+                uint8_t* dst=id_turn+size_t(dy)*w*3u;
+                if (!fx) std::memcpy(dst,src,size_t(w)*3u);
+                else for (uint32_t x=0;x<w;++x) std::memcpy(dst+size_t(w-1u-x)*3u,src+size_t(x)*3u,3u);
+            });
+        }
+        id_input_rows=y+n;
+        if (y+n==h) {
+            rows_held=height;
+            std::printf("[r5-pack-turn] orientation=%d original=%ux%u oriented=%dx%d bytes=%zu\n",
+                        orientation,w,h,width,height,id_turn_bytes);
+            drop_id_turn();
+        }
+        return true;
+    }
+    bool codes(int y,int n) const {
+        if (!file || !palette || y<0 || n<=0 || n>height-y || y+n>rows_held) return false;
+        const size_t row=size_t(width)*3;
+        if (::fseeko(file,off_t(size_t(y)*row),SEEK_SET)!=0) return false;
+        read_codes.resize(size_t(n)*row);
+        return std::fread(read_codes.data(),1,read_codes.size(),file)==read_codes.size();
+    }
+    bool read_planar(int y,int n,float* r,float* g,float* b) const {
+        if (!r || !g || !b || !codes(y,n)) return false;
+        const uint32_t count=palette->count();const float* table=palette->data();
+        std::atomic<bool> valid{true};
+        parallel_rows(n,[&](int row){
+            const size_t at=size_t(row)*width;
+            const uint8_t* id=read_codes.data()+at*3u;
+            for (int x=0;x<width;++x,id+=3) {
+                const uint32_t k=fh_rows::PackedColours::unpack_id(id);
+                if (k>=count) {valid.store(false,std::memory_order_relaxed);return;}
+                const float* c=table+size_t(k)*4u;
+                r[at+x]=c[0];g[at+x]=c[1];b[at+x]=c[2];
+            }
+        });
+        return valid.load(std::memory_order_relaxed);
+    }
+    void drop_turn_map() noexcept {
+        if (turn_map) ::munmap(turn_map, turn_bytes);
+        turn_map = nullptr;
+        turn_bytes = 0;
+    }
+    void try_map_turn() noexcept {
+        size_t bytes = size_t(width) * size_t(height) * 16;
+        if (bytes / 16u / uint32_t(width) != uint32_t(height) || bytes > uint64_t(INT64_MAX)) return;
+        int fd = ::fileno(file);
+        if (::posix_fallocate(fd, 0, off_t(bytes)) != 0) return;
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) { turn_map = static_cast<float*>(p); turn_bytes = bytes; }
+    }
+
+    bool create(const std::string &dir, const char *tag, int w, int h) {
+        if (dir.empty() || w <= 0 || h <= 0) return false;
+        // An unlinked per-render file cannot collide with the source spill or
+        // survive the process, including a kill in the middle of decode.
+        std::string name = dir + "/.fh-" + tag + "-XXXXXX";
+        const int fd = ::mkstemp(&name[0]);
+        if (fd < 0) return false;
+        if (::unlink(name.c_str()) != 0) { ::close(fd); return false; }
+        file = ::fdopen(fd, "wb+");
+        if (!file) ::close(fd);
+        width = w;
+        height = h;
+        rows_held = 0;
+        return file != nullptr;
+    }
+    bool write(const float *rgba, int y0, int rows) {
+        if (!file || palette || y0 != rows_held || y0 + rows > height) return false;
+        if (::fseeko(file, off_t(size_t(y0) * size_t(width) * 4 * sizeof(float)), SEEK_SET) != 0)
+            return false;
+        const size_t n = size_t(rows) * size_t(width) * 4;
+        if (std::fwrite(rgba, sizeof(float), n, file) != n) return false;
+        rows_held = y0 + rows;
+        return true;
+    }
+    bool read(int y0, int rows, float *rgba) const {
+        if (!file || y0 < 0 || rows <= 0 || y0 + rows > height) return false;
+        if (palette) {
+            if (!codes(y0,rows)) return false;
+            std::atomic<bool> valid{true};
+            const uint32_t count=palette->count();
+            const float* table=palette->data();
+            parallel_rows(rows,[&](int r){
+                const auto* line=read_codes.data()+size_t(r)*width*3;
+                auto* out=rgba+size_t(r)*width*4;
+                for (int x=0;x<width;++x,line+=3,out+=4) {
+                    const uint32_t id=fh_rows::PackedColours::unpack_id(line);
+                    if (id>=count) {valid.store(false,std::memory_order_relaxed);return;}
+                    std::memcpy(out,table+size_t(id)*4,4*sizeof(float));
+                }
+            });
+            return valid.load(std::memory_order_relaxed);
+        }
+        if (::fseeko(file, off_t(size_t(y0) * size_t(width) * 4 * sizeof(float)), SEEK_SET) != 0)
+            return false;
+        const size_t n = size_t(rows) * size_t(width) * 4;
+        return std::fread(rgba, sizeof(float), n, file) == n;
+    }
+    // EXIF is applied to the float codes, not by re-decoding a thumbnail.
+    // The rotated cases transpose the decode band into contiguous runs of
+    // the destination rows; no full intermediate or repeated JPEG decode.
+    bool decoded_band(int w, int h, int y, int n, int orientation, float* src) {
+        if (orientation == 1) return write(src, y, n);
+        const auto store = [&](int dy, int dx, int count, const float* row) {
+            size_t left = size_t(count) * 16;
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(row);
+            off_t at = off_t((size_t(dy) * width + dx) * 16);
+            while (left) {
+                const ssize_t put = ::pwrite(::fileno(file), p, left, at);
+                if (put < 0 && errno == EINTR) continue;
+                if (put <= 0) return false;
+                at += put; p += put; left -= size_t(put);
+            }
+            return true;
+        };
+        if (orientation < 5) {
+            for (int r = 0; r < n; ++r) {
+                float* row = src + size_t(r) * w * 4;
+                if (orientation == 2 || orientation == 3)
+                    for (int x = 0; x < w / 2; ++x)
+                        for (int c = 0; c < 4; ++c) std::swap(row[x * 4 + c], row[(w - 1 - x) * 4 + c]);
+                if (!store(orientation >= 3 ? h - 1 - (y + r) : y + r, 0, w, row)) return false;
+            }
+        } else {
+            const bool flip_y = orientation == 7 || orientation == 8;
+            const bool flip_x = orientation == 6 || orientation == 7;
+            if (y == 0 && fh_s60::option("FH_TURN_MMAP")) try_map_turn();
+            if (turn_map) {
+                const int base_x = flip_x ? h - y - n : y;
+                constexpr int tile = 16;
+                parallel_rows((w + tile - 1) / tile, [&](int k) {
+                    const int x0 = k * tile, x1 = std::min(w, x0 + tile);
+                    for (int r0 = 0; r0 < n; r0 += tile) {
+                        const int r1 = std::min(n, r0 + tile);
+                        for (int x = x0; x < x1; ++x) {
+                            float* dst = turn_map + 4 * (size_t(flip_y ? w - 1 - x : x) * width + base_x);
+                            for (int r = r0; r < r1; ++r)
+                                std::memcpy(dst + 4 * (flip_x ? n - 1 - r : r), src + 4 * (size_t(r) * w + x), 16);
+                        }
+                    }
+                });
+                if (y + n == h) { rows_held = height; drop_turn_map(); }
+                return true;
+            }
+            std::vector<float> row(size_t(n) * 4);
+            for (int x = 0; x < w; ++x) {
+                for (int r = 0; r < n; ++r)
+                    std::memcpy(row.data() + size_t(flip_x ? n - 1 - r : r) * 4,
+                                src + (size_t(r) * w + x) * 4, 16);
+                if (!store(flip_y ? w - 1 - x : x, flip_x ? h - y - n : y, n, row.data())) return false;
+            }
+        }
+        if (y + n == h) rows_held = height;
+        return true;
+    }
+    void* read_map() const {
+        if (!file || palette || rows_held != height || std::fflush(file) != 0) return MAP_FAILED;
+        return ::mmap(nullptr, size_t(width) * height * 16, PROT_READ, MAP_SHARED, ::fileno(file), 0);
+    }
+    void take(SceneSpill& from) {
+        drop();
+        file = std::exchange(from.file, nullptr);
+        width = from.width;
+        height = from.height;
+        rows_held = std::exchange(from.rows_held, 0);
+        palette=std::move(from.palette);
+        read_codes=std::move(from.read_codes);
+        id_input_rows=std::exchange(from.id_input_rows,0u);
+    }
+    bool valid() const { return file != nullptr; }
+    void drop() {
+        drop_turn_map();
+        drop_id_turn();
+        id_input_rows=0;
+        palette.reset();
+        std::vector<uint8_t>().swap(read_codes);
+        if (file) std::fclose(file);
+        file = nullptr;
+        rows_held = 0;
+    }
+    ~SceneSpill() { drop(); }
+};
 
 // --- the box reduction the host applies before developing -------------------
 //
@@ -318,6 +621,66 @@ std::vector<float> reduce_rgba(const std::vector<float> &rgba, int width, int he
     return out;
 }
 
+// The same reduction, written to the card a band of output rows at a time.
+//
+// The separable pass above holds `target_width * height` floats of horizontal
+// intermediate -- 750 MB on a 50 MP frame -- beside the decoded frame it came
+// from, and it then copies the result again. An output row only reads the
+// source rows its own taps cover, so the intermediate is a band as well, and
+// every output pixel is summed from the same taps in the same order: the bytes
+// are the bytes. What it costs is a few source rows recomputed at each band
+// boundary (the taps of two adjacent output rows overlap by one or two).
+bool reduce_into_spill(const float *rgba, int width, int height,
+                       int target_width, int target_height, SceneSpill &spill,
+                       int band = 256) {
+    if (!rgba || width <= 0 || height <= 0 || target_width <= 0 || target_height <= 0)
+        return false;
+    const std::vector<Tap> columns = taps(width, target_width);
+    const std::vector<Tap> rows = taps(height, target_height);
+    if (int(columns.size()) != target_width || int(rows.size()) != target_height) return false;
+    std::vector<float> horizontal, out;
+    for (int y0 = 0; y0 < target_height; y0 += band) {
+        const int y1 = std::min(target_height, y0 + band);
+        const int sy0 = rows[size_t(y0)].first;
+        const int sy1 = rows[size_t(y1 - 1)].first + int(rows[size_t(y1 - 1)].weights.size());
+        if (sy1 <= sy0) return false;
+        horizontal.assign(size_t(sy1 - sy0) * size_t(target_width) * 4, 0.0f);
+        parallel_rows(sy1 - sy0, [&](int r) {
+            const int y = sy0 + r;
+            for (int x = 0; x < target_width; ++x) {
+                float sum[4] = {0, 0, 0, 0};
+                const Tap &tap = columns[size_t(x)];
+                for (size_t k = 0; k < tap.weights.size(); ++k) {
+                    const size_t i = (size_t(y) * size_t(width) + size_t(tap.first + int(k))) * 4;
+                    const float weight = tap.weights[k];
+                    for (int c = 0; c < 4; ++c) sum[c] += rgba[i + c] * weight;
+                }
+                const size_t o = (size_t(r) * size_t(target_width) + size_t(x)) * 4;
+                for (int c = 0; c < 4; ++c) horizontal[o + c] = sum[c];
+            }
+        });
+        out.assign(size_t(y1 - y0) * size_t(target_width) * 4, 0.0f);
+        parallel_rows(y1 - y0, [&](int r) {
+            const int y = y0 + r;
+            const Tap &tap = rows[size_t(y)];
+            for (int x = 0; x < target_width; ++x) {
+                float sum[4] = {0, 0, 0, 0};
+                for (size_t k = 0; k < tap.weights.size(); ++k) {
+                    const size_t i = (size_t(tap.first + int(k) - sy0) * size_t(target_width)
+                                      + size_t(x)) * 4;
+                    const float weight = tap.weights[k];
+                    for (int c = 0; c < 4; ++c) sum[c] += horizontal[i + c] * weight;
+                }
+                const size_t o = (size_t(r) * size_t(target_width) + size_t(x)) * 4;
+                for (int c = 0; c < 4; ++c) out[o + c] = sum[c];
+            }
+        });
+        if (!spill.write(out.data(), y0, y1 - y0)) return false;
+        if (g_cancelled.load()) return false;
+    }
+    return true;
+}
+
 /// AreaResample.size: the longest edge lands on `max_edge`, the other keeps the aspect.
 void resampled_size(int width, int height, int max_edge, int &out_width, int &out_height) {
     const int longest = std::max(width, height);
@@ -345,6 +708,26 @@ struct GeometrySlot {
     double x = 0.0, y = 0.0, w = 1.0, h = 1.0;
     double rotation = 0.0;
     int turns = 0, flips = 0;
+    // **The lens, in the source frame and before the crop.** The same model the
+    // first engine's `spk_geometry_resample_df` runs: DNG's `WarpRectilinear`
+    // coefficients, or the app's single manual k1. Kept as seven more fields of
+    // the same slot rather than a second one, because a crop of a straightened
+    // picture is not the same picture as a straightened crop -- the order is
+    // the whole point.
+    double k1 = 0.0, k2 = 0.0, k3 = 0.0, t0 = 0.0, t1 = 0.0;
+    /// The odd powers, so a Lensfun calibration is an exact re-parameterisation
+    /// rather than a fit: `ptlens` (86 % of the database) needs u^1 and u^3.
+    double c1 = 0.0, c3 = 0.0;
+    /// The sampling ratio at the farthest corner. The engine divides the
+    /// series by its own value at 1; Lensfun does not, and this is `f(r_max)`.
+    double gain = 1.0;
+    double cx = 0.5, cy = 0.5;
+    /// The centre alone is not a correction: with every term zero the map is
+    /// `c + (p - c) = p` whatever `c` is.
+    bool lens_active() const {
+        return c1 != 0.0 || k1 != 0.0 || c3 != 0.0 || k2 != 0.0 || k3 != 0.0 ||
+               t0 != 0.0 || t1 != 0.0;
+    }
 };
 static GeometrySlot g_geometry;
 
@@ -352,6 +735,25 @@ static GeometrySlot g_geometry;
 // the engine's own viewer compiles. All zero => the pass is skipped and the bytes
 // are the ones the develop produced.
 static spk_adjust::ViewAdjust g_view;
+// C ABI result shared with FotuFilm.RESULT_STORAGE_FULL. Not a RAM failure.
+static constexpr int kStorageFull=6;
+static lrglow::Params g_output_glow = [] { lrglow::Params p; p.amount = 0.f; return p; }();
+static bool parse_output_glow(const std::string& text) {
+    int style = 0, tail = -1;
+    float a, r, s, w, d, soft;
+    if (std::sscanf(text.c_str(), "%d,%f,%f,%f,%f,%f,%f%n", &style, &a, &r, &s, &w, &d, &soft, &tail) != 7
+        || tail != int(text.size()) || style < 0 || style > 4
+        || !std::isfinite(a) || !std::isfinite(r) || !std::isfinite(s)
+        || !std::isfinite(w) || !std::isfinite(d) || !std::isfinite(soft)) return false;
+    g_output_glow.style = style;
+    g_output_glow.amount = std::clamp(a, 0.f, 1.f);
+    g_output_glow.range = std::clamp(r, 0.f, 1.f);
+    g_output_glow.spread = std::clamp(s, 0.f, 1.f);
+    g_output_glow.warmth = std::clamp(w, -1.f, 1.f);
+    g_output_glow.direction = 0.9f * std::clamp(d, -100.f, 100.f);
+    g_output_glow.softness = 0.5f + 0.5f * std::clamp(soft, 0.f, 1.f);
+    return true;
+}
 // The frame gauge, in millimetres of short side. Zero means "read the sensor".
 static float g_frame_mm = 0.0f;
 
@@ -371,6 +773,10 @@ static std::string g_rebate_style = "lcd", g_rebate_corner = "br";
 static double g_rebate_size = 1.0;
 static double g_rebate_fnum = 0.0;       // the camera's f-number: the gate's penumbra
 static double g_rebate_inset_x = 3.0, g_rebate_inset_y = 2.4;   // mm from the gate's edge
+// The date back's lamp exposure, in stops over 18 % grey. The first engine has
+// taken `date_imprint_ev` from the app since the panel existed; this side kept
+// 3.5 and ignored the slider, so the same date read two stops dimmer here.
+static double g_rebate_date_ev = 3.5;
 static std::string g_rebate_carrier = "none";   // past the film's long edges
 static std::string g_rebate_holes = "white";    // the scan's light, or a black backing
 
@@ -554,10 +960,10 @@ static void parse_view(const std::string &text, spk_adjust::ViewAdjust &out) {
         out.curves = true;
         std::memcpy(out.curve, kept, sizeof kept);
     }
-    double v[66] = {0};
+    double v[69] = {0};
     int n = 0;
     std::size_t at = 0;
-    while (at <= text.size() && n < 66) {
+    while (at <= text.size() && n < 69) {
         const std::size_t comma = text.find(',', at);
         const std::string one = text.substr(at, comma == std::string::npos
                                                    ? std::string::npos : comma - at);
@@ -565,6 +971,7 @@ static void parse_view(const std::string &text, spk_adjust::ViewAdjust &out) {
         if (comma == std::string::npos) break;
         at = comma + 1;
     }
+    if (n >= 69) std::copy(v + 66, v + 69, out.neutral_gain);
     out.vibrance = n >= 25 ? v[24] : 0.0;
     out.temperature = v[0];
     out.tint = v[1];
@@ -666,8 +1073,9 @@ static void parse_curves(const std::string &text, spk_adjust::ViewAdjust &out) {
 static bool parse_geometry(const std::string &text, GeometrySlot &out) {
     double v[5] = {0, 0, 1, 1, 0};
     int t = 0, f = 0;
-    const int got = std::sscanf(text.c_str(), "%lf|%lf|%lf|%lf|%lf|%d|%d",
-                                &v[0], &v[1], &v[2], &v[3], &v[4], &t, &f);
+    int used = 0;
+    const int got = std::sscanf(text.c_str(), "%lf|%lf|%lf|%lf|%lf|%d|%d%n",
+                                &v[0], &v[1], &v[2], &v[3], &v[4], &t, &f, &used);
     if (got < 5) return false;
     out.x = std::min(std::max(v[0], 0.0), 1.0);
     out.y = std::min(std::max(v[1], 0.0), 1.0);
@@ -676,7 +1084,51 @@ static bool parse_geometry(const std::string &text, GeometrySlot &out) {
     out.rotation = std::min(std::max(v[4], -45.0), 45.0);
     out.turns = ((t % 4) + 4) % 4;
     out.flips = f & 3;
-    out.active = !(out.turns == 0 && out.flips == 0 && std::abs(out.rotation) < 1e-4
+    // The lens rides after the seven the crop has always had, so an older slot
+    // string still parses and still means "no lens".
+    if (got == 7 && used > 0) {
+        double M[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+        // **The count is what says which layout it is**: ten fields
+        // (c1,k1,c3,k2,k3,t0,t1,cx,cy,gain) now, nine before the corner gain
+        // existed, seven before the odd pair. A reader that guessed by position
+        // would silently treat an old slot's k2 as a k1.
+        const int n = std::sscanf(text.c_str() + used,
+                                  "|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf",
+                                  &M[0], &M[1], &M[2], &M[3], &M[4],
+                                  &M[5], &M[6], &M[7], &M[8], &M[9]);
+        if (n == 10) {
+            out.c1 = M[0];
+            out.k1 = M[1];
+            out.c3 = M[2];
+            out.k2 = M[3];
+            out.k3 = M[4];
+            out.t0 = M[5];
+            out.t1 = M[6];
+            out.cx = std::min(std::max(M[7], 0.0), 1.0);
+            out.cy = std::min(std::max(M[8], 0.0), 1.0);
+            out.gain = M[9];
+        } else if (n == 9) {
+            out.c1 = M[0];
+            out.k1 = M[1];
+            out.c3 = M[2];
+            out.k2 = M[3];
+            out.k3 = M[4];
+            out.t0 = M[5];
+            out.t1 = M[6];
+            out.cx = std::min(std::max(M[7], 0.0), 1.0);
+            out.cy = std::min(std::max(M[8], 0.0), 1.0);
+        } else if (n == 7) {
+            out.k1 = M[0];
+            out.k2 = M[1];
+            out.k3 = M[2];
+            out.t0 = M[3];
+            out.t1 = M[4];
+            out.cx = std::min(std::max(M[5], 0.0), 1.0);
+            out.cy = std::min(std::max(M[6], 0.0), 1.0);
+        }
+    }
+    out.active = out.lens_active() ||
+                 !(out.turns == 0 && out.flips == 0 && std::abs(out.rotation) < 1e-4
                    && out.w >= 0.9999 && out.h >= 0.9999 && out.x <= 1e-4 && out.y <= 1e-4);
     return true;
 }
@@ -721,12 +1173,42 @@ void geometry_consts(const GeometrySlot &g, uint32_t in_w, uint32_t in_h,
 }
 
 /// One pass from the source scene to the cropped, turned frame.
-void geometry_resample(const float *src, uint32_t sw, uint32_t sh,
-                       uint32_t out_w, uint32_t out_h, const float c[8],
-                       uint32_t turns, uint32_t flips, std::vector<float> &dst) {
-    dst.assign(size_t(out_w) * size_t(out_h) * 4, 0.0f);
+void geometry_resample_rows(const float *src, uint32_t sw, uint32_t sh,
+                            uint32_t out_w, uint32_t out_h, const float c[8],
+                            uint32_t turns, uint32_t flips, const GeometrySlot *lens,
+                            uint32_t top, uint32_t rows, float* dst) {
     const float w1 = float(sw) - 1.0f, h1 = float(sh) - 1.0f;
-    for (uint32_t y = 0; y < out_h; ++y) {
+    // The lens map's own constants, once: `r` is normalised by the distance
+    // from the optical centre to the farthest corner, and the whole map is
+    // divided by f(1) so the corner keeps sampling the corner -- a corrected
+    // frame is a slightly cropped one, never one with four smeared edges.
+    const bool warped = lens != nullptr && lens->lens_active();
+    float lk1 = 0.0f, lk2 = 0.0f, lk3 = 0.0f, lt0 = 0.0f, lt1 = 0.0f;
+    float lc1 = 0.0f, lc3 = 0.0f, lgain = 1.0f;
+    float lcx = 0.0f, lcy = 0.0f, lrad = 1.0f, lf1 = 1.0f;
+    bool lodd = false;
+    if (warped) {
+        lk1 = float(lens->k1);
+        lk2 = float(lens->k2);
+        lk3 = float(lens->k3);
+        lc1 = float(lens->c1);
+        lc3 = float(lens->c3);
+        lgain = float(lens->gain);
+        lodd = lc1 != 0.0f || lc3 != 0.0f;
+        lt0 = float(lens->t0);
+        lt1 = float(lens->t1);
+        lcx = float(lens->cx) * w1;
+        lcy = float(lens->cy) * h1;
+        const float ex = std::max(lcx, w1 - lcx);
+        const float ey = std::max(lcy, h1 - lcy);
+        lrad = std::sqrt(ex * ex + ey * ey);
+        lf1 = 1.0f + lc1 + lk1 + lc3 + lk2 + lk3;
+        if (!(lrad > 1e-6f) || !(std::fabs(lf1) > 1e-6f)) {
+            return geometry_resample_rows(src, sw, sh, out_w, out_h, c, turns, flips, nullptr, top, rows, dst);
+        }
+    }
+    parallel_rows(int(rows), [&](int local_y) {
+        const uint32_t y = top + uint32_t(local_y);
         for (uint32_t x = 0; x < out_w; ++x) {
             float u = float(x) + 0.5f, v = float(y) + 0.5f;
             if ((flips & 1u) != 0u) u = float(out_w) - u;
@@ -740,8 +1222,26 @@ void geometry_resample(const float *src, uint32_t sw, uint32_t sh,
             }
             const float px = c[0] * u - c[2];
             const float py = c[1] * v - c[3];
-            const float fx = c[4] + (px * c[6] - py * c[7]);
-            const float fy = c[5] + (px * c[7] + py * c[6]);
+            float fx = c[4] + (px * c[6] - py * c[7]);
+            float fy = c[5] + (px * c[7] + py * c[6]);
+            if (warped) {
+                const float ux = (fx - lcx) / lrad, uy = (fy - lcy) / lrad;
+                const float r2 = ux * ux + uy * uy;
+                const float rr = std::sqrt(r2);
+                // The even-only expression stays its own branch: a frame with no
+                // odd terms must produce the same bits it did before they existed.
+                const float f = lodd
+                        ? (1.0f + rr * (lc1 + rr * (lk1 + rr * (lc3 +
+                                rr * (lk2 + rr * lk3)))))
+                        : (1.0f + r2 * (lk1 + r2 * (lk2 + r2 * lk3)));
+                const float sc = f / lf1 * lgain;
+                const float xs = ux * sc, ys = uy * sc;
+                const float rt = xs * xs + ys * ys;
+                const float xt = lt0 * (2.0f * xs * ys) + lt1 * (rt + 2.0f * xs * xs);
+                const float yt = lt1 * (2.0f * xs * ys) + lt0 * (rt + 2.0f * ys * ys);
+                fx = lcx + (xs + xt) * lrad;
+                fy = lcy + (ys + yt) * lrad;
+            }
             float x0f, y0f, tx, ty;
             if (fx <= 0.0f) { x0f = 0.0f; tx = 0.0f; }
             else if (fx >= w1) { x0f = w1; tx = 0.0f; }
@@ -751,7 +1251,7 @@ void geometry_resample(const float *src, uint32_t sw, uint32_t sh,
             else { y0f = std::floor(fy); ty = std::min(std::max(fy - y0f, 0.0f), 1.0f); }
             const uint32_t x0 = uint32_t(x0f), y0 = uint32_t(y0f);
             const uint32_t x1 = std::min(x0 + 1u, sw - 1u), y1 = std::min(y0 + 1u, sh - 1u);
-            const size_t o = (size_t(y) * size_t(out_w) + size_t(x)) * 4;
+            const size_t o = (size_t(local_y) * size_t(out_w) + size_t(x)) * 4;
             for (int ch = 0; ch < 3; ++ch) {
                 const float a = src[(size_t(y0) * sw + x0) * 4 + size_t(ch)];
                 const float b = src[(size_t(y0) * sw + x1) * 4 + size_t(ch)];
@@ -763,7 +1263,15 @@ void geometry_resample(const float *src, uint32_t sw, uint32_t sh,
             }
             dst[o + 3] = 1.0f;
         }
-    }
+    });
+}
+
+void geometry_resample(const float* src, uint32_t sw, uint32_t sh,
+                       uint32_t out_w, uint32_t out_h, const float c[8],
+                       uint32_t turns, uint32_t flips, const GeometrySlot* lens,
+                       std::vector<float>& dst) {
+    dst.resize(size_t(out_w) * out_h * 4);
+    geometry_resample_rows(src, sw, sh, out_w, out_h, c, turns, flips, lens, 0, out_h, dst.data());
 }
 
 // --- re-deriving the pixel-spaced slots for another frame size --------------
@@ -1176,6 +1684,12 @@ static long long file_mtime_seconds(const std::string &path) {
 struct SceneCache {
     std::string key;
     uint32_t width = 0, height = 0;
+    // **The file's size, apart from the decode's.** `width`/`height` are what
+    // the decode produced (192x256 when a 201 MP JPEG came through the thumbnail
+    // path); the target is `predict_target` of the *file's* size. Reading the
+    // decode for that held the canvas at the card's 192x256 until another
+    // photograph cleared the slot -- which is exactly「第一次点胶片很模糊」.
+    uint32_t source_width = 0, source_height = 0;
     bool is_raw = false;
     float headroom = 1.0f;
     std::vector<float> rgba;
@@ -1197,6 +1711,16 @@ struct SceneCache {
     };
     std::vector<Reduced> reduced;
     long long reduced_clock = 0;
+    // **A frame too big to keep whole, kept as its reductions.** Above the whole-frame
+    // ceiling the pixels used to be dropped and nothing else was written, so every
+    // render of that file opened and decoded it again: a fifty-megapixel JPEG cost its
+    // decode on the canvas, on every film change and on each of the forty-seven shelf
+    // cards. The reduction is what a render actually reads, and area reduction is
+    // idempotent -- reducing the whole frame to E, then E to E again, is the same
+    // pixels -- so a cached reduction serves a render exactly. `rgba` is empty in this
+    // mode and `width`/`height` still hold the *file's* size, which is what the target
+    // is computed from.
+    bool reduced_only = false;
     // The file's own Exif record, beside the pixels it describes. The encoder
     // wants it at write time, and the only copy the decoder hands out is freed
     // with the image -- long before an export encodes anything. A second render
@@ -1792,7 +2316,123 @@ static std::string rebate_stock_name(const std::string &id) {
     return id;
 }
 
+// The size a frame is reduced to before anything reads it: the edge budget, then the
+// rebate's share of it. **One implementation.** The render computes this inline; the
+// reduction cache has to ask the same question, and two copies that disagreed by a
+// single pixel would hand back a frame of the wrong size with no other symptom.
+static void predict_target(uint32_t w, uint32_t h, int max_edge, const std::string &stock_id,
+                           int &tw, int &th) {
+    tw = th = 0;
+    if (w == 0 || h == 0) return;
+    resampled_size(int(w), int(h), max_edge, tw, th);
+    if (!(g_rebate && !pf_draws_film() && max_edge > 0 && tw > 0 && th > 0)) return;
+    rebate::Ctx probe;
+    probe.stock = rebate_stock_name(stock_id);
+    probe.os.active = true;
+    probe.os.format = g_rebate_gate;
+    probe.px_um = 1000.0 * rebate::gate_long_mm(probe) / double(std::max(tw, th));
+    probe.frame_w_mm = float(double(tw) * probe.px_um / 1000.0);
+    probe.frame_h_mm = float(double(th) * probe.px_um / 1000.0);
+    rebate::OverscanLayout probeL;
+    std::string perr;
+    if (!rebate::layout(probe, uint32_t(tw), uint32_t(th), probeL, perr)) return;
+    const double ratio = double(std::max(probeL.canvas_w, probeL.canvas_h)) /
+                         double(std::max(tw, th));
+    if (ratio > 1.001) {
+        tw = int(std::lround(double(tw) * ratio));
+        th = int(std::lround(double(th) * ratio));
+    }
+}
+
+// --- a reduction, kept on the card ------------------------------------------
+//
+// **What fits on storage belongs on storage.** A canvas-sized reduction of a 45 MP
+// JPEG is 28 MB of float, costs 7.8 s to recompute (it is the decode) and about a
+// tenth of a second to read back -- and the photograph being edited is the same one
+// for minutes at a time, back and forth. So each reduction above half a megapixel is
+// written beside the tables, under a key that carries the file's path, its
+// modification time and the size it was reduced to. A stale file can never be read:
+// the mtime is in the name.
+static void reduced_disk_path(const std::string &dir, const std::string &photo,
+                              long long mtime, uint32_t w, uint32_t h, std::string &out) {
+    out.clear();
+    if (dir.empty() || photo.empty() || w == 0 || h == 0) return;
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&hash](const void *p, size_t n) {
+        const unsigned char *b = static_cast<const unsigned char *>(p);
+        for (size_t i = 0; i < n; ++i) { hash ^= b[i]; hash *= 1099511628211ull; }
+    };
+    mix(photo.data(), photo.size());
+    mix(&mtime, sizeof mtime);
+    mix(&w, sizeof w);
+    mix(&h, sizeof h);
+    char name[80];
+    std::snprintf(name, sizeof name, "/scenes/%016llx.f32", (unsigned long long)hash);
+    out = dir + name;
+}
+
+static bool read_reduced_file(const std::string &path, uint32_t w, uint32_t h,
+                              std::vector<float> &out) {
+    if (path.empty()) return false;
+    const size_t want = size_t(w) * size_t(h) * 4;
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long long got = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (got != (long long)(want * sizeof(float))) {
+        std::fclose(f);
+        std::remove(path.c_str());                  // a partial write is not a scene
+        return false;
+    }
+    std::vector<float> buf(want);
+    const size_t n = std::fread(buf.data(), sizeof(float), want, f);
+    std::fclose(f);
+    if (n != want) return false;
+    out = std::move(buf);
+    return true;
+}
+
+static void write_reduced_file(const std::string &path, const std::vector<float> &v) {
+    if (path.empty() || v.empty()) return;
+    const std::size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) ::mkdir(path.substr(0, slash).c_str(), 0755);
+    const std::string part = path + ".part";
+    std::FILE *f = std::fopen(part.c_str(), "wb");
+    if (!f) return;
+    const size_t n = std::fwrite(v.data(), sizeof(float), v.size(), f);
+    const bool ok = n == v.size();
+    std::fclose(f);
+    if (!ok) { std::remove(part.c_str()); return; }
+    std::rename(part.c_str(), path.c_str());
+}
+
+// Three entries, oldest gone first: the canvas of the photograph being edited, the
+// one before it, and the shelf's. A size the caller stops asking for ages out.
+static void trim_reduced_dir(const std::string &dir) {
+    if (dir.empty()) return;
+    const std::string sub = dir + "/scenes";
+    DIR *d = ::opendir(sub.c_str());
+    if (!d) return;
+    struct Item { std::string path; long long mtime; };
+    std::vector<Item> items;
+    while (struct dirent *e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name.size() < 4 || name.compare(name.size() - 4, 4, ".f32") != 0) continue;
+        struct stat st {};
+        const std::string full = sub + "/" + name;
+        if (::stat(full.c_str(), &st) != 0) continue;
+        items.push_back({full, (long long)st.st_mtime});
+    }
+    ::closedir(d);
+    if (items.size() <= 3) return;
+    std::sort(items.begin(), items.end(),
+              [](const Item &a, const Item &b) { return a.mtime > b.mtime; });
+    for (size_t i = 3; i < items.size(); ++i) std::remove(items[i].path.c_str());
+}
+
 static int run(int argc, char **argv) {
+    fh_s60::Scope release_scope;
     bool medium_negative = false;   // `.negative`: a viewing mode, timed by nothing
     bool medium_cineon = false;     // `.cineon-log`: code values, no sheet either
     if (argc < 4) {
@@ -1967,6 +2607,7 @@ static int run(int argc, char **argv) {
         else if (flag == "--printer-magenta") g_printer_m = float(std::atof(next("--printer-magenta")));
         else if (flag == "--printer-yellow") g_printer_y = float(std::atof(next("--printer-yellow")));
         else if (flag == "--printer-exposure") g_printer_ev = float(std::atof(next("--printer-exposure")));
+        else if (flag == "--meter-mode") g_meter_mode = next("--meter-mode");
         else if (flag == "--printer-red") g_printer_rgb[0] = float(std::atof(next("--printer-red")));
         else if (flag == "--printer-green") g_printer_rgb[1] = float(std::atof(next("--printer-green")));
         else if (flag == "--printer-blue") g_printer_rgb[2] = float(std::atof(next("--printer-blue")));
@@ -1980,6 +2621,9 @@ static int run(int argc, char **argv) {
         else if (flag == "--exif") g_exif_fields = next("--exif");
         else if (flag == "--geometry") parse_geometry(next("--geometry"), g_geometry);
         else if (flag == "--view") parse_view(next("--view"), g_view);
+        else if (flag == "--output-glow") {
+            if (!parse_output_glow(next("--output-glow"))) { std::puts("invalid output glow controls"); return 2; }
+        }
         else if (flag == "--frame-mm") g_frame_mm = float(std::atof(next("--frame-mm")));
         else if (flag == "--rebate") g_rebate = int(std::atof(next("--rebate")));
         else if (flag == "--rgate") g_rebate_gate = next("--rgate");
@@ -1996,6 +2640,7 @@ static int run(int argc, char **argv) {
         else if (flag == "--rsize") g_rebate_size = std::atof(next("--rsize"));
         else if (flag == "--rinsx") g_rebate_inset_x = std::atof(next("--rinsx"));
         else if (flag == "--rinsy") g_rebate_inset_y = std::atof(next("--rinsy"));
+        else if (flag == "--rdateev") g_rebate_date_ev = std::atof(next("--rdateev"));
         else if (flag == "--rfn") g_rebate_fnum = std::atof(next("--rfn"));
         else if (flag == "--rcar") g_rebate_carrier = next("--rcar");
         else if (flag == "--rholes") g_rebate_holes = next("--rholes");
@@ -2025,6 +2670,9 @@ static int run(int argc, char **argv) {
 
     // --- 1. decode through the engine's own codecs ---------------------------
     ffc_image image{};
+    struct FreeImage { ffc_image& i; ~FreeImage() { ffc_image_free(&i); } } free_image{image};
+    SceneSpill spill;
+    bool decoded_rows = false;
     char error[512] = {};
     // A RAW is demosaiced no larger than the editor's working edge before it is reduced
     // further: PortableImageDecoder.workingLongEdge. And the reduction to that edge only
@@ -2046,6 +2694,10 @@ static int run(int argc, char **argv) {
     // a card's cost.
     const bool use_input = !input_prefix.empty();
     const long long scene_mtime = use_input ? 0 : file_mtime_seconds(photo);
+    // The rebate's own key, published out of its block so the develop cache can
+    // hash it: the canvas is the kernel's input and the configuration does not
+    // describe it (the gate, the imprint and the crop are all host-side).
+    uint64_t rebate_strip_key = 0;
     const std::string scene_key = use_input ? std::string()
         : photo + "|" + std::to_string(scene_mtime) + "|"
           + std::to_string(working_edge);
@@ -2064,7 +2716,128 @@ static int run(int argc, char **argv) {
     bool used_thumbnail = false;
     std::vector<uint8_t> source_exif;
     float source_sensor_mm = 0.0f;
-    if (!use_input && !scene_from_cache) {
+
+    // The reductions, by size. Four entries cover every size the app renders
+    // (420 drag, 900 settle, 2048 canvas, 320 card) and stay under 64 MB at a
+    // 2240x2068 canvas.
+    const auto take_reduced = [&](uint32_t w, uint32_t h, std::vector<float> &out) -> bool {
+        for (SceneCache::Reduced &entry : g_scene.reduced) {
+            if (entry.width != w || entry.height != h || entry.rgba.empty()) continue;
+            out = entry.rgba;
+            entry.used = ++g_scene.reduced_clock;
+            return true;
+        }
+        return false;
+    };
+    const auto save_reduced = [&](uint32_t w, uint32_t h, const std::vector<float> &v) {
+        // A cap, because this vector outlives the render: a caller that asked for a
+        // size this chain never asks for would otherwise park hundreds of megabytes.
+        if (v.empty() || v.size() * sizeof(float) > (96ull << 20)) return;
+        // **And on the card, when it is a size worth keeping.** The drag and card
+        // sizes are cheap to rebuild and change every few seconds; the canvas and the
+        // settle frame are what a returning photograph has to pay the decode for.
+        if (g_scene.reduced_only && size_t(w) * size_t(h) >= 500000u
+                && size_t(w) * size_t(h) * 16u <= (40ull << 20)) {
+            std::string rp;
+            reduced_disk_path(table_cache_dir, photo, scene_mtime, w, h, rp);
+            struct stat have {};
+            if (!rp.empty() && ::stat(rp.c_str(), &have) != 0) {
+                write_reduced_file(rp, v);
+                trim_reduced_dir(table_cache_dir);
+            }
+        }
+        for (SceneCache::Reduced &entry : g_scene.reduced) {
+            if (entry.width == w && entry.height == h) {
+                entry.rgba = v;
+                entry.used = ++g_scene.reduced_clock;
+                return;
+            }
+        }
+        SceneCache::Reduced entry;
+        entry.width = w;
+        entry.height = h;
+        entry.rgba = v;
+        entry.used = ++g_scene.reduced_clock;
+        g_scene.reduced.push_back(std::move(entry));
+        constexpr std::size_t kKeep = 4;
+        while (g_scene.reduced.size() > kKeep) {
+            std::size_t oldest = 0;
+            for (std::size_t i = 1; i < g_scene.reduced.size(); ++i)
+                if (g_scene.reduced[i].used < g_scene.reduced[oldest].used) oldest = i;
+            g_scene.reduced.erase(g_scene.reduced.begin() + std::ptrdiff_t(oldest));
+        }
+    };
+
+    // The scene at the size the render asks for, reduced exactly as the engine reduces it.
+    int target_width = 0, target_height = 0;
+    std::vector<float> source_rgba;
+
+    // **A reduction already in hand means the file is not opened at all.** That is the
+    // whole point of `reduced_only`: the decode is the most expensive step of a render
+    // of a large JPEG, and it produces the same pixels every time.
+    bool served_reduction = false;
+    if (!use_input && !scene_from_cache && max_edge > 0 && !g_geometry.active) {
+        // **The size the target is derived from.** The slot knows it when it still
+        // holds this photograph; a fresh process does not, and a file header answers
+        // it without decoding anything.
+        const bool same_file = g_scene.source_width > 0 && g_scene.source_height > 0
+                && g_scene.path == photo && g_scene.mtime == scene_mtime;
+        uint32_t fw = 0, fh = 0;
+        if (same_file) {
+            fw = g_scene.source_width;
+            fh = g_scene.source_height;
+        } else {
+            uint32_t jw = 0, jh = 0;
+            if (jpeg_dimensions(photo.c_str(), jw, jh)) { fw = jw; fh = jh; }
+        }
+        int tw = 0, th = 0;
+        if (fw && fh) predict_target(fw, fh, max_edge, stock_id, tw, th);
+        bool have = false;
+        if (tw > 0 && th > 0) {
+            have = same_file && g_scene.reduced_only && !g_scene.reduced.empty()
+                    && take_reduced(uint32_t(tw), uint32_t(th), source_rgba);
+            const bool whole_frame_in_hand = same_file && !g_scene.rgba.empty();
+            if (!have && !whole_frame_in_hand) {
+                // Not in memory -- but the last time this photograph was open, the
+                // reduction went to the card. Reading 28 MB back is a tenth of a
+                // second; decoding the file again is five to eight.
+                std::string rp;
+                reduced_disk_path(table_cache_dir, photo, scene_mtime, uint32_t(tw), uint32_t(th), rp);
+                if (read_reduced_file(rp, uint32_t(tw), uint32_t(th), source_rgba)) {
+                    // The slot must describe the photograph whose pixels it now holds,
+                    // or the next render would look them up under the wrong file.
+                    g_scene.key.clear();
+                    g_scene.path = photo;
+                    g_scene.mtime = scene_mtime;
+                    g_scene.width = fw;
+                    g_scene.height = fh;
+                    g_scene.source_width = fw;
+                    g_scene.source_height = fh;
+                    g_scene.is_raw = false;
+                    g_scene.reduced_only = true;
+                    g_scene.rgba.clear();
+                    g_scene.reduced.clear();
+                    save_reduced(uint32_t(tw), uint32_t(th), source_rgba);
+                    have = true;
+                    std::printf("reduction read back from the card (%dx%d)\n", tw, th);
+                }
+            }
+        }
+        if (have) {
+            served_reduction = true;
+            target_width = tw;
+            target_height = th;
+            image.width = uint32_t(tw);
+            image.height = uint32_t(th);
+            image.is_raw = g_scene.is_raw;
+            image.content_headroom = g_scene.headroom;
+            source_exif = g_scene.exif;
+            source_sensor_mm = g_scene.sensor_short_mm;
+            std::printf("scene from the reduction cache: %dx%d (the file is %ux%u)\n",
+                        tw, th, g_scene.width, g_scene.height);
+        }
+    }
+    if (!use_input && !scene_from_cache && !served_reduction) {
         status = ffc_decode_raw(photo.c_str(), FFC_DECODE_SCENE, working_edge,
                                 &limits, &image, &source_width, &source_height,
                                 error, sizeof error);
@@ -2086,8 +2859,73 @@ static int run(int argc, char **argv) {
             // while decoding the file whole and reducing it by area is bit-identical (measured
             // on `tiny150b.jpg`, n = 0 of 30000 pixels). Previews are the path that matters, so
             // the shortcut is gone and only the memory case keeps it.
-            const bool over_budget = native_px > double(budget_px);
-            if (is_jpeg && over_budget
+            // **A preview never needs the whole file.** With memory to spare the
+            // budget test says "fits", so a 201 MP JPEG decoded whole (3.2 GB of
+            // float) and the 90 s canvas watchdog fired first. A target far
+            // smaller than the file is the other half of the same question; the
+            // one-eighth DCT path answers it in ~1 s.
+            constexpr double kPreviewReducedPixels = 60e6;
+            const bool preview_reduction = max_edge > 0
+                    && native_px > kPreviewReducedPixels
+                    && double(max_edge) * double(max_edge) * 16.0 < native_px;
+            const bool over_budget = native_px > double(budget_px) || preview_reduction;
+            const char* row_min_env = std::getenv("FH_JPEG_ROW_MIN_PIXELS");
+            const uint64_t row_min = row_min_env ? std::strtoull(row_min_env, nullptr, 10) : 60'000'000ull;
+            const char* stream_switch = std::getenv("FH_STREAM");
+            const bool native_rows = is_jpeg && max_edge <= 0
+                && scene_path.empty() && compare_prefix.empty()
+                && (!stream_switch || std::strcmp(stream_switch, "0") != 0)
+                && row_min && uint64_t(jw) * jh >= row_min;
+            if (native_rows) {
+                const auto ends=[&](const char* s) {
+                    const size_t n=std::strlen(s);
+                    return out_path.size()>=n && strcasecmp(out_path.c_str()+out_path.size()-n,s)==0;
+                };
+                const char* fast=std::getenv("FH_S60_RELEASE");
+                fh_s60::active = (!fast || std::strcmp(fast,"0")!=0) &&
+                    !g_geometry.active && !g_rebate && g_pf_kind.empty() &&
+                    (ends(".jpg") || ends(".jpeg"));
+                if (fh_s60::active && std::getenv("FH_STREAM_LOG"))
+                    std::printf("[s60-fotu-export] original JPEG; exact masked graph and best-fit page arena\n");
+                std::string why;
+                // The editor's reductions/assets remain reusable; a full float
+                // cache does not stay resident beside a one-shot large export.
+                std::vector<float>().swap(g_scene.rgba);
+                const char* want_packed=fh_s60::option("FH_R5_PACKED_SCENE");
+                fh_rows::PackedSink packed{
+                    [&](uint32_t w,uint32_t h,uint32_t y,uint32_t n,int orientation,const uint8_t* ids){
+                        // The packed path delivers its bands here, not through
+                        // the float callback below -- both are the decode's rows.
+                        prog_add(int(n));
+                        return spill.write_ids(w,h,y,n,orientation,ids);
+                    },
+                    &spill.palette
+                };
+                const auto decode_scene=[&](fh_rows::PackedSink* hook){
+                    // One unit per source row: the row decoder hands the spill a
+                    // band at a time, so this is the decode's real granularity.
+                    prog_begin(0, int(jh));
+                    return fh_rows::decode(photo, image,
+                        [&](uint32_t w, uint32_t h) { return spill.create(table_cache_dir, "scene", int(w), int(h)); },
+                        [&](int w, int h, int y, int n, int orientation, float* f) {
+                            prog_add(n);
+                            return spill.decoded_band(w, h, y, n, orientation, f);
+                        }, [] { return g_cancelled.load(); }, why, hook);
+                };
+                decoded_rows=decode_scene(want_packed && *want_packed=='1' && !g_geometry.active &&
+                    !std::getenv("FH_R5_FORCE_FLOAT") ? &packed : nullptr);
+                if (!decoded_rows && packed.retry_float && !g_cancelled.load()) {
+                    std::printf("[r5-packed] fallback to exact float spill: %s\n",why.c_str());
+                    spill.drop();ffc_image_free(&image);image={};why.clear();
+                    decoded_rows=decode_scene(nullptr);
+                }
+                if (!decoded_rows || spill.rows_held != int(image.height) || std::fflush(spill.file) != 0) {
+                    std::printf("JPEG row decode failed: %s\n", why.empty() ? std::strerror(errno) : why.c_str());
+                    return g_cancelled.load() ? 3 : 1;
+                }
+                std::printf("[jpeg-rows] decoded original %ux%u\n", image.width, image.height);
+                status = 0;
+            } else if (is_jpeg && over_budget
                     && thumbnail_scene(photo.c_str(), jw, jh, max_edge, budget_px, image)) {
                 used_thumbnail = true;
                 status = 0;
@@ -2192,72 +3030,73 @@ static int run(int argc, char **argv) {
     // going through the reduced-scale decode (see above) that meant paying 0.8 s of decode for
     // every one of the forty-seven shelf cards. Sixteen megapixels holds a 12.6 MP JPEG (200 MB
     // of float RGBA) once, which is what the engine's own host keeps for the same file.
-    if (!use_input && !scene_from_cache) {
+    if (!use_input && !scene_from_cache && !served_reduction && !decoded_rows) {
         const size_t px = size_t(image.width) * size_t(image.height);
+        // A different photograph is the only thing that invalidates a reduction: the
+        // same file is the same pixels, whatever tier asked the question. It used to be
+        // keyed on `working_edge`, which cleared them every time the canvas and the
+        // shelf disagreed about the edge -- the exact sizes a reduction cache is for.
+        if (px > 0 && px <= 16000000 && (g_scene.path != photo || g_scene.mtime != scene_mtime))
+            g_scene.reduced.clear();
         if (px > 0 && px <= 16000000) {
-            if (g_scene.key != scene_key) {
-                // A different frame: its reductions are about pixels that no longer
-                // exist. The decoded frame is simply overwritten below.
-                g_scene.reduced.clear();
-            }
-            g_scene.key = scene_key;
+            g_scene.key = used_thumbnail ? std::string() : scene_key;
             g_scene.path = photo;
             g_scene.mtime = scene_mtime;
             g_scene.edge_free = !image.is_raw && !used_thumbnail;
             g_scene.width = image.width;
             g_scene.height = image.height;
+            g_scene.source_width = image.capture.stored_width > 0
+                    ? image.capture.stored_width : image.width;
+            g_scene.source_height = image.capture.stored_height > 0
+                    ? image.capture.stored_height : image.height;
             g_scene.is_raw = image.is_raw;
             g_scene.headroom = image.content_headroom;
+            g_scene.reduced_only = false;
             g_scene.rgba.assign(image.rgba, image.rgba + px * 4);
+            g_scene.exif = source_exif;
+            g_scene.sensor_short_mm = source_sensor_mm;
+        } else if (px > 0) {
+            // **Too big to hold whole, so hold every reduction of it.** These are the
+            // fields a reduction cannot be recomputed without: the file's own size (the
+            // target is derived from it), the Exif the export writes back and the
+            // photograph's gauge. `key` stays empty so a stale whole-frame match is
+            // impossible.
+            if (g_scene.path != photo || g_scene.mtime != scene_mtime) g_scene.reduced.clear();
+            g_scene.key.clear();
+            g_scene.path = photo;
+            g_scene.mtime = scene_mtime;
+            g_scene.edge_free = !image.is_raw && !used_thumbnail;
+            g_scene.width = image.width;
+            g_scene.height = image.height;
+            g_scene.source_width = image.capture.stored_width > 0
+                    ? image.capture.stored_width : image.width;
+            g_scene.source_height = image.capture.stored_height > 0
+                    ? image.capture.stored_height : image.height;
+            g_scene.is_raw = image.is_raw;
+            g_scene.headroom = image.content_headroom;
+            g_scene.reduced_only = true;
+            g_scene.rgba.clear();
             g_scene.exif = source_exif;
             g_scene.sensor_short_mm = source_sensor_mm;
         }
     }
     fh_mark("profile");
     const float *decoded = scene_from_cache ? g_scene.rgba.data() : image.rgba;
+    // ffc_image_free clears dimensions too. The grain pitch still belongs to
+    // the uncropped photograph, regardless of where geometry's rows live.
+    const uint32_t decoded_w = image.width, decoded_h = image.height;
 
-    // The reductions, by size. Four entries cover every size the app renders
-    // (420 drag, 900 settle, 2048 canvas, 320 card) and stay under 64 MB at a
-    // 2240x2068 canvas.
-    const auto take_reduced = [](uint32_t w, uint32_t h, std::vector<float> &out) -> bool {
-        for (SceneCache::Reduced &entry : g_scene.reduced) {
-            if (entry.width != w || entry.height != h || entry.rgba.empty()) continue;
-            out = entry.rgba;
-            entry.used = ++g_scene.reduced_clock;
-            return true;
-        }
-        return false;
-    };
-    const auto save_reduced = [](uint32_t w, uint32_t h, const std::vector<float> &v) {
-        // A cap, because this vector outlives the render: a caller that asked for a
-        // size this chain never asks for would otherwise park hundreds of megabytes.
-        if (v.empty() || v.size() * sizeof(float) > (96ull << 20)) return;
-        for (SceneCache::Reduced &entry : g_scene.reduced) {
-            if (entry.width == w && entry.height == h) {
-                entry.rgba = v;
-                entry.used = ++g_scene.reduced_clock;
-                return;
-            }
-        }
-        SceneCache::Reduced entry;
-        entry.width = w;
-        entry.height = h;
-        entry.rgba = v;
-        entry.used = ++g_scene.reduced_clock;
-        g_scene.reduced.push_back(std::move(entry));
-        constexpr std::size_t kKeep = 4;
-        while (g_scene.reduced.size() > kKeep) {
-            std::size_t oldest = 0;
-            for (std::size_t i = 1; i < g_scene.reduced.size(); ++i)
-                if (g_scene.reduced[i].used < g_scene.reduced[oldest].used) oldest = i;
-            g_scene.reduced.erase(g_scene.reduced.begin() + std::ptrdiff_t(oldest));
-        }
-    };
+    // The frame's own size is only settled inside the branches below, so the
+    // banded pipeline's own state is declared out here: every later stage asks
+    // `streaming`, and the spill outlives this block by design.
+    int scene_w = 0, scene_h = 0;
+    size_t scene_px = 0;
+    bool streaming = false;
+    bool image_freed = false;
 
-    // The scene at the size the render asks for, reduced exactly as the engine reduces it.
-    int target_width = 0, target_height = 0;
-    std::vector<float> source_rgba;
-    if (g_geometry.active) {
+    if (served_reduction) {
+        // Already the target and already in `source_rgba`: nothing to reduce.
+    } else if (g_geometry.active) {
         // **The frame's shape comes first, then the preview edge.** The engine
         // crops and turns at full resolution and reduces afterwards; doing both
         // in one pass here lands on the same picture for less memory.
@@ -2275,8 +3114,43 @@ static int run(int argc, char **argv) {
         const uint32_t map_h = std::max(1u, uint32_t(std::lround(double(crop_h) * scale)));
         float c[8];
         geometry_consts(g_geometry, image.width, image.height, map_w, map_h, out_w, out_h, c);
-        geometry_resample(decoded, image.width, image.height, out_w, out_h, c,
-                          uint32_t(g_geometry.turns), uint32_t(g_geometry.flips), source_rgba);
+        if (decoded_rows) {
+            SceneSpill turned;
+            if (!turned.create(table_cache_dir, "geometry", int(out_w), int(out_h))) {
+                std::printf("could not create geometry scratch: %s\n", std::strerror(errno));
+                return 1;
+            }
+            void* map = spill.read_map();
+            if (map == MAP_FAILED) {
+                std::printf("could not map scene for geometry: %s\n", std::strerror(errno));
+                return 1;
+            }
+            struct Unmap {
+                size_t bytes; void* p;
+                ~Unmap() { ::munmap(p, bytes); }
+            } view{size_t(image.width) * image.height * 16, map};
+            std::vector<float> band(size_t(out_w) * 64 * 4);
+            for (uint32_t y = 0; y < out_h; y += 64) {
+                if (g_cancelled.load()) return 3;
+                const uint32_t rows = std::min(64u, out_h - y);
+                geometry_resample_rows(static_cast<const float*>(map), image.width, image.height,
+                                       out_w, out_h, c, uint32_t(g_geometry.turns), uint32_t(g_geometry.flips),
+                                       &g_geometry, y, rows, band.data());
+                if (!turned.write(band.data(), int(y), int(rows))) {
+                    std::printf("could not write geometry scratch: %s\n", std::strerror(errno));
+                    return 1;
+                }
+            }
+            if (std::fflush(turned.file) != 0) {
+                std::printf("could not flush geometry scratch: %s\n", std::strerror(errno));
+                return 1;
+            }
+            spill.take(turned);
+        } else {
+            geometry_resample(decoded, image.width, image.height, out_w, out_h, c,
+                              uint32_t(g_geometry.turns), uint32_t(g_geometry.flips),
+                              &g_geometry, source_rgba);
+        }
         target_width = int(out_w);
         target_height = int(out_h);
         std::printf("geometry %.4f,%.4f %.4fx%.4f rot %.2f turns %d flips %d"
@@ -2325,23 +3199,92 @@ static int run(int argc, char **argv) {
             }
         }
     }
+    // --- the photograph's own size, and the card ------------------------------
+    //
+    // Everything that reads the scene -- the meter, the rebate's composite, the
+    // develop's own input -- works in *these* coordinates; the canvas below is a
+    // bigger frame built out of them. Above a few megapixels the frame is written
+    // to the card and read back a band at a time: 16 B a pixel of scene plus the
+    // develop's own planes is what makes a hundred-megapixel strip unaffordable,
+    // and both readers only ever want a window of rows. `FH_STREAM=0` forces the
+    // whole-frame path (the A/B), `FH_STREAM=1` the banded one at any size.
+    scene_w = target_width;
+    scene_h = target_height;
+    scene_px = size_t(scene_w) * size_t(scene_h);
+    const char *stream_env = std::getenv("FH_STREAM");
+    const int stream_force = stream_env ? std::atoi(stream_env) : -1;
+    bool want_stream = stream_force == 1;
+    if (stream_force != 0 && stream_force != 1) want_stream = scene_px >= 8'000'000u;
+    if (use_input || !scene_path.empty() || !compare_prefix.empty()) want_stream = false;
+    if (std::getenv("FH_STREAM_LOG"))
+        std::printf("[stream] force=%d px=%zu dir=%s in=%d scene=%d cmp=%d\n",
+                    stream_force, scene_px, table_cache_dir.c_str(), int(use_input),
+                    int(!scene_path.empty()), int(!compare_prefix.empty()));
+    if (want_stream && !spill.valid()) spill.create(table_cache_dir, "scene", scene_w, scene_h);
+
     if (target_width != int(image.width) || target_height != int(image.height)) {
         // First render included: the frame is the same pixels whether or not it
         // came out of the decoder this time, and the second render of a size is
         // what a slider release is.
         if (!take_reduced(uint32_t(target_width), uint32_t(target_height), source_rgba)) {
-            source_rgba.assign(decoded, decoded + size_t(image.width) * size_t(image.height) * 4);
-            source_rgba = reduce_rgba(source_rgba, int(image.width), int(image.height),
-                                      target_width, target_height);
-            if (!use_input) save_reduced(uint32_t(target_width), uint32_t(target_height),
-                                         source_rgba);
-            std::printf("resampled %ux%u -> %dx%d\n", image.width, image.height,
-                        target_width, target_height);
+            bool on_card = false;
+            if (spill.valid()) {
+                // **Reduced straight onto the card.** The separable pass used to
+                // hold the whole horizontal intermediate beside the decoded frame
+                // and then copy the result again; a band of output rows only reads
+                // the source rows its own taps cover, so the intermediate is a
+                // band too. Same taps, same order, same bytes.
+                on_card = reduce_into_spill(decoded, int(image.width), int(image.height),
+                                            target_width, target_height, spill);
+                if (!on_card) spill.drop();
+            }
+            if (!on_card) {
+                source_rgba.assign(decoded, decoded + size_t(image.width) * size_t(image.height) * 4);
+                source_rgba = reduce_rgba(source_rgba, int(image.width), int(image.height),
+                                          target_width, target_height);
+                if (!use_input) save_reduced(uint32_t(target_width), uint32_t(target_height),
+                                             source_rgba);
+            }
+            std::printf("resampled %ux%u -> %dx%d%s\n", image.width, image.height,
+                        target_width, target_height, on_card ? " (onto the card)" : "");
         }
-    }
     }
 
     fh_mark("resample");
+    // Whatever the path above left in memory, the banded render wants it on the
+    // card -- unless the reduction already put it there.
+    if (spill.valid() && spill.rows_held < scene_h) {
+        const float *whole = source_rgba.empty() ? decoded : source_rgba.data();
+        bool ok = whole != nullptr;
+        const int kSpillBand = 256;
+        prog_begin(0, (scene_h + kSpillBand - 1) / kSpillBand);
+        for (int y = 0; ok && y < scene_h; y += kSpillBand) {
+            const int rows = std::min(kSpillBand, scene_h - y);
+            ok = spill.write(whole + size_t(y) * size_t(scene_w) * 4, y, rows);
+            if (ok) prog_step();
+        }
+        if (!ok) {
+            if (std::getenv("FH_STREAM_LOG")) std::printf("[stream] the scene would not spill\n");
+            spill.drop();
+        }
+    }
+    }
+    if (decoded_rows && g_geometry.active) {
+        scene_w = target_width;
+        scene_h = target_height;
+        scene_px = size_t(scene_w) * scene_h;
+    }
+    streaming = spill.valid();
+    if (streaming) {
+        std::vector<float>().swap(source_rgba);
+        if (!scene_from_cache) {
+            ffc_image_free(&image);
+            image_freed = true;
+        }
+        std::printf("scene %dx%d (%.1f MP) on the card\n", scene_w, scene_h,
+                    double(scene_px) / 1e6);
+    }
+
     // --- the film outside the frame ------------------------------------------
     //
     // **The canvas is the frame from here on.** The first engine builds the
@@ -2356,6 +3299,10 @@ static int run(int argc, char **argv) {
     // is the gate's shadow rather than a cut, the fog and the leaks are exposure
     // that develops, and the date and the edge print develop as density.
     std::vector<float> rebate_canvas, rebate_P;
+    // The imprint's coverage, when the canvas itself is built a band at a time:
+    // the masks are rasters, not pictures, so they are computed once here and
+    // added to each band as the develop walks down.
+    std::vector<rebate::Mask> rebate_masks;
     // Two coverage planes and the imprint's own, for the print-domain pass: the
     // gate's (0 in the rebate), the film's (0 in a perforation) and where a mark
     // was drawn. 8 bits each, canvas-sized -- 2.4 MB at 940x869.
@@ -2365,18 +3312,34 @@ static int run(int argc, char **argv) {
     // engine meters the frame before it lays it on film, and a rebate whose
     // clear margins were averaged into the exposure would print ~3 % dark.
     int rebate_frame_w = 0, rebate_frame_h = 0;
-    if (g_rebate && !pf_draws_film() && target_width > 0 && target_height > 0) {
+    // **The date is not a rebate mark.** A frame with no strip still has a
+    // date back: `rdate` with no `rebate:1` draws the imprint on the bare
+    // frame, through the same in-frame branch the first engine's `date_only`
+    // path uses. A print frame (film kind) is composited later, so it does not
+    // conflict with it.
+    // **`pf:film` sets `g_rebate` even on a gauge the print frame draws itself**
+    // (Super 35, 16 mm, Super 8, 4 x 5, Instax), where the rebate path is then
+    // skipped. Keying "is there a strip?" on `g_rebate` made the date vanish on
+    // exactly those gauges; the strip is `g_rebate && !pf_draws_film()`.
+    const bool strip_canvas = g_rebate && !pf_draws_film();
+    const bool date_only = !g_rebate_date.empty() && !strip_canvas;
+    if (std::getenv("FOTU_DATE_TRACE"))
+        std::printf("date-trace: rebate=%d date='%s' place=%s pf_film=%d strip=%d date_only=%d tw=%d th=%d\n",
+                    g_rebate, g_rebate_date.c_str(), g_rebate_place.c_str(), int(pf_draws_film()),
+                    int(strip_canvas), int(date_only), target_width, target_height);
+    if ((strip_canvas || date_only) && target_width > 0 && target_height > 0) {
         if (!input_prefix.empty()) {
             std::printf("rebate: --input is the frame, not the canvas; refusing\n");
             return 2;
         }
         rebate::Ctx ctx;
+        ctx.disk_scene = decoded_rows;
         // The engine's edge print is keyed on the catalogue's own id
         // (`fujifilm_c200`), so a fotufilm id has to be folded back into one
         // that carries its maker: the DX code, the number style and the marker
         // glyphs all come from that lookup.
         ctx.stock = rebate_stock_name(stock_id);
-        ctx.os.active = true;
+        ctx.os.active = strip_canvas;
         ctx.os.format = g_rebate_gate;
         ctx.os.fog = g_rebate_fog;
         ctx.os.leaks = g_rebate_leaks;
@@ -2392,6 +3355,7 @@ static int run(int argc, char **argv) {
         ctx.di.size = g_rebate_size;
         ctx.di.inset_x = g_rebate_inset_x;
         ctx.di.inset_y = g_rebate_inset_y;
+        ctx.di.exposure_ev = g_rebate_date_ev;
         ctx.os.f_number = g_rebate_fnum;
         ctx.os.carrier = g_rebate_carrier;
         ctx.os.holes = g_rebate_holes;
@@ -2403,9 +3367,29 @@ static int run(int argc, char **argv) {
         ctx.frame_h_mm = float(double(target_height) * ctx.px_um / 1000.0);
         rebate::OverscanLayout L;
         std::string err;
-        if (!rebate::layout(ctx, uint32_t(target_width), uint32_t(target_height), L, err)) {
-            std::printf("rebate: %s\n", err.c_str());
-            return 2;
+        if (strip_canvas) {
+            if (!rebate::layout(ctx, uint32_t(target_width), uint32_t(target_height), L, err)) {
+                std::printf("rebate: %s\n", err.c_str());
+                return 2;
+            }
+        } else {
+            // **Identity layout: the canvas is the frame.** There is no film
+            // outside it, so `imprint_groups` takes the in-frame branch (the
+            // one it already has for `!L.valid`) and the date lands at its
+            // corner. Everything downstream -- canvas pass, masks, develop --
+            // runs unchanged; the canvas just happens to be the same size.
+            L.format = g_rebate_gate;
+            L.px = ctx.px_um / 1000.0;
+            L.frame_w = uint32_t(target_width);
+            L.frame_h = uint32_t(target_height);
+            L.canvas_w = uint32_t(target_width);
+            L.canvas_h = uint32_t(target_height);
+            L.A[0] = 1.0; L.A[1] = 0.0; L.A[2] = 0.0; L.A[3] = 1.0;
+            L.cu = L.cv = L.cs = L.ct = 0.0;
+            L.gate_s0 = L.gate_t0 = 0.0;
+            L.gate_along = ctx.frame_w_mm;
+            L.gate_across = ctx.frame_h_mm;
+            L.film_w = ctx.frame_h_mm;
         }
         std::vector<float> P;
         rebate::params_block(ctx, L, P);
@@ -2453,6 +3437,10 @@ static int run(int argc, char **argv) {
         mix_num(ctx.di.size);
         mix_num(ctx.di.inset_x);
         mix_num(ctx.di.inset_y);
+        // **The lamp's exposure is part of the picture.** The strip cache is a
+        // function of everything `masks()` reads, and a brightness slider that
+        // changed nothing until the cache expired would read as dead.
+        mix_num(ctx.di.exposure_ev);
         mix_num(ctx.px_um);
         mix_num(ctx.frame_w_mm);
         mix_num(ctx.frame_h_mm);
@@ -2461,9 +3449,22 @@ static int run(int argc, char **argv) {
         mix_num(g_geometry.w);
         mix_num(g_geometry.h);
         mix_num(g_geometry.rotation);
+        // The lens too: a slider move changes the frame the strip is built
+        // around without touching the file or the parameter block.
+        mix_num(g_geometry.c1);
+        mix_num(g_geometry.k1);
+        mix_num(g_geometry.c3);
+        mix_num(g_geometry.k2);
+        mix_num(g_geometry.k3);
+        mix_num(g_geometry.t0);
+        mix_num(g_geometry.t1);
+        mix_num(g_geometry.cx);
+        mix_num(g_geometry.cy);
+        mix_num(g_geometry.gain);
         const int geo_bits = (g_geometry.active ? 1 : 0) | (g_geometry.turns << 1)
-                           | (g_geometry.flips << 4);
+                           | (g_geometry.flips << 4) | (g_geometry.lens_active() ? 1 << 6 : 0);
         mix_strip(&geo_bits, sizeof geo_bits);
+        rebate_strip_key = strip_key;   // every mix above is in it now
         const std::uint64_t strip_bytes =
             std::uint64_t(L.canvas_w) * std::uint64_t(L.canvas_h);
         // Twelve bytes of canvas and three of coverage a pixel: 96 MB is a
@@ -2471,6 +3472,26 @@ static int run(int argc, char **argv) {
         const bool keep_strip = strip_bytes * 15ull <= (96ull << 20);
         int canvas_w = target_width, canvas_h = target_height;
         Strip *kept = keep_strip ? strip_find(strip_key) : nullptr;
+        // A banded canvas cannot be kept: there is never a whole one to keep.
+        if (kept == nullptr && streaming
+                && size_t(L.canvas_w) * size_t(L.canvas_h) >= 4'000'000u) {
+            // **Built where it is developed.** The composite is a function of the
+            // frame, the canvas size and `P`; each develop band asks for its own
+            // rows (plus the apron the kernels reach through) and nothing holds
+            // the whole strip. 12 B a pixel of canvas was 1.4 GB at 114 MP, and
+            // the develop only ever reads one window of it.
+            canvas_w = int(L.canvas_w);
+            canvas_h = int(L.canvas_h);
+            rebate_masks = strip_canvas ? rebate::masks(ctx, L, err)
+                                         : rebate::masks_date_only(ctx, L, err);
+            fh_mark("rb-masks");
+            std::printf("rebate: %s %dx%d -> canvas %dx%d  masks %zu  ops %u  text %u  (banded)\n",
+                        L.format.c_str(), target_width, target_height, canvas_w, canvas_h,
+                        rebate_masks.size(), ctx.marks.ops, ctx.marks.text);
+            if (std::max(canvas_w, canvas_h) < 900 && ctx.marks.text > 0)
+                std::printf("rebate: the print is skipped below 900 px (canvas %d); raise the "
+                            "long edge\n", std::max(canvas_w, canvas_h));
+        } else
         if (kept != nullptr) {
             canvas_w = kept->width;
             canvas_h = kept->height;
@@ -2489,7 +3510,8 @@ static int run(int argc, char **argv) {
                 return 2;
             }
             fh_mark("rb-canvas");
-            const std::vector<rebate::Mask> ms = rebate::masks(ctx, L, err);
+            const std::vector<rebate::Mask> ms = strip_canvas ? rebate::masks(ctx, L, err)
+                                                               : rebate::masks_date_only(ctx, L, err);
             fh_mark("rb-masks");
             for (const rebate::Mask &m : ms) rebate::add_mask(m, canvas);
             // Where the edge print or the date was drawn, so the print-domain pass
@@ -2641,11 +3663,11 @@ static int run(int argc, char **argv) {
     // this output size -- and the cover zoom is not compensated either, for the
     // same reason: the engine does not compensate it.
     if (g_geometry.active && target_width > 0 && target_height > 0
-        && image.width > 0 && image.height > 0) {
+        && decoded_w > 0 && decoded_h > 0) {
         const double long_out = double(std::max(target_width, target_height));
         const double short_uncropped = long_out
-            * double(std::min(image.width, image.height))
-            / double(std::max(image.width, image.height));
+            * double(std::min(decoded_w, decoded_h))
+            / double(std::max(decoded_w, decoded_h));
         if (short_uncropped > 1.0)
             frame_short_side_mm *= float(double(std::min(target_width, target_height)) / short_uncropped);
     }
@@ -2766,7 +3788,9 @@ static int run(int argc, char **argv) {
             std::printf("wrote %s  %dx%d  scene\n", scene_path.c_str(), width, height);
         }
     }
-    const float *scene = source_rgba.empty() ? decoded : source_rgba.data();
+    // With the frame on the card there is no whole scene in the heap to point at.
+    const float *scene = streaming ? nullptr
+                                   : (source_rgba.empty() ? decoded : source_rgba.data());
     // **Two scenes, on purpose.** `red/green/blue` is the photograph -- what the
     // meter reads and what the tone grid is solved on, exactly as before the
     // rebate existed. `canvas_*` is the same photograph on a strip of film,
@@ -2775,18 +3799,23 @@ static int run(int argc, char **argv) {
     const int meter_w = rebate_frame_w > 0 ? rebate_frame_w : width;
     const int meter_h = rebate_frame_h > 0 ? rebate_frame_h : height;
     const size_t meter_px = size_t(meter_w) * size_t(meter_h);
-    std::vector<float> red(meter_px), green(meter_px), blue(meter_px);
-    // Element-wise: 36 ms of strided reads on a 2240x2068 canvas, and the meter is
-    // the only reader, so a row split changes nothing it can see.
-    parallel_rows(meter_h, [&](int y) {
-        const size_t row = size_t(y) * size_t(meter_w);
-        const float *src = scene + row * 4;
-        for (int x = 0; x < meter_w; ++x) {
-            red[row + size_t(x)] = src[size_t(x) * 4 + 0];
-            green[row + size_t(x)] = src[size_t(x) * 4 + 1];
-            blue[row + size_t(x)] = src[size_t(x) * 4 + 2];
-        }
-    });
+    std::vector<float> red, green, blue;
+    if (!streaming) {
+        red.assign(meter_px, 0.0f);
+        green.assign(meter_px, 0.0f);
+        blue.assign(meter_px, 0.0f);
+        // Element-wise: 36 ms of strided reads on a 2240x2068 canvas, and the meter is
+        // the only reader, so a row split changes nothing it can see.
+        parallel_rows(meter_h, [&](int y) {
+            const size_t row = size_t(y) * size_t(meter_w);
+            const float *src = scene + row * 4;
+            for (int x = 0; x < meter_w; ++x) {
+                red[row + size_t(x)] = src[size_t(x) * 4 + 0];
+                green[row + size_t(x)] = src[size_t(x) * 4 + 1];
+                blue[row + size_t(x)] = src[size_t(x) * 4 + 2];
+            }
+        });
+    }
     std::vector<float> canvas_r, canvas_g, canvas_b;
     if (!rebate_canvas.empty()) {
         if (rebate_canvas.size() != frame * 3) {
@@ -2806,11 +3835,24 @@ static int run(int argc, char **argv) {
                 canvas_b[row + size_t(x)] = src[size_t(x) * 3 + 2];
             }
         });
+        // **The interleaved canvas dies the moment it is de-interleaved.** The
+        // kernels take the three planes below; nothing reads `rebate_canvas`
+        // again (the strip cache keeps its own copy), and at a 114 MP canvas it
+        // is 1.37 GB that was resident through the whole develop beside the
+        // planes it had just been copied into. That doubling is what pushed a
+        // 100 MP export into the phone's low-memory killer and took the
+        // launcher with it (SL-261127-1397).
+        std::vector<float>().swap(rebate_canvas);
     }
     const float *dev_r = canvas_r.empty() ? red.data() : canvas_r.data();
     const float *dev_g = canvas_g.empty() ? green.data() : canvas_g.data();
     const float *dev_b = canvas_b.empty() ? blue.data() : canvas_b.data();
-    if (!scene_from_cache) ffc_image_free(&image);
+    // **With a canvas the reduced RGBA has no reader left.** `red/green/blue`
+    // (12 B/px of the frame) is what the meter reads; `source_rgba` (16 B/px)
+    // was only ever the input to `canvas_pass`, which has already run. Keeping
+    // it resident costs 1.2 GB at 75 MP for the whole develop.
+    if (!canvas_r.empty()) std::vector<float>().swap(source_rgba);
+    if (!image_freed && !scene_from_cache) ffc_image_free(&image);
 
     // The scene planes can also come straight from a dump, which is how a table change gets
     // measured without the decoder standing between the two runs.
@@ -2822,7 +3864,104 @@ static int run(int argc, char **argv) {
         std::printf("scene planes from %s\n", input_prefix.c_str());
     }
 
+    // --- the meter, a band at a time -----------------------------------------
+    //
+    // `Measurement` sums each cell in its own order, and a band handed the rows
+    // from the top down adds every cell's terms in exactly that order -- so
+    // `add_band` produces the same doubles `add` would have, which is what lets
+    // the scene live on the card without moving the picture by a bit.
+    std::vector<float> meter_rgba, meter_r, meter_g, meter_b;
+    // **The scene, one band at a time, for anything that wants to look at it.**
+    // A frame that fits in memory is one band; a spilled one is read back in 512
+    // rows, which is what keeps a 200 MP scene off the heap. Every reader below
+    // walks the pixels through *this*, so a meter and a mode delta cannot end up
+    // looking at different frames.
+    const auto with_scene = [&](const auto &sink) -> bool {
+        if (!streaming) {
+            return sink(red.data(), green.data(), blue.data(), meter_w, meter_h, 0, meter_h);
+        }
+        if (meter_w != scene_w || meter_h != scene_h) {
+            std::printf("meter: the frame is %dx%d but the scene on the card is %dx%d\n",
+                        meter_w, meter_h, scene_w, scene_h);
+            return false;
+        }
+        const int kMeterBand = 512;
+        for (int y = 0; y < meter_h; y += kMeterBand) {
+            const int rows = std::min(kMeterBand, meter_h - y);
+            meter_rgba.resize(size_t(rows) * size_t(meter_w) * 4);
+            if (!spill.read(y, rows, meter_rgba.data())) {
+                std::printf("meter: the scene window %d..%d would not read back\n", y, y + rows);
+                return false;
+            }
+            meter_r.resize(size_t(rows) * size_t(meter_w));
+            meter_g.resize(size_t(rows) * size_t(meter_w));
+            meter_b.resize(size_t(rows) * size_t(meter_w));
+            parallel_rows(rows, [&](int r) {
+                const float *src = meter_rgba.data() + size_t(r) * size_t(meter_w) * 4;
+                const size_t at = size_t(r) * size_t(meter_w);
+                for (int x = 0; x < meter_w; ++x) {
+                    meter_r[at + size_t(x)] = src[size_t(x) * 4 + 0];
+                    meter_g[at + size_t(x)] = src[size_t(x) * 4 + 1];
+                    meter_b[at + size_t(x)] = src[size_t(x) * 4 + 2];
+                }
+            });
+            if (!sink(meter_r.data(), meter_g.data(), meter_b.data(), meter_w, meter_h, y, rows)) {
+                std::fprintf(stderr, "meter: invalid RGB window %d..%d of %dx%d\n",
+                             y, y + rows, meter_w, meter_h);
+                return false;
+            }
+        }
+        return true;
+    };
+    // **One code path for both shapes.** A whole frame is `add_band` with every
+    // row in it, which sums each cell's terms in exactly the order `add` did --
+    // the same doubles, and that is checked against the previous build on a real
+    // frame rather than assumed.
+    const auto meter_scene = [&](tone::Measurement &m, bool parallel) {
+        return with_scene([&](const float *r, const float *g, const float *b,
+                              int w, int h, int top, int band) {
+            return m.add_band(r, g, b, w, h, top, band, parallel);
+        });
+    };
+
     fh_mark("planes");
+    // --- 3d. the borrowed meter ------------------------------------------------
+    //
+    // **An offset from this engine's own key, in stops of light on the negative.**
+    // The eight statistics are the first engine's (`Pipeline::exposure_evs_from`),
+    // measured here on the same scene in the same units -- fotu's meter already
+    // accumulates `log2(luminance / 0.18)`, which is spk's `K`. What a mode moves
+    // is fotu's own placement, by exactly the difference between the statistic the
+    // user picked and the one Auto Levels reads, so nothing baked is rewritten and
+    // "fotu's own meter" stays bit-identical.
+    //
+    // Empty `g_meter_mode` -- every caller that does not ask -- measures nothing
+    // and changes nothing: the pass below costs one look at the scene, and it is
+    // only paid by a frame the user asked to meter a second way.
+    float ev_eff = ev;
+    if (!g_meter_mode.empty()) {
+        const float balance[3] = {wb[0], wb[1], wb[2]};
+        tone::MeterStats stats;
+        stats.init(meter_w, meter_h, balance);
+        const bool sampled = with_scene(
+            [&](const float *r, const float *g, const float *b, int w, int h, int top, int rows) {
+                return stats.add_band(r, g, b, w, h, top, rows);
+            });
+        if (sampled && stats.finish()) {
+            const float delta = tone::meter_delta(stats, g_meter_mode.c_str());
+            ev_eff = ev + delta;
+            std::printf("meter-mode %s: own %+.3f key %+.3f delta %+.3f -> ev %+.3f"
+                        " (bal %+.2f ct %+.2f cw %+.2f av %+.2f md %+.2f hw %+.2f"
+                        " ph %+.2f ps %+.2f)\n",
+                        g_meter_mode.c_str(), stats.own, stats.key_of(g_meter_mode.c_str()), delta,
+                        ev_eff, stats.balanced, stats.centre_key, stats.centre_weighted,
+                        stats.average, stats.median, stats.highlight_weighted,
+                        stats.protect_highlights, stats.protect_shadows);
+        } else {
+            std::printf("meter-mode %s: the scene would not measure\n", g_meter_mode.c_str());
+        }
+    }
+
     // --- 4. the spectral tables ---------------------------------------------
     constexpr int32_t kLutDimension = 33;
     constexpr size_t kLutCount = size_t(kLutDimension) * kLutDimension * kLutDimension * 4;
@@ -3062,7 +4201,7 @@ static int run(int argc, char **argv) {
                 cineon_log::build(paper, table_error);
             } else {
                 tables::build_paper(sheet, true, paper, table_error, override_light,
-                                    stock.monochrome);
+                                    stock.monochrome, !stock.monochrome && !stock.reversal);
             }
         }
         std::printf("tables built: %zu + %zu + %zu floats\n",
@@ -3128,7 +4267,7 @@ static int run(int argc, char **argv) {
         const float balance[3] = {1.0f, 1.0f, 1.0f};
         tone::Measurement &now_meter = frame_meter;
         now_meter.init(meter_w, meter_h, balance, 1.0f, true);
-        now_meter.add(red.data(), green.data(), blue.data(), meter_w, meter_h, true);
+        if (!meter_scene(now_meter, true)) return 2;
         const tone::Metered new_levels = tone::meter(now_meter, stock, 0.0f);
         if (old_levels.valid && new_levels.valid) {
             // **Absolute, not a delta.** The metered midpoints were applied as
@@ -3189,11 +4328,11 @@ static int run(int argc, char **argv) {
         tone::Measurement meter;
         meter.init(meter_w, meter_h, balance, 1.0f, true);
         meter.global_read = (g_local_tone == 0);
-        meter.add(red.data(), green.data(), blue.data(), meter_w, meter_h, true);
+        if (!meter_scene(meter, true)) return 2;
         std::vector<float> stops = meter.region_stops();
         tone::SceneStops scene{0.0f, 0.0f, 0.0f};
         if (tone::scene_stops(stops, scene)) {
-            const tone::Metered metered = tone::meter(meter, stock, ev);
+            const tone::Metered metered = tone::meter(meter, stock, ev_eff);
             // The two tone controls are this frame's own on every medium that times a print.
             // A skeleton baked from another photograph carries that frame's lift -- 0.733 on
             // C200 where this scene wants 0.665, which is 2.4 levels of shadow -- and the
@@ -3202,23 +4341,35 @@ static int run(int argc, char **argv) {
                 config[size_t(453)] = -std::min(metered.highlight_hold, 1.0f);
                 config[size_t(454)] = std::min(metered.shadow_lift, 1.0f);
             }
-            const float white = tone::retime_highlight(scene, ev);
+            const float white = tone::retime_highlight(scene, ev_eff);
             if (tone::keys_tone(stock)) {
                 // A negative's levels are keyed on `white + boost`, and `boost` is
                 // `ev - white + 3`: the sum is the print's own white, three stops over grey,
                 // whatever the scene. So the re-time shift and the tone compression come out
                 // the same and the skeleton's stand -- only the gain follows this frame.
-                const float boost = tone::film_boost(stock, white, ev);
+                const float boost = tone::film_boost(stock, white, ev_eff);
                 config[size_t(FOTUFILM_CONFIG_EXPOSURE_GAIN)] = std::exp2(boost);
                 // The red and blue mid-points are the green one plus this scene's own cast, so
                 // they follow the frame the same way the gain does. Left baked they carry the
                 // bake's scene: 0.0036 apart on C200, which is a sixth of a level -- invisible,
                 // but it is also the only thing keeping the Digital Reference medium off 1:1.
                 if (metered.valid) {
-                    config[size_t(8695)] = config[size_t(FOTUFILM_CONFIG_PAPER_MIDPOINT)]
-                        + (metered.shift[0] - metered.shift[1]);
-                    config[size_t(8696)] = config[size_t(FOTUFILM_CONFIG_PAPER_MIDPOINT)]
-                        + (metered.shift[2] - metered.shift[1]);
+                    // **A delta from the bake's own meter, record by record.** That is
+                    // `applyMeteredLevels`: `configuration[offset] += levels.shift -
+                    // meterLevels.shift`, with `meterLevels` the bake's eight floats beside
+                    // the skeleton. Writing red and blue against the baked green (the old
+                    // form) left the whole frame timed by the bake's scene, and writing all
+                    // three absolutely threw away the bake table's own small offset from its
+                    // meter -- measured 13.7 and 15.5 levels dark on c200 at screen.
+                    // **Absolute, on all three records.** `meterLevels` starts from the bake's
+                    // own `levels`, and the baked config's slots are that same `levels`, so
+                    // `configuration[offset] += levels.shift - meterLevels.shift` is the metered
+                    // value outright. The bake's `meter.bin` beside a skeleton is a different
+                    // scene's (it reads -0.049 where the table sits at -0.056) and using it as
+                    // the baseline was worse, not better.
+                    config[size_t(8695)] = metered.shift[0];
+                    config[size_t(FOTUFILM_CONFIG_PAPER_MIDPOINT)] = metered.shift[1];
+                    config[size_t(8696)] = metered.shift[2];
                 }
                 std::printf("boost: scene median %+.4f bright %+.4f -> white %+.4f boost %+.4f (gain %.5f)\n",
                             scene.median, scene.bright, white, boost, std::exp2(boost));
@@ -3229,7 +4380,7 @@ static int run(int argc, char **argv) {
                 // **Written, not added.** For a transparency `levels.shift` is the mid-point
                 // outright -- there is no `meterLevels` baseline under it, the way a negative's
                 // levels cancel out -- so the skeleton's own value has to go.
-                const tone::Levels levels = tone::levels_for(stock, true, white, ev);
+                const tone::Levels levels = tone::levels_for(stock, true, white, ev_eff);
                 config[size_t(8695)] = levels.shift;
                 config[size_t(FOTUFILM_CONFIG_PAPER_MIDPOINT)] = levels.shift;
                 config[size_t(8696)] = levels.shift;
@@ -3239,7 +4390,7 @@ static int run(int argc, char **argv) {
                 // `levels.shift` outright, not an offset under a baked baseline. Measured through
                 // the engine on c200 it is the difference between a washed frame (G/R 0.75) and
                 // the engine's 128/81/58 (G/R 0.63).
-                const tone::Levels levels = tone::levels_for(stock, false, white, ev);
+                const tone::Levels levels = tone::levels_for(stock, false, white, ev_eff);
                 config[size_t(8695)] = levels.shift;
                 config[size_t(FOTUFILM_CONFIG_PAPER_MIDPOINT)] = levels.shift;
                 config[size_t(8696)] = levels.shift;
@@ -3381,7 +4532,7 @@ static int run(int argc, char **argv) {
         }
     }
     const float film_flare = flare_of(stock_id, resources_dir);
-    const bool touched = ev != 0.0f || have_tone || wb[0] != 1.0f || wb[1] != 1.0f
+    const bool touched = ev_eff != 0.0f || have_tone || wb[0] != 1.0f || wb[1] != 1.0f
             || wb[2] != 1.0f || warmth != 0.0f || tint != 0.0f || flare != 0.0f
             || grade_lift != 0.0f || grade_gain != 0.0f;
         if (touched) {
@@ -3410,7 +4561,7 @@ static int run(int argc, char **argv) {
                 const float g = std::max(-1.0f, std::min(1.0f, grade_gain));
                 for (int c = 473; c <= 475; ++c) config[size_t(c)] *= std::exp2(0.6f * g);
             }
-            if (ev != 0.0f) config[61] *= std::exp2(ev);
+            if (ev_eff != 0.0f) config[61] *= std::exp2(ev_eff);
             // Halide applies the printer's exposure before the paper response: it is a shift of
             // the print's mid-grey, not of the negative's. Measured against the engine: +1 EV is
             // exactly +log10(2) on all three midpoints.
@@ -3442,7 +4593,7 @@ static int run(int argc, char **argv) {
                     const float bal[3] = {wb[0], wb[1], wb[2]};
                     frame_meter.init(meter_w, meter_h, bal, config[61], true);
                     frame_meter.global_read = (g_local_tone == 0);
-                    frame_meter.add(red.data(), green.data(), blue.data(), meter_w, meter_h);
+                    if (!meter_scene(frame_meter, false)) return 2;
                     frame_meter_valid = true;
                 }
                 std::vector<float> ga, gb;
@@ -3614,19 +4765,543 @@ static int run(int argc, char **argv) {
 
     if (g_cancelled.load()) return 3;
     fh_mark("slots");
-    std::vector<float> got_r(frame), got_g(frame), got_b(frame);
+    // --- 7. the picture ------------------------------------------------------
+    //
+    // One row range at a time, whether the develop produced the whole frame or a
+    // band of it. The transfer, the view and the print-domain pass are all per
+    // pixel or per row, so a band of the finished frame is the same bytes as the
+    // same rows of the whole one -- and a hundred-megapixel strip is laid out in
+    // 300 MB of bytes instead of 3 GB of floats.
+    const bool disk_output = streaming && (decoded_rows || frame >= 60'000'000u);
+    fh_rows::OutputPlane<uint8_t> rgb;
+    if (!rgb.create(size_t(frame) * 3, disk_output, table_cache_dir)) {
+        const int err=errno;
+        std::printf("could not reserve RGB output scratch: %s\n",std::strerror(err));
+        return lrglow::scratch::spaceExhausted(err) ? kStorageFull : 1;
+    }
+    std::FILE *display_file = nullptr;
+    if (!display_path.empty()) {
+        display_file = std::fopen(display_path.c_str(), "wb");
+        if (display_file == nullptr) std::printf("could not write %s\n", display_path.c_str());
+    }
+    // The radius the detail pass reaches: `spatial_core`'s kernel is 25 taps, so
+    // twelve rows either way. A band keeps that many of its neighbours.
+    const int view_reach = (!g_view.neutral() && g_view.spatial) ? 12 : 0;
+    // The grading file is 16-bit linear and is asked for by name; a JPEG or a
+    // PPM never pays for it. It is the develop before any optical control.
+    const bool tiff_out = out_path.size() > 4
+        && (out_path.compare(out_path.size() - 4, 4, ".tif") == 0
+            || (out_path.size() >= 5 && out_path.compare(out_path.size() - 5, 5, ".tiff") == 0));
+    fh_rows::OutputPlane<float> tiff_linear;
+    if (tiff_out && !tiff_linear.create(size_t(frame) * 3, disk_output, table_cache_dir)) {
+        const int err=errno;
+        std::printf("could not reserve TIFF output scratch: %s\n",std::strerror(err));
+        return lrglow::scratch::spaceExhausted(err) ? kStorageFull : 1;
+    }
+    std::vector<float> emit_in, emit_out;
+    const auto emit = [&](const float *pr, const float *pg, const float *pb, int plane_top,
+                          int dev_y0, int dev_y1, int y0, int y1,
+                          const uint8_t *cov_gate, const uint8_t *cov_film,
+                          const uint8_t *cov_ink, int cov_top) {
+        const int dev_rows = dev_y1 - dev_y0;
+        const int rows = y1 - y0;
+        emit_in.resize(size_t(dev_rows) * size_t(width) * 3);
+        for (int r = 0; r < dev_rows; ++r) {
+            const size_t src = size_t(dev_y0 + r - plane_top) * size_t(width);
+            float *dst = emit_in.data() + size_t(r) * size_t(width) * 3;
+            for (int x = 0; x < width; ++x) {
+                dst[size_t(x) * 3 + 0] = pr[src + size_t(x)];
+                dst[size_t(x) * 3 + 1] = pg[src + size_t(x)];
+                dst[size_t(x) * 3 + 2] = pb[src + size_t(x)];
+            }
+        }
+        if (display_file != nullptr) {
+            const size_t from = size_t(y0 - dev_y0) * size_t(width) * 3;
+            std::fwrite(emit_in.data() + from, sizeof(float),
+                        size_t(rows) * size_t(width) * 3, display_file);
+        }
+        if (tiff_linear.size()) {
+            std::memcpy(tiff_linear.data() + size_t(y0) * size_t(width) * 3,
+                        emit_in.data() + size_t(y0 - dev_y0) * size_t(width) * 3,
+                        size_t(rows) * size_t(width) * 3 * sizeof(float));
+        }
+        // The view layer runs on what a display would show, which is what the JNI
+        // hands `apply_pixel`: encode, adjust, decode. Zero on every control is
+        // the untouched develop, byte for byte.
+        if (!g_view.neutral()) {
+            for (int r = 0; r < dev_rows; ++r) {
+                float *row = emit_in.data() + size_t(r) * size_t(width) * 3;
+                const int y = dev_y0 + r;
+                for (int x = 0; x < width; ++x) {
+                    double c[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const float v = row[size_t(x) * 3 + k];
+                        const double e = v <= 0.0031308f
+                            ? double(v) * 12.92
+                            : 1.055 * std::pow(double(v), 1.0 / 2.4) - 0.055;
+                        c[k] = e < 0.0 ? 0.0 : (e > 1.0 ? 1.0 : e);
+                    }
+                    spk_adjust::apply_pixel(c, x, y, int(width), int(height), g_view);
+                    for (int k = 0; k < 3; ++k) {
+                        const double e = c[k] < 0.0 ? 0.0 : (c[k] > 1.0 ? 1.0 : c[k]);
+                        if (g_view.spatial)
+                            row[size_t(x) * 3 + k] = float(e);   // encoded, for the blur
+                        else
+                            row[size_t(x) * 3 + k] =
+                                float(e <= 0.04045 ? e / 12.92
+                                                   : std::pow((e + 0.055) / 1.055, 2.4));
+                    }
+                }
+            }
+        }
+        const float *shown = emit_in.data() + size_t(y0 - dev_y0) * size_t(width) * 3;
+        if (!g_view.neutral() && g_view.spatial) {
+            emit_out.resize(size_t(rows) * size_t(width) * 3);
+            // Sharpen and texture reach twelve rows; the develop carried them.
+            spk_adjust::apply_float_spatial_rows(
+                emit_in.data(), emit_out.data(), dev_y0, dev_rows,
+                uint32_t(width), uint32_t(height), y0, y1, g_view);
+            // `apply_float_spatial` hands the kernel an encoded frame and decodes
+            // the answer; so does this, only over the rows being written.
+            for (size_t i = 0; i < emit_out.size(); ++i) {
+                const double e = emit_out[i];
+                emit_out[i] = float(e <= 0.04045 ? e / 12.92
+                                                 : std::pow((e + 0.055) / 1.055, 2.4));
+            }
+            shown = emit_out.data();
+        }
+        display_p3_into(shown, rows * width, rgb.data() + size_t(y0) * size_t(width) * 3);
+        fh_mark("tones");
+        fh_mark("display");
+        // Where there is no film the print shows the scan's light: the perforations,
+        // which this chain cannot see otherwise -- a hole and clear base both reach
+        // the kernel as "no exposure" and both print the same grey.
+        if (!rebate_P.empty())
+            rebate::print_after_rows(rebate_P, rgb.data(), width, height,
+                                     cov_gate, cov_film, cov_ink, cov_top, y0, y1);
+        // Film Border Positive is the same developed strip, scanned and inverted.
+        // The rebate and its lettering already sit in the print domain here, so what
+        // the inversion changes is the perforations: a hole is clear film, and a
+        // clear hole scans white but prints black ("black perforations").
+        if (g_pf_kind == "film-positive" && cov_film != nullptr) {
+            for (int r = 0; r < rows; ++r) {
+                const int y = y0 + r;
+                const size_t cbase = size_t(y - cov_top) * size_t(width);
+                uint8_t *p = rgb.data() + size_t(y) * size_t(width) * 3;
+                for (int x = 0; x < width; ++x) {
+                    if (cov_film[cbase + size_t(x)] != 0) continue;
+                    uint8_t *q = p + size_t(x) * 3;
+                    q[0] = uint8_t(q[0] < 24 ? q[0] : 24);
+                    q[1] = uint8_t(q[1] < 24 ? q[1] : 24);
+                    q[2] = uint8_t(q[2] < 24 ? q[2] : 24);
+                }
+            }
+        }
+    };
 
-    const int rc = fotufilm_halide_process_tile(
-        dev_r, dev_g, dev_b,
-        got_r.data(), got_g.data(), got_b.data(),
-        width, height, width, height,
-        0, 0, 0, 0, width, height,
-        config.data(), exposure.data(), film.data(), paper.data(),
-        kLutDimension, mask, seed);
+    // --- the develop, a band at a time ---------------------------------------
+    //
+    // Each band is built where it is read: the rebate's composite for the rows
+    // the kernels reach through (the apron), then the develop for the rows that
+    // will be written (plus the detail pass's own reach). Nothing holds the
+    // whole canvas, the whole frame or the whole develop at once.
+    const auto develop_bands = [&]() -> int {
+        CpuScratch scratch(fh_s60::option("FH_CPU_ARENA") != nullptr);
+        struct NoiseScope {
+            NoiseScope() { fh_r5_noise_begin(); }
+            ~NoiseScope() { fh_r5_noise_end(); }
+        } noise_scope;
+        // Every band re-develops `apron` rows on each side: a 1080-row band on a
+        // 3277-row frame spends 44 % of the develop on rows its neighbour develops
+        // again, and the grain -- the most expensive stage -- is paid twice for them.
+        // Take the largest band whose three window planes still fit the budget; the
+        // pixels are identical (the apron is what makes that true), only the repeated
+        // work goes away.
+        int band_rows = 0;
+        if (const char *v = std::getenv("FH_BAND_ROWS")) band_rows = std::atoi(v);
+        int apron = 180;
+        if (const char *v = std::getenv("FH_BAND_APRON")) apron = std::atoi(v);
+        if (apron < 0) apron = 0;
+        if (band_rows <= 0 && width > 0) {
+            const bool tile_grain = config[FOTUFILM_CONFIG_GRAIN_MODE] == 1.0f;
+            // **The tile model pays for its apron twice; the clump field does not.**
+            // A band re-develops `apron` rows on each side. The tile grain samples a
+            // summed-area table of the film's crystals, which costs several times what
+            // the clump field does per row, so a 1080-row band on a 3277-row frame
+            // spends 44 % of the develop on rows its neighbour repeats: 28.3 s against
+            // 18.1 s in one band (13.4 MP), and on 28 MP 48.0 s in five bands against
+            // 29.9 s in two of 2703. Past about 18 MP of window the allocator and the
+            // page cache eat the gain (two bands of 3605 rows took 72.2 s), so that is
+            // the cap. **Without the tile model the wider band is slower** -- the same
+            // 13.4 MP frame took 16.6 s in one band against 14.0 s in four of 1080 --
+            // because nothing expensive is being repeated, only the working set grows.
+            // Pixel-identical either way.
+            if (tile_grain) {
+                size_t fit = size_t(16'000'000) / size_t(width);
+                if (fit < 256) fit = 256;
+                if (fit > size_t(height)) fit = size_t(height);
+                band_rows = int(fit);
+            } else {
+                band_rows = std::min(1080, height);
+            }
+        }
+        if (band_rows <= 0 || band_rows > height) band_rows = height;
+        const bool have_canvas = !rebate_P.empty();
+        std::vector<float> dev_r, dev_g, dev_b, band_r, band_g, band_b, window, band_rgb;
+        const bool contiguous = fh_s60::option("FH_R4_DIRECT_PRINT") != nullptr;
+        std::vector<float> cached_records;
+        uint64_t cache_pixels=0;
+        int previous_top=0, previous_bot=0;
+        uint64_t overlapped=0, unpacked=0;
+        bool use_records=false;
+        if (contiguous && fh_s60::option("FH_R4_FUSE") && std::getenv("FH_R5_RECORD_CACHE") &&
+            !std::getenv("FH_GENERIC") && !std::getenv("FOTUFILM_BAKE_DIR") && spill.palette &&
+            !have_canvas && !g_geometry.active && width==scene_w && height==scene_h &&
+            mask==0x802062e && config[FOTUFILM_CONFIG_GRAIN_MODE]==0.f) {
+            const auto start=std::chrono::steady_clock::now();
+            const int n=int(spill.palette->count());
+            cached_records.resize(size_t(n)*4);
+            const int prep=fh_r5_prepare_records(spill.palette->data(),n,config.data(),exposure.data(),cached_records.data());
+            use_records=prep==0;
+            if (!use_records) std::vector<float>().swap(cached_records);
+            std::printf("[r5-records] mode=%s rc=%d entries=%d grid=%gx%g prep=%.6f s\n",
+                        use_records?"active":"fallback",prep,n,config[FOTUFILM_CONFIG_TONE_GRID_WIDTH],
+                        config[FOTUFILM_CONFIG_TONE_GRID_HEIGHT],std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+        }
+        const bool planar=!use_records && spill.palette && !have_canvas && width==scene_w && height==scene_h &&
+            fh_s60::option("FH_R5_PLANAR") && !std::getenv("FOTUFILM_BAKE_DIR");
+        const bool keep_input=planar && std::getenv("FH_R5_KEEP_APRON");
+        std::vector<uint8_t> cov_gate, cov_film, cov_ink;
+        prog_begin(1, (height + band_rows - 1) / band_rows);
+        for (int y0 = 0; y0 < height; y0 += band_rows) {
+            if (g_cancelled.load()) return 3;
+            prog_step();
+            const int y1 = std::min(height, y0 + band_rows);
+            const int iy0 = std::max(0, y0 - view_reach);
+            const int iy1 = std::min(height, y1 + view_reach);
+            const int top = std::max(0, iy0 - apron);
+            const int bot = std::min(height, iy1 + apron);
+            const int win_rows = bot - top;
+            const size_t win_px = size_t(win_rows) * size_t(width);
+            if (have_canvas) {
+                int sy0 = 0, sy1 = 0;
+                if (!rebate::canvas_rows_source(rebate_P, scene_w, scene_h, top, bot, &sy0, &sy1)) {
+                    std::printf("rebate: band %d..%d has no frame window\n", top, bot);
+                    return 2;
+                }
+                window.resize(size_t(sy1 - sy0) * size_t(scene_w) * 4);
+                if (!spill.read(sy0, sy1 - sy0, window.data())) {
+                    std::printf("rebate: the scene rows %d..%d would not read back\n", sy0, sy1);
+                    return 2;
+                }
+                dev_r.assign(win_px, 0.0f);
+                dev_g.assign(win_px, 0.0f);
+                dev_b.assign(win_px, 0.0f);
+                cov_gate.assign(win_px, 0);
+                cov_film.assign(win_px, 255);
+                if (rebate_masks.empty()) cov_ink.clear();
+                else cov_ink.assign(win_px, 0);
+                if (!rebate::canvas_band(rebate_P, window.data(), scene_w, scene_h, 4,
+                                         sy0, sy1 - sy0,
+                                         dev_r.data(), dev_g.data(), dev_b.data(), width,
+                                         cov_gate.data(), cov_film.data(), width, top, bot)) {
+                    std::printf("rebate: band %d..%d refused\n", top, bot);
+                    return 2;
+                }
+                for (const rebate::Mask &m : rebate_masks) {
+                    const int my0 = std::max(m.y0, top), my1 = std::min(m.y0 + m.h, bot);
+                    for (int y = my0; y < my1; ++y) {
+                        const int my = y - m.y0;
+                        const size_t row = size_t(y - top) * size_t(width);
+                        for (int mx = 0; mx < m.w; ++mx) {
+                            const int x = m.x0 + mx;
+                            if (x < 0 || x >= width) continue;
+                            const float cov = m.cov[size_t(my) * size_t(m.w) + size_t(mx)];
+                            if (cov <= 0.0f) continue;
+                            dev_r[row + size_t(x)] += cov * float(m.exposure[0]);
+                            dev_g[row + size_t(x)] += cov * float(m.exposure[1]);
+                            dev_b[row + size_t(x)] += cov * float(m.exposure[2]);
+                            if (!cov_ink.empty() && cov >= 0.5f) cov_ink[row + size_t(x)] = 255;
+                        }
+                    }
+                }
+            } else if (use_records) {
+                if (!spill.codes(top,win_rows)) return 2;
+                cache_pixels+=win_px;
+            } else if (planar) {
+                // Keep the overlap in the read-only input planes. Boundary
+                // rows, output origin, kernels and all tap counts are unchanged.
+                const int keep=(keep_input && top>=previous_top)? std::max(0,std::min(bot,previous_bot)-top):0;
+                const size_t old=keep?size_t(top-previous_top)*width:0, prefix=size_t(keep)*width;
+                for (auto* v:{&dev_r,&dev_g,&dev_b}) {
+                    if (keep && old) std::memmove(v->data(),v->data()+old,prefix*sizeof(float));
+                    v->resize(win_px);
+                }
+                const int rest=win_rows-keep;
+                if (rest && !spill.read_planar(top+keep,rest,dev_r.data()+prefix,dev_g.data()+prefix,dev_b.data()+prefix)) return 2;
+                overlapped+=prefix;unpacked+=size_t(rest)*width;
+                previous_top=top;previous_bot=bot;
+            } else {
+                window.resize(size_t(win_rows) * size_t(scene_w) * 4);
+                if (!spill.read(top, win_rows, window.data())) {
+                    std::printf("develop: the scene rows %d..%d would not read back\n", top, bot);
+                    return 2;
+                }
+                dev_r.resize(win_px);
+                dev_g.resize(win_px);
+                dev_b.resize(win_px);
+                parallel_rows(win_rows, [&](int r) {
+                    const float *src = window.data() + size_t(r) * size_t(scene_w) * 4;
+                    const size_t at = size_t(r) * size_t(width);
+                    for (int x = 0; x < width; ++x) {
+                        dev_r[at + size_t(x)] = src[size_t(x) * 4 + 0];
+                        dev_g[at + size_t(x)] = src[size_t(x) * 4 + 1];
+                        dev_b[at + size_t(x)] = src[size_t(x) * 4 + 2];
+                    }
+                });
+            }
+
+            const int got_rows = iy1 - iy0;
+            const size_t plane_px = size_t(got_rows) * size_t(width);
+            float *pr, *pg, *pb;
+            if (contiguous) {
+                band_rgb.resize(plane_px*3u);
+                pr=band_rgb.data(); pg=pr+plane_px; pb=pg+plane_px;
+            } else {
+                band_r.resize(plane_px); band_g.resize(plane_px); band_b.resize(plane_px);
+                pr=band_r.data(); pg=band_g.data(); pb=band_b.data();
+            }
+            fh_mark("region-prepare");
+            const int band_rc = use_records ? fh_r5_render_indexed(spill.read_codes.data(),cached_records.data(),
+                int(spill.palette->count()),pr,width,win_rows,top,iy0-top,got_rows,
+                config.data(),exposure.data(),film.data(),paper.data(),mask,seed) : fotufilm_halide_process_region(
+                dev_r.data(), dev_g.data(), dev_b.data(),
+                pr, pg, pb,
+                width, win_rows, width, height,
+                0, top, 0, iy0 - top, width, got_rows,
+                config.data(), exposure.data(), film.data(), paper.data(),
+                kLutDimension, mask, seed, nullptr);
+            fh_mark("region-render");
+            if (band_rc != 0) {
+                std::printf("band %d..%d failed: %d\n", y0, y1, band_rc);
+                return 1;
+            }
+            emit(pr, pg, pb, iy0, iy0, iy1, y0, y1,
+                 have_canvas ? cov_gate.data() : nullptr,
+                 have_canvas ? cov_film.data() : nullptr,
+                 have_canvas && !cov_ink.empty() ? cov_ink.data() : nullptr, top);
+        }
+        if (planar) std::printf("[r5-window-cache] keep=%d reused=%llu unpacked=%llu\n",int(keep_input),
+                       (unsigned long long)overlapped,(unsigned long long)unpacked);
+        if (use_records) std::printf("[r5-records] lookups=%llu unique=%u dictionary_bytes=%llu\n",
+            (unsigned long long)cache_pixels,spill.palette->count(),(unsigned long long)cached_records.size()*sizeof(float));
+        std::printf("process_region x%zu bands of %d rows (apron %d)\n",
+                    size_t((height + band_rows - 1) / band_rows), band_rows, apron);
+        return 0;
+    };
+
+    int rc = 0;
+    if (streaming) {
+        rc = develop_bands();
+        if (rc != 0) return rc;
+    } else {
+    std::vector<float> got_r(frame), got_g(frame), got_b(frame);
+    // ---- the developed frame, kept for a view-only change -----------------
+    //
+    // Everything up to here -- decode, resample, the rebate canvas, the tables,
+    // the Halide kernel -- is 96 % of a canvas render, and **none of it reads
+    // the view layer**: `--view` and `--curves` are applied after `display_p3`,
+    // on the interleaved result. So dragging an optical slider re-develops a
+    // frame that is byte-identical to the one already on screen. Keeping the
+    // kernel's planes turns that drag into the tail alone (tones + display +
+    // view + encode, measured 139 ms against 1120).
+    //
+    // Two-stage key. The cheap half -- the scene, the rebate's own key, the
+    // configuration, the three tables, the mask, the seed and the shape -- is
+    // microseconds. Only when it matches are the canvas planes hashed, because
+    // those are the one input the configuration does not describe; a develop
+    // slider misses on the cheap half and pays nothing for the second.
+    //
+    // The cap is the canvas, not an export: 2240x2068 is 4.6 MP, and a 20 MP
+    // strip would hold 240 MB to save a render that happens once.
+    //
+    // **Two slots, because the app renders at four sizes.** The canvas is 2048,
+    // a drag frame is 420 or 800, and 54 shelf cards are 320: one slot would be
+    // evicted by the first card render after every develop, and the canvas --
+    // the one the user is looking at -- would never hit. Two slots keep the pair
+    // that is actually in play (the drag tier and the canvas), which is what
+    // makes a view change free at *both* ends.
+    // **The meter's planes are dead here.** With a rebate canvas the kernels
+    // develop `canvas_r/g/b`; `red/green/blue` (12 B/px of the frame -- 0.9 GB
+    // at 75 MP) were only what `tone::Measurement` accumulated, and it has
+    // accumulated them. Releasing them before the develop is the second half of
+    // what keeps a 100 MP canvas out of the phone's low-memory killer
+    // (SL-261127-1397); with the rebate off they *are* the develop input.
+    if (!red.empty() && !canvas_r.empty()) {
+        std::vector<float>().swap(red);
+        std::vector<float>().swap(green);
+        std::vector<float>().swap(blue);
+    }
+    struct Developed {
+        uint64_t full = 0;
+        uint32_t w = 0, h = 0;
+        uint64_t used = 0;
+        std::vector<float> r, g, b;
+    };
+    static Developed g_developed[2];
+    static uint64_t g_developed_clock = 0;
+    const size_t dev_px = size_t(width) * size_t(height);
+    const char *dev_off = std::getenv("FH_DEV_CACHE");
+    const bool keep_developed = dev_px > 0 && dev_px <= 6'000'000u
+            && !(dev_off && dev_off[0] == '0');
+    uint64_t dev_cheap = 1469598103934665603ull;
+    {
+        const auto mix = [&dev_cheap](const void *p, std::size_t n) {
+            const unsigned char *b = static_cast<const unsigned char *>(p);
+            for (std::size_t i = 0; i < n; ++i) dev_cheap = (dev_cheap ^ b[i]) * 1099511628211ull;
+        };
+        const uint32_t dims[2] = {uint32_t(width), uint32_t(height)};
+        mix(dims, sizeof dims);
+        mix(&mask, sizeof mask);
+        mix(&seed, sizeof seed);
+        mix(scene_key.data(), scene_key.size());
+        const uint64_t rb = rebate_strip_key;
+        mix(&rb, sizeof rb);
+        const double geo[10] = {g_geometry.x, g_geometry.y, g_geometry.w, g_geometry.h,
+                                g_geometry.rotation, g_geometry.k1, g_geometry.k2,
+                                g_geometry.t1, g_geometry.cx, g_geometry.cy};
+        mix(geo, sizeof geo);
+        const int geo_bits2 = (g_geometry.active ? 1 : 0) | (g_geometry.turns << 1)
+                            | (g_geometry.flips << 4) | (g_geometry.lens_active() ? 1 << 6 : 0);
+        mix(&geo_bits2, sizeof geo_bits2);
+        mix(config.data(), config.size() * sizeof(float));
+        mix(exposure.data(), exposure.size() * sizeof(float));
+        mix(film.data(), film.size() * sizeof(float));
+        mix(paper.data(), paper.size() * sizeof(float));
+    }
+    if (std::getenv("FH_DEV_LOG"))
+        std::printf("[dev] px=%zu keep=%d cheap=%016llx\n", dev_px, int(keep_developed),
+                    (unsigned long long)dev_cheap);
+    const auto dev_full_key = [&]() {
+        uint64_t h = dev_cheap;
+        const auto mix = [&h](const void *p, std::size_t n) {
+            const unsigned char *b = static_cast<const unsigned char *>(p);
+            for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        };
+        mix(dev_r, dev_px * sizeof(float));
+        mix(dev_g, dev_px * sizeof(float));
+        mix(dev_b, dev_px * sizeof(float));
+        return h;
+    };
+    if (std::getenv("FH_DEV_LOG")) {
+        std::printf("[dev] slots:");
+        for (const Developed &d : g_developed)
+            std::printf(" [%016llx %ux%u used=%llu]", (unsigned long long)d.full, d.w, d.h,
+                        (unsigned long long)d.used);
+        std::printf("\n");
+    }
+    bool dev_hit = false;
+    Developed *slot = nullptr;
+    if (keep_developed) {
+        for (Developed &d : g_developed)
+            if (d.full != 0 && d.w == uint32_t(width) && d.h == uint32_t(height)) { slot = &d; break; }
+        if (slot != nullptr) {
+            const uint64_t want = dev_full_key();
+            if (std::getenv("FH_DEV_LOG"))
+                std::printf("[dev] canvas full=%016llx want=%016llx\n",
+                            (unsigned long long)want, (unsigned long long)slot->full);
+            if (want == slot->full) {
+                got_r = slot->r;
+                got_g = slot->g;
+                got_b = slot->b;
+                slot->used = ++g_developed_clock;
+                dev_hit = true;
+                fh_mark("dev-hit");
+            }
+        }
+    }
+    int rc = 0;
+    if (!dev_hit) {
+        // **One window per band, the same kernels.** The engine's own staging
+        // code splits a frame into row windows and re-derives each window's
+        // apron (`kWindowRows` 1080, `kWindowMaximumReach` 180 in
+        // FotufilmHalideGeometry.h), because a whole frame's float planes are
+        // what makes a 100 MP canvas unaffordable: 12 B/px of canvas plus the
+        // kernels' own buffers. `process_tile` already takes an interior
+        // rectangle and an absolute origin, so the caller can hand it a band
+        // and let it write straight into the frame's output planes.
+        //
+        // The apron is the widest reach any stage can have (180 rows, measured
+        // upstream as the ceiling of "every stage's reach" across all films), so
+        // a band is developed from exactly the rows a whole-frame pass would
+        // have read for it. `FH_BAND_ROWS=0` restores the single call.
+        int band_rows = 1080;
+        if (const char *v = std::getenv("FH_BAND_ROWS")) band_rows = std::atoi(v);
+        int apron = 180;
+        if (const char *v = std::getenv("FH_BAND_APRON")) apron = std::atoi(v);
+        if (apron < 0) apron = 0;
+        if (band_rows > 0 && height > band_rows) {
+            prog_begin(1, (height + band_rows - 1) / band_rows);
+            for (int y0 = 0; y0 < height; y0 += band_rows) {
+                if (g_cancelled.load()) { rc = 3; break; }
+                prog_step();
+                const int rows = std::min(band_rows, height - y0);
+                const int top = std::max(0, y0 - apron);
+                const int bot = std::min(height, y0 + rows + apron);
+                rc = fotufilm_halide_process_tile(
+                    dev_r + size_t(top) * size_t(width),
+                    dev_g + size_t(top) * size_t(width),
+                    dev_b + size_t(top) * size_t(width),
+                    got_r.data(), got_g.data(), got_b.data(),
+                    width, bot - top, width, height,
+                    0, top,
+                    0, y0 - top, width, rows,
+                    config.data(), exposure.data(), film.data(), paper.data(),
+                    kLutDimension, mask, seed);
+                if (rc != 0) {
+                    std::printf("band %d..%d failed: %d\n", y0, y0 + rows, rc);
+                    break;
+                }
+            }
+            std::printf("process_tile x%zu bands of %d rows (apron %d)\n",
+                        size_t((height + band_rows - 1) / band_rows), band_rows, apron);
+        } else {
+        prog_begin(1, 1);
+        rc = fotufilm_halide_process_tile(
+            dev_r, dev_g, dev_b,
+            got_r.data(), got_g.data(), got_b.data(),
+            width, height, width, height,
+            0, 0, 0, 0, width, height,
+            config.data(), exposure.data(), film.data(), paper.data(),
+            kLutDimension, mask, seed);
+        if (rc == 0) prog_step();
+        }
+        if (rc == 0 && keep_developed) {
+            // Same shape replaces itself; otherwise the least recently used slot
+            // goes, and an empty one goes first.
+            Developed *dst = slot;
+            if (dst == nullptr) {
+                dst = &g_developed[0];
+                for (Developed &d : g_developed)
+                    if (d.used < dst->used) dst = &d;
+            }
+            dst->full = dev_full_key();
+            dst->w = uint32_t(width);
+            dst->h = uint32_t(height);
+            dst->used = ++g_developed_clock;
+            dst->r = got_r;
+            dst->g = got_g;
+            dst->b = got_b;
+        }
+    } else {
+        std::printf("develop: reused (view-only change)\n");
+    }
     std::printf("process_tile -> %d  (mask 0x%x, seed %u)\n", rc, mask, seed);
     fh_mark("kernel");
     if (rc != 0) return 1;
     if (g_cancelled.load()) return 3;
+    // The picture exists; what is left is the scan/print-frame/encode tail.
+    prog_begin(2, 0);
 
     // --- 6. what it says, against a bake dump's own output -------------------
     if (!compare_prefix.empty()) {
@@ -3655,75 +5330,14 @@ static int run(int argc, char **argv) {
         if (bad != 0) return 1;
     }
 
-    // --- 7. the picture ------------------------------------------------------
-    std::vector<float> interleaved(frame * 3);
-    for (size_t i = 0; i < frame; ++i) {
-        interleaved[i * 3 + 0] = got_r[i];
-        interleaved[i * 3 + 1] = got_g[i];
-        interleaved[i * 3 + 2] = got_b[i];
+        emit(got_r.data(), got_g.data(), got_b.data(), 0, 0, height, 0, height,
+             rebate_gate.empty() ? nullptr : rebate_gate.data(),
+             rebate_film.empty() ? nullptr : rebate_film.data(),
+             rebate_ink.empty() ? nullptr : rebate_ink.data(), 0);
     }
-    if (!display_path.empty()) {
-        const std::vector<float> &p3 = interleaved;
-        if (std::FILE *f = std::fopen(display_path.c_str(), "wb")) {
-            std::fwrite(p3.data(), sizeof(float), p3.size(), f);
-            std::fclose(f);
-            std::printf("wrote %s  %dx%d  display-linear P3\n", display_path.c_str(), width, height);
-        }
-    }
-    fh_mark("tones");
-
-    // The view layer runs on what a display would show, which is what the JNI
-    // hands `apply_pixel`: encode, adjust, decode. Zero on every control is the
-    // untouched develop, byte for byte.
-    if (!g_view.neutral() && g_view.spatial) {
-        // Sharpening and texture need whole rows; they are their own pass.
-        spk_adjust::apply_float_spatial(interleaved.data(), uint32_t(width),
-                                        uint32_t(height), g_view);
-    } else if (!g_view.neutral()) {
-        for (std::size_t i = 0; i < frame; ++i) {
-            double c[3];
-            for (int k = 0; k < 3; ++k) {
-                const float v = interleaved[i * 3 + k];
-                double e = v <= 0.0031308f ? double(v) * 12.92
-                                           : 1.055 * std::pow(double(v), 1.0 / 2.4) - 0.055;
-                c[k] = e < 0.0 ? 0.0 : (e > 1.0 ? 1.0 : e);
-            }
-            spk_adjust::apply_pixel(c, int(i % std::size_t(width)),
-                                    int(i / std::size_t(width)),
-                                    int(width), int(height), g_view);
-            for (int k = 0; k < 3; ++k) {
-                const double e = c[k] < 0.0 ? 0.0 : (c[k] > 1.0 ? 1.0 : c[k]);
-                interleaved[i * 3 + k] = float(e <= 0.04045 ? e / 12.92
-                                                            : std::pow((e + 0.055) / 1.055, 2.4));
-            }
-        }
-    }
-
-    std::vector<uint8_t> rgb;
-    display_p3(interleaved.data(), int(frame), rgb);
-    fh_mark("display");
-    // Where there is no film the print shows the scan's light: the perforations,
-    // which this chain cannot see otherwise -- a hole and clear base both reach
-    // the kernel as "no exposure" and both print the same grey.
-    if (!rebate_P.empty())
-        rebate::print_after(rebate_P, rgb.data(), width, height,
-                            rebate_gate.empty() ? nullptr : rebate_gate.data(),
-                            rebate_film.empty() ? nullptr : rebate_film.data(),
-                            rebate_ink.empty() ? nullptr : rebate_ink.data());
-
-    // Film Border Positive is the same developed strip, scanned and inverted.
-    // The rebate and its lettering already sit in the print domain here, so what
-    // the inversion changes is the perforations: a hole is clear film, and a
-    // clear hole scans white but prints black ("black perforations").
-    if (g_pf_kind == "film-positive" && !rebate_film.empty()) {
-        const size_t px = size_t(width) * size_t(height);
-        for (size_t i = 0; i < px && i < rebate_film.size(); ++i) {
-            if (rebate_film[i] != 0) continue;
-            uint8_t *p = rgb.data() + i * 3;
-            p[0] = uint8_t(p[0] < 24 ? p[0] : 24);
-            p[1] = uint8_t(p[1] < 24 ? p[1] : 24);
-            p[2] = uint8_t(p[2] < 24 ? p[2] : 24);
-        }
+    if (display_file != nullptr) {
+        std::fclose(display_file);
+        std::printf("wrote %s  %dx%d  display-linear P3\n", display_path.c_str(), width, height);
     }
 
     fh_mark("rebate-print");
@@ -3793,29 +5407,36 @@ static int run(int argc, char **argv) {
     // same colour the PPM's numbers mean. Alpha is ignored by the encoder.
     const bool jpeg = out_path.size() > 4
         && (out_path.compare(out_path.size() - 4, 4, ".jpg") == 0
-            || out_path.compare(out_path.size() - 5, 5, ".jpeg") == 0);
+            || (out_path.size() >= 5 && out_path.compare(out_path.size() - 5, 5, ".jpeg") == 0));
     if (jpeg) {
         if (!ffc_can_encode("image/jpeg")) {
             std::printf("this build cannot write JPEG\n");
             return 1;
         }
-        std::vector<uint8_t> rgba(size_t(frame) * 4);
-        for (size_t i = 0; i < frame; ++i) {
-            rgba[i * 4 + 0] = rgb[i * 3 + 0];
-            rgba[i * 4 + 1] = rgb[i * 3 + 1];
-            rgba[i * 4 + 2] = rgb[i * 3 + 2];
-            rgba[i * 4 + 3] = 255;
-        }
-        char error[512] = {0};
-        // The metadata policy is the Mac app's default: the source's camera,
-        // exposure and lens records travel with the print, its location does not.
-        const int32_t status = ffc_encode(out_path.c_str(), "image/jpeg", rgba.data(), 8,
-                                          uint32_t(width), uint32_t(height), quality,
-                                          source_exif.empty() ? nullptr : source_exif.data(),
-                                          source_exif.size(),
-                                          0 /* keep_location */, error, sizeof error);
-        if (status != 0) {
-            std::printf("ffc_encode failed (%d): %s\n", status, error);
+        spill.drop(); // the encoder never needs the scene's disk blocks
+        try {
+            std::vector<uint8_t> record;
+            try { record = ffc::exportExif(source_exif.data(), source_exif.size(), false); }
+            catch (const ffc::Failure&) { /* malformed Exif is not a render failure */ }
+            if (g_output_glow.amount > 0.f) {
+                // Read and compose the existing P3 bytes in place. Finest
+                // convolutions carry their row state over the whole image;
+                // only coarse fields and exceptionally wide rings spill.
+                lrglow::scratch::Scope scratch(out_path);
+                lrglow::applyExportRgb8(rgb.data(),int(width),int(height),g_output_glow);
+                fh_mark("output-glow");
+            }
+            ffc::encodeJPEG(out_path, rgb.data(), width, height, quality, record);
+        } catch (const lrglow::scratch::Failure& e) {
+            std::remove(out_path.c_str());
+            std::printf("JPEG glow failed: %s\n",e.what());
+            return lrglow::scratch::spaceExhausted(e.error()) ? kStorageFull : 1;
+        } catch (const std::bad_alloc&) {
+            std::remove(out_path.c_str());
+            throw; // fh_process reports its existing allocation code
+        } catch (const std::exception& e) {
+            std::remove(out_path.c_str());
+            std::printf("JPEG encode failed: %s\n", e.what());
             return 1;
         }
         std::printf("wrote %s  %dx%d  q%.2f\n", out_path.c_str(), width, height, quality);
@@ -3826,12 +5447,12 @@ static int run(int argc, char **argv) {
     // keeps one signature: `.tif`/`.tiff` asks for linear 16-bit Display P3.
     const bool tiff = out_path.size() > 4
         && (out_path.compare(out_path.size() - 4, 4, ".tif") == 0
-            || out_path.compare(out_path.size() - 5, 5, ".tiff") == 0);
+            || (out_path.size() >= 5 && out_path.compare(out_path.size() - 5, 5, ".tiff") == 0));
     if (tiff) {
         std::string error;
         const std::string icc = resources_dir.empty() ? std::string()
                                                       : resources_dir + "/io/linear-P3.icc";
-        if (!write_tiff16_linear(out_path, interleaved.data(), int(width), int(height), icc, error)) {
+        if (!write_tiff16_linear(out_path, tiff_linear.data(), int(width), int(height), icc, error)) {
             std::printf("%s\n", error.c_str());
             return 1;
         }
@@ -3960,9 +5581,12 @@ static void reset_options() {
     g_printer_rgb[0] = 25.0f;
     g_printer_rgb[1] = 25.0f;
     g_printer_rgb[2] = 25.0f;
+    g_meter_mode.clear();
     g_exif_fields.clear();
     g_geometry = GeometrySlot();
     g_view = spk_adjust::ViewAdjust{};
+    g_output_glow = lrglow::Params{};
+    g_output_glow.amount = 0.0f;
     g_frame_mm = 0.0f;
     g_rebate = 0;
     g_rebate_gate = "135";
@@ -3980,6 +5604,7 @@ static void reset_options() {
     g_rebate_fnum = 0.0;
     g_rebate_inset_x = 3.0;
     g_rebate_inset_y = 2.4;
+    g_rebate_date_ev = 3.5;
     g_rebate_carrier = "none";
     g_rebate_holes = "white";
     // **A develop starts with no print frame.** These were the only options
@@ -4001,6 +5626,25 @@ static void reset_options() {
     g_pf_bars_ok = false;
 }
 
+// **Eight threads, not the runtime's guess.** Halide's pool is sized from
+// `halide_host_cpu_count()` at its first parallel loop; on this device it came
+// up with half the cores, and a 12.6 MP film-grain export ran 30.7 s. Setting
+// the pool to the real core count (capped at 8 so a big-core phone does not
+// oversubscribe the little ones) took the same frame to 13.6 s with **pixels
+// identical to the byte** (PIL difference: bbox=None, max=0) -- the schedule
+// was already parallel, the pool was not.
+extern "C" int halide_set_num_threads(int);
+static void set_halide_threads() {
+    static const bool once = [] {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n < 2) n = 2;
+        if (n > 8) n = 8;
+        halide_set_num_threads(int(n));
+        return true;
+    }();
+    (void) once;
+}
+
 extern "C" int fh_process(const char *resources, const char *config_prefix, const char *photo,
                           const char *out, const char *stock, const char *paper,
                           int max_edge, int screen_medium, float ev, float highlights,
@@ -4009,8 +5653,10 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                           float expired_years, float bleach, const char *table_cache,
                           const char *meter_prefix, float push_stops, const char *slots) {
     bool medium_negative = false;    // `.negative`: no sheet, so no timing either
+    set_halide_threads();
     reset_options();
     g_cancelled.store(false);
+    prog_begin(0, 0);
     std::vector<std::string> args = {"fh", photo, config_prefix, out,
                                      "--max-edge", std::to_string(max_edge),
                                      "--self-tables", resources,
@@ -4075,6 +5721,9 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                 else if (one.rfind("gm:", 0) == 0) { args.push_back("--mottle"); args.push_back(one.substr(3)); }
                 else if (one.rfind("gsc:", 0) == 0) { args.push_back("--grade-space"); args.push_back(one.substr(4)); }
                 else if (one.rfind("plt:", 0) == 0) { args.push_back("--print-light"); args.push_back(one.substr(4)); }
+                // **`mt:` is the first engine's meter, borrowed** -- one of the eight
+                // names `tone::MeterStats` knows. Absent, fotu times the frame itself.
+                else if (one.rfind("mt:", 0) == 0) { args.push_back("--meter-mode"); args.push_back(one.substr(3)); }
                 else if (one.rfind("dsr:", 0) == 0) { args.push_back("--digital-reference"); args.push_back(one.substr(4)); }
                 else if (one.rfind("enl:", 0) == 0) { args.push_back("--enlarger"); args.push_back(one.substr(4)); }
                 else if (one.rfind("lct:", 0) == 0) { args.push_back("--local-tone"); args.push_back(one.substr(4)); }
@@ -4092,6 +5741,7 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                 else if (one.rfind("exif:", 0) == 0) { args.push_back("--exif"); args.push_back(one.substr(5)); }
                 else if (one.rfind("geo:", 0) == 0) { args.push_back("--geometry"); args.push_back(one.substr(4)); }
                 else if (one.rfind("view:", 0) == 0) { args.push_back("--view"); args.push_back(one.substr(5)); }
+                else if (one.rfind("glow:", 0) == 0) { args.push_back("--output-glow"); args.push_back(one.substr(5)); }
                 else if (one.rfind("mm:", 0) == 0) { args.push_back("--frame-mm"); args.push_back(one.substr(3)); }
                 else if (one.rfind("rebate:", 0) == 0) { args.push_back("--rebate"); args.push_back(one.substr(7)); }
                 else if (one.rfind("rgate:", 0) == 0) { args.push_back("--rgate"); args.push_back(one.substr(6)); }
@@ -4108,6 +5758,7 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                 else if (one.rfind("rsize:", 0) == 0) { args.push_back("--rsize"); args.push_back(one.substr(6)); }
                 else if (one.rfind("rinsx:", 0) == 0) { args.push_back("--rinsx"); args.push_back(one.substr(6)); }
                 else if (one.rfind("rinsy:", 0) == 0) { args.push_back("--rinsy"); args.push_back(one.substr(6)); }
+                else if (one.rfind("rev:", 0) == 0) { args.push_back("--rdateev"); args.push_back(one.substr(4)); }
                 else if (one.rfind("rfn:", 0) == 0) { args.push_back("--rfn"); args.push_back(one.substr(4)); }
                 else if (one.rfind("rcar:", 0) == 0) { args.push_back("--rcar"); args.push_back(one.substr(5)); }
                 else if (one.rfind("rholes:", 0) == 0) { args.push_back("--rholes"); args.push_back(one.substr(7)); }
@@ -4124,7 +5775,19 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                 else if (one.rfind("physmul:", 0) == 0) { args.push_back("--physmul"); args.push_back(one.substr(8)); }
                 else if (one.rfind("mul:", 0) == 0) { args.push_back("--mul"); args.push_back(one.substr(4)); }
                 else if (one.rfind("add:", 0) == 0) { args.push_back("--add"); args.push_back(one.substr(4)); }
-                else { args.push_back("--slot"); args.push_back(one); }
+                else if (std::strchr(one.c_str(), '=')) {
+                    // "N=value" is the slot verb itself.
+                    args.push_back("--slot"); args.push_back(one);
+                } else {
+                    // **Not a verb, and not `N=value` either.** This used to reach
+                    // the argument parser, which answered `--slot wants N=value`
+                    // and killed the develop with rc 2 -- the export failed on a
+                    // string that named neither the slot nor where it came from.
+                    // Skipped and said out loud instead: one unparseable item is
+                    // not worth losing the picture over, and the log now carries
+                    // the item itself.
+                    std::printf("slot skipped, no verb and no '=': '%s'\n", one.c_str());
+                }
             }
             if (end == std::string::npos) break;
             at = end + 1;
