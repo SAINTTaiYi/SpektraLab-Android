@@ -16,11 +16,14 @@ import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.opengl.GLUtils;
 import android.view.TextureView;
+import android.view.View;
 import android.widget.FrameLayout;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * The physical light table: a four-pass linear HDR GLES2 pipeline that draws
@@ -74,6 +77,12 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
 
     boolean isLive() { return live && !failed; }
 
+    /** Trail marks: which side of a surface lifecycle the process died on. */
+    private void mark(String step) {
+        DebugSink.text(TAG, step);
+        CrashTrail.mark(getContext(), "gl:" + step);
+    }
+
     // ── state pushed from the light table (UI thread) ─────────────────────
 
     void setPhoto(Bitmap b) {
@@ -110,7 +119,8 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         active = on;
         setVisibility(on ? VISIBLE : GONE);
         view.setVisibility(VISIBLE);
-        if (on && painter != null) painter.wake();
+        if (painter != null) painter.wake();
+        mark(on ? "active" : "inactive");
     }
 
     void pause() {
@@ -125,10 +135,15 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
     // ── TextureView.SurfaceTextureListener ────────────────────────────────
 
     @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
-        stopPainter();
+        // One surface, one producer thread. If a previous painter is still
+        // inside the driver, start nothing: two EGL window surfaces over one
+        // buffer queue is how a random SIGSEGV inside libGLES_mali happens.
+        if (failed) { mark("available-skipped"); return; }
+        if (painter != null) { failed = true; mark("available-busy"); return; }
         engine.markDetached();
         painter = new Painter(st, w, h);
         painter.start();
+        mark("available " + w + "x" + h);
     }
 
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
@@ -136,23 +151,44 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
     }
 
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-        stopPainter();
+        // `true` releases the SurfaceTexture right here. That is only safe once
+        // the EGL thread has left the driver: releasing it under a live window
+        // surface is a SIGSEGV inside the GL driver (SL-261212-8838, three
+        // Mali-G720 reports at one PC). If the thread will not stop, keep the
+        // surface alive and let the painter release it on its way out.
+        final boolean gone = stopPainter();
+        if (!gone) { mark("surface-kept"); return false; }
         return true;
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        stopPainter();
+        super.onDetachedFromWindow();
     }
 
     @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
 
-    private void stopPainter() {
+    /** @return true when the painter thread has really left the driver. */
+    private boolean stopPainter() {
         final Painter p = painter;
         painter = null;
-        if (p == null) return;
+        live = false;
+        if (p == null) return true;
         p.shutdown();
+        p.quiesce(250);
         try {
-            p.join(1200);
+            p.join(1500);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
-        live = false;
+        if (p.isAlive()) {
+            p.releaseSurfaceOnExit();
+            failed = true;
+            mark("stop-timeout");
+            return false;
+        }
+        mark("stopped");
+        return true;
     }
 
     // ── the EGL render thread ─────────────────────────────────────────────
@@ -162,6 +198,9 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         private final SurfaceTexture st;
         private volatile int w, h;
         private volatile boolean run = true;
+        /** Held for exactly one frame, so a stop can wait out the driver call. */
+        private final ReentrantLock frameLock = new ReentrantLock();
+        private volatile boolean releaseOnExit;
 
         private EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
         private EGLContext ctx = EGL14.EGL_NO_CONTEXT;
@@ -180,6 +219,17 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         void wake() { synchronized (this) { notifyAll(); } }
 
         void shutdown() { run = false; wake(); }
+
+        /** Let the frame that is inside the driver finish, bounded. */
+        void quiesce(long ms) {
+            try {
+                if (frameLock.tryLock(ms, TimeUnit.MILLISECONDS)) frameLock.unlock();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        void releaseSurfaceOnExit() { releaseOnExit = true; }
 
         @Override public void run() {
             if (!setup()) {
@@ -205,20 +255,30 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
                     }
                     if (tw != engine.surfaceW || th != engine.surfaceH) engine.resize(tw, th);
                     if (active) {
-                        engine.draw();
-                        if (!EGL14.eglSwapBuffers(dpy, surf)) {
-                            if (++failures > 3) {
-                                DebugSink.text(TAG, "swap failed: 0x" + Integer.toHexString(EGL14.eglGetError()));
-                                failed = true;
-                                break;
+                        frameLock.lock();
+                        try {
+                            engine.draw();
+                            if (!EGL14.eglSwapBuffers(dpy, surf)) {
+                                if (++failures > 3) {
+                                    DebugSink.text(TAG, "swap failed: 0x" + Integer.toHexString(EGL14.eglGetError()));
+                                    failed = true;
+                                    break;
+                                }
+                            } else {
+                                failures = 0;
+                                if (!live) {
+                                    final int err = GLES20.glGetError();
+                                    if (err != GLES20.GL_NO_ERROR) {
+                                        DebugSink.text(TAG, "first frame gl error 0x" + Integer.toHexString(err));
+                                    }
+                                    live = true;
+                                    mark("first-frame " + engine.surfaceW + "x" + engine.surfaceH);
+                                    final FirstFrame cb = firstFrame;
+                                    if (cb != null) post(cb::onFirstFrame);
+                                }
                             }
-                        } else {
-                            failures = 0;
-                            if (!live) {
-                                live = true;
-                                final FirstFrame cb = firstFrame;
-                                if (cb != null) post(cb::onFirstFrame);
-                            }
+                        } finally {
+                            frameLock.unlock();
                         }
                     } else {
                         idle(10);
@@ -231,6 +291,13 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             }
             engine.detach();
             teardown();
+            if (releaseOnExit) {
+                try {
+                    st.release();
+                } catch (Throwable t) {
+                    DebugSink.text(TAG, "st.release: " + t);
+                }
+            }
         }
 
         private void idle(int ms) {
