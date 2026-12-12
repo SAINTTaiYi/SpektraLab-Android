@@ -34048,8 +34048,10 @@ public class MainActivity extends Activity {
         final SpektraLabEngine prefetchEngine = engine;
         final boolean fotu = "fotu".equals(passEngine);
         int sinceTrim = 0;
+        int consecutiveFails = 0;
         try {
             if (!fotu) {
+                ensureVulkanMirror();
                 // The queue renders the `live` tier, whose long edge is the
                 // session's `io.preview_long_edge`; `preview` is a fixed
                 // 3400 px in the engine, which is why the cards used to crawl.
@@ -34069,15 +34071,43 @@ public class MainActivity extends Activity {
                 if (!awaitShelfTurn(generation)) return;
                 if (filmThumbs.containsKey(thumbKey(key))) continue;
                 final long t0 = nowMs();
-                Bitmap thumb;
-                try {
-                    thumb = fotu ? renderFotuCardThumb(id) : renderStockThumbnail(id);
-                } catch (Throwable t) {
-                    final String why = String.valueOf(t);
-                    markFile("prefetch card-fail " + id + ": " + t);
-                    runOnUiThread(() -> notePrefetchFailure(key, why));
+                Bitmap thumb = null;
+                String failWhy = null;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    try {
+                        thumb = fotu ? renderFotuCardThumb(id) : renderStockThumbnail(id);
+                        failWhy = null;
+                        break;
+                    } catch (Throwable t) {
+                        failWhy = String.valueOf(t);
+                        // **One repair, one retry.** If the mirror was taken
+                        // away, the first failure pays 772 KB and the second
+                        // attempt is a real render.
+                        if (attempt == 0 && failWhy.contains("cannot open Vulkan shader")) {
+                            ensureVulkanMirror();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (thumb == null) {
+                    final String why = failWhy == null ? lastThumbFailure : failWhy;
+                    markFile("prefetch card-fail " + id + ": " + why);
+                    final String forUi = why;
+                    runOnUiThread(() -> notePrefetchFailure(key, forUi));
+                    // **A hundred identical failures are not a retry.** One
+                    // broken engine state ground all 125 cards -- 83 seconds of
+                    // GPU work and a phone that never cooled down
+                    // (SL-261212-52A6). Three in a row ends the pass; the next
+                    // entry to the shelf starts a fresh one.
+                    if (++consecutiveFails >= 3) {
+                        markFile("prefetch abort after " + consecutiveFails + " fails: " + why);
+                        return;
+                    }
                     continue;
                 }
+                consecutiveFails = 0;
+                final Bitmap card = thumb;
                 final long ms = nowMs() - t0;
                 // **A card is a pipeline rebuild, and a rebuild leaves planes.**
                 // Giving the idle planes back every six cards keeps the shelf's
@@ -34098,11 +34128,6 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                if (thumb == null) {
-                    final String why = lastThumbFailure;
-                    runOnUiThread(() -> notePrefetchFailure(key, why));
-                    continue;
-                }
                 try { DebugSink.text("prefetch-timing", id + " " + ms + " ms"); } catch (Throwable ignored) { }
                 // **A card the shelf paid for once lives on disk.** The pass used
                 // to keep its pictures in `filmThumbs` only, so every launch
@@ -34110,10 +34135,10 @@ public class MainActivity extends Activity {
                 // thumbs, and a 15.9 s pass on every start. `cacheFilmThumb`
                 // already writes the canvas' own card; the queue's cards write
                 // the same way, against the same key.
-                if (generation == prefetchGeneration) saveThumbToDisk(thumbKey(key), thumb);
+                if (generation == prefetchGeneration) saveThumbToDisk(thumbKey(key), card);
                 runOnUiThread(() -> {
                     if (generation != prefetchGeneration) return;
-                    filmThumbs.put(thumbKey(key), thumb);
+                    filmThumbs.put(thumbKey(key), card);
                     prefetchFails.remove(key);
                     prefetchFailWhy.remove(key);
                     updateCardThumb(id);
@@ -52893,6 +52918,23 @@ public class MainActivity extends Activity {
      * cost.  The second engine's 40 MB travels as `pack-fotu.lz` and stays on
      * the background thread that already unpacked it.
      */
+    /**
+     * Cheap proof that the SPIR-V mirror is still there, repairing it when it
+     * is not. Two directory reads and 67 four-byte reads; safe to call from a
+     * worker thread.
+     *
+     * <p>It exists because the mirror lives *inside* the unpacked pack: one
+     * pack swap took it away and every card render then failed with `cannot
+     * open Vulkan shader` (SL-261212-52A6).
+     */
+    void ensureVulkanMirror() {
+        try {
+            getResourcesDir();
+        } catch (Throwable t) {
+            DebugSink.text("assets", "mirror ensure: " + t);
+        }
+    }
+
     private String getResourcesDir() throws java.io.IOException {
         final java.io.File dir = new java.io.File(
                 app.spektralab.engine.AssetPack.ensure(this, "core"), "resources");

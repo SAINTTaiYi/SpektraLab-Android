@@ -1,11 +1,12 @@
 {
-  "latest_version_code": 1063,
-  "latest_version_name": "1.7.8eh",
-  "updated_at": "2026-12-12T11:20:00Z",
+  "latest_version_code": 1064,
+  "latest_version_name": "1.7.8ei",
+  "updated_at": "2026-12-12T11:45:00Z",
   "notes": [
     "下载地址 spektralab.workshop.skin/download",
     "修复 · RAW 导入闪退",
     "修复 · 观片台闪退",
+    "修复 · 胶片卡片卡顿",
     "新增 · 精检物理灯箱",
     "新增 · 光学放大镜",
     "新增 · 光感微调",
@@ -19,7 +20,6 @@
     "新增 · 胶片 125 支",
     "新增 · 人像四支",
     "优化 · 相册首页重做",
-    "优化 · 设置页重做",
     "优化 · 导出面板重做",
     "优化 · 201MP 82 秒",
     "优化 · 包体小 11MB",
@@ -29,7 +29,7 @@
     "修复 · 照片栏消失"
   ],
   "apk_size": 30927827,
-  "apk_sha256": "279c0f1f8fda10047369de60ab5d66c99dd58cb1a8d18ce0f7b34d7f9b1c0836",
+  "apk_sha256": "f5b0a7190ccee031eb6ce58b8814c6108df4336ed5613442adc88ae031ea8b48",
   "apk_name": "SpektraLab-arm64-v8a.apk",
   "url": "https://update.workshop.skin/download",
   "group": {

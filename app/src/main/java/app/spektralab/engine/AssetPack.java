@@ -42,6 +42,18 @@ public final class AssetPack {
     private static final Object LOCK = new Object();
     private static volatile boolean loaded;
     private static volatile String loadError;
+    /**
+     * Ids this process has already swapped in.
+     *
+     * <p>**A check we cannot satisfy must never cost a second swap.** The
+     * completeness test below used to demand `frames/index.txt`, which the
+     * build does not ship: every `ensure("core")` therefore answered "not
+     * intact" and unpacked the 28 MB tree again -- swapping `pack-core`
+     * under a live engine, which also takes the mirrored SPIR-V tree with it.
+     * The first symptom was 125 failed film cards and a phone that never
+     * cooled down (SL-261212-52A6). One id, one unpack, per process.
+     */
+    private static final java.util.HashSet<String> SWAPPED = new java.util.HashSet<>();
 
     private AssetPack() {}
 
@@ -96,6 +108,14 @@ public final class AssetPack {
         if (intact(root, name, want)) return root;
         synchronized (LOCK) {
             if (intact(root, name, want)) return root;
+            if (SWAPPED.contains(name + ":" + want)) {
+                // Already unpacked by this process; a failing check is a bug,
+                // not a reason to swap the tree out from under the engine.
+                try {
+                    app.spektralab.DebugSink.text("pack", name + " present but not intact; keeping it");
+                } catch (Throwable ignored) { }
+                return root;
+            }
             prepare(context.getApplicationInfo().nativeLibraryDir);
             if (!loaded) throw new IOException("libspkpack did not load: " + loadError);
             final File tmp = new File(context.getFilesDir(), "pack-" + name + ".tmp");
@@ -123,6 +143,7 @@ public final class AssetPack {
             }
             deleteTree(old);
             writeSmall(new File(root, ".ok"), want);
+            SWAPPED.add(name + ":" + want);
             if ("core".equals(name)) {
                 // The per-tree copies this class replaced.  Pure cache: 30 MB
                 // of engine resources and 48 MB of fotufilm, now duplicated.
@@ -146,7 +167,10 @@ public final class AssetPack {
             if (!present(new File(root, "resources/stock_catalog.json"))) return false;
             if (!present(new File(root, "resources/spektrafilm_constants.bin"))) return false;
             if (!new File(root, "resources/profiles").isDirectory()) return false;
-            if (!present(new File(root, "frames/index.txt"))) return false;
+            // `frames/index.txt` used to be demanded here and the build does
+            // not ship one (the five cards carry under/over/text only), so
+            // this test answered `false` forever and every caller re-unpacked.
+            if (!new File(root, "frames").isDirectory()) return false;
             if (!present(new File(root, "lensfun/lenses.txt"))) return false;
         } else {
             if (!present(new File(root, "fotufilm/stocks.bin"))) return false;
