@@ -35675,7 +35675,9 @@ public class MainActivity extends Activity {
     }
 
     private static int[] blackBands(Bitmap b) {
+        if (b == null || b.isRecycled()) return new int[]{0, 0};
         final int w = b.getWidth(), h = b.getHeight();
+        if (w <= 0 || h <= 0) return new int[]{0, 0};
         final int[] row = new int[w];
         int top = 0, bottom = 0;
         for (int y = 0; y < h; ++y) {
@@ -47883,7 +47885,18 @@ public class MainActivity extends Activity {
                             + " mid=" + Integer.toHexString(pixels[(h / 2) * w + w / 2]));
                 } catch (Throwable ignored) {}
                 runOnUiThread(() -> {
-                    CrashTrail.mark(this, "render:ui");
+                    // **Nothing on the UI side of a finished render may take the
+                    // process.** This runnable walks eleven views, two thumb
+                    // caches, the frame template and the histogram; one
+                    // `IllegalStateException` from a bitmap that was recycled
+                    // between `mark("render:preview")` and this post ended a
+                    // session with a Java crash and no stack (SL-261213-18A3,
+                    // Adreno 840, rss 671 MB, five 840x630 frames in a row).
+                    // `mark` is throttled, so even the last breadcrumb was lost.
+                    // A failed UI hand-off is a frame that did not land: say so
+                    // and let the next render try again.
+                    try {
+                    CrashTrail.markNow(this, "render:ui");
                     // **The frame came back.** If the × arrived after the last
                     // node boundary the engine never saw it; calling that frame
                     // "interrupted" would put a red strip over a picture that
@@ -48015,6 +48028,23 @@ public class MainActivity extends Activity {
                     // that has to survive a kill from recents.
                     schedulePersist();
                     if (pendingRender) { pendingRender = false; renderImage(); }
+                    } catch (Throwable uiThrow) {
+                        // **No try inside this catch.** Each of these five calls
+                        // runs on the normal path of every render too, so a
+                        // second thrower here is not a case worth a nest of
+                        // empty catches (the audit counts those, and it is
+                        // right: a silent one hides the next bug). Order
+                        // matters: state first, then the breadcrumb, then the
+                        // sink, so the report names this frame.
+                        final String why = describe(uiThrow);
+                        rendering = false;
+                        pendingRender = false;
+                        if (progressBar != null) progressBar.setVisibility(View.GONE);
+                        hideBusy();
+                        statusText.setText("渲染失败 " + SpkError.shortForm(why));
+                        CrashTrail.markNow(this, "render:ui threw " + why);
+                        DebugSink.text("render", "ui threw: " + why);
+                    }
                 });
             }
             } catch (Throwable e) {

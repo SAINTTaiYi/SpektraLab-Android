@@ -1,7 +1,7 @@
 {
-  "latest_version_code": 1092,
-  "latest_version_name": "1.7.8fk",
-  "updated_at": "2026-12-13T13:40:01Z",
+  "latest_version_code": 1093,
+  "latest_version_name": "1.7.8fl",
+  "updated_at": "2026-12-13T14:17:53Z",
   "notes": [
     "下载地址 spektralab.workshop.skin/download",
     "增加 · 应用内差分更新：这次装好后，后续更新只下补丁（本次约 14 MB），失败自动改下完整包",
@@ -21,10 +21,11 @@
     "修复 · 画框模板全部不可用：索引文件丢失，已恢复",
     "修复 · 拍摄锐化／降噪从不生效：JNI 一直是空的",
     "修复 · 日志噪音：motion-photo 缺列只是这台机器的结论",
+    "修复 · 渲染完成的收尾崩溃：交棒 UI 的那段加了保护，失败不再带走进程",
     "诊断 · 导出／渲染轨迹细化，便于定位"
   ],
   "apk_size": 31001697,
-  "apk_sha256": "6870f2444a9ad389e0baaeb1e7b4901f7b2e4388bc06132fe5028aee9f57e5f1",
+  "apk_sha256": "4d770db459762c0a70fc8d11f469199f070e9633ea2f65e06c9af5edcf965ac5",
   "apk_name": "SpektraLab-arm64-v8a.apk",
   "url": "https://update.workshop.skin/download",
   "group": {
@@ -39,5 +40,5 @@
       }
     ]
   },
-  "headline": "自 v1.7.8ep 以来的 4 项新增、4 项优化、9 项修复与 1 项诊断"
+  "headline": "自 v1.7.8ep 以来的 4 项新增、4 项优化、10 项修复与 1 项诊断"
 }
