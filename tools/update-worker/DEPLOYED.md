@@ -44,3 +44,14 @@ undefined → 现有 worker 的 `/latest.json` 立刻返回空。**改绑定时�
 
 1071 里没有 `UpdateManager`（差分 1081 才进来），所以 1071 → 1092 无论如何走完整包。
 补丁从「装好 1092 之后」的每一次更新开始生效。公告文案必须这么写。
+
+## 每版的 changelog 只写自己那一版（`changelog_since`）
+
+`/api/update/latest?vc=N` 会**拼接**所有 `version_code > N AND changelog_since > N` 的行。
+所以：
+
+- 普通发版：`release.json` 的 changelog 只放**这一版**的条目，`changelogSince` 留空（= 自己的 code）。
+- 一次性跳很多版（比如 1.7.8fk 把 1.7.8ep 之后的 18 项一起发）：`--changelog-since 1072`，
+  这样从 1071 上来的客户端能看到那 18 项，而 1092 的客户端只看新的一行。
+- **不要再 POST 一个已存在的 row 而不带 `--changelog-since`** —— 默认值会把 `changelog_since`
+  改回它自己的 code，历史就会漏掉。重新发同一条时把原值写上。

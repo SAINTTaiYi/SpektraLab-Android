@@ -55,6 +55,8 @@ def main():
     ap.add_argument('--full-url', default='')
     ap.add_argument('--build-date', default=time.strftime('%Y-%m-%d'))
     ap.add_argument('--summary', default='')
+    ap.add_argument('--changelog-since', type=int, default=0,
+                    help='first version this changelog covers; defaults to --version-code')
     ap.add_argument('--changelog', default='',
                     help='JSON file: [{"group":"fixed","title":"…","desc":"…"}]')
     ap.add_argument('--out', required=True)
@@ -111,6 +113,12 @@ def main():
         'versionName': a.version_name,
         'buildDate': a.build_date,
         'summary': a.summary,
+        # **What the row's changelog starts at.** The Worker concatenates every
+        # row whose `changelog_since` is newer than the caller's version, so a
+        # release that bundles twenty versions says 1072 here and a one-line
+        # release says its own code. Leave it out and the default (the code)
+        # is right for a normal release.
+        'changelogSince': a.changelog_since or a.version_code,
         'manualUrl': manual,
         'changelog': changelog,
         'full': {'url': full_url, 'size': full_size, 'sha256': full_sha},
