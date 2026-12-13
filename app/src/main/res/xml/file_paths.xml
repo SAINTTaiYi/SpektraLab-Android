@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One directory, read-only to anyone holding a grant: the update APK. -->
+<paths>
+    <cache-path name="update_apk" path="update/"/>
+</paths>

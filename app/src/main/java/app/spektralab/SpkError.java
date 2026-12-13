@@ -258,7 +258,15 @@ public final class SpkError {
                              + "（约 76 字节/像素），超过了本机当前可用的内存。"
                              + "关掉其它应用或重启手机再试；如果还不够，就是这张图的尺寸超过了"
                              + "这台机器的物理内存，不是程序设了上限";
-            case 1004: return "GPU 驱动被重置（过热或单次运算过久），请等机器凉下来再试";
+            // Measured 2026-12-13 (SL-261213-D662, Adreno 825, 4284x5712):
+            // the same frame and parameters went through ten runs -- nine in
+            // 6.1-6.5 s, one on this error 5.5 s in, with the machine at 33 C.
+            // It is not heat and not one long dispatch: the driver dropped the
+            // queue. `exportImage` rebuilds the engine and retries by itself now,
+            // so this sentence is only reached when that retry failed too.
+            case 1004: return "显卡驱动丢弃了这一次渲染（同一张图多数次能过，Adreno 上偶发）。"
+                             + "程序已自动重建引擎重试过；仍然失败请关掉其它应用再试，"
+                             + "并把这条发给我——驱动状态与可用内存比温度更相关";
             case 1005: return "本机没有可用的 Vulkan 驱动，或驱动版本低于引擎要求"
                              + "（需要 Vulkan 1.1 以上的计算管线）。"
                              + "换个系统版本更新的机器试试；同一台机器升级系统也可能解决";

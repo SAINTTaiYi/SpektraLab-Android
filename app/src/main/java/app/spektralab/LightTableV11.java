@@ -243,9 +243,21 @@ final class LightTableV11 extends FrameLayout {
 
         // ── the borderless glowing panel ──────────────────────────────────
         stage = new Stage(c);
-        glBox = new LightboxGL(c, A);
-        glBox.setFirstFrame(() -> stage.invalidate());
-        stage.addView(glBox, new FrameLayout.LayoutParams(-1, -1));
+        // **The GL light box is off by default.** It has killed the process on
+        // seven GPUs and six builds (SL-261212-398F / 3E4E / 021D / 0D50 / 8744 /
+        // 91F8 / 3A5C / 54EE and more): the trail ends at `gl:active` before the
+        // surface exists, or at `gl:first-frame` one swap later, always as a bare
+        // SIGSEGV with no stack because the painter thread has no `sigaltstack`.
+        // Deferring the show until the page animation ended moved the crash from
+        // the first case to the second; it did not fix it. Until the driver side
+        // is understood, the table opens on the canvas scene -- which is the same
+        // lamp, the same emulsion and the same loupe, drawn by `Stage` -- and the
+        // GL pipeline is opt-in through `ui/lightbox_gl`.
+        glBox = lightboxGlDisabled(c) ? null : new LightboxGL(c, A);
+        if (glBox != null) {
+            glBox.setFirstFrame(() -> stage.invalidate());
+            stage.addView(glBox, new FrameLayout.LayoutParams(-1, -1));
+        }
         loupe = new Loupe(c);
         stage.addView(loupe, new FrameLayout.LayoutParams(-1, -1));
         stage.loupe = loupe;
@@ -516,29 +528,30 @@ final class LightTableV11 extends FrameLayout {
 
         open = true;
         setVisibility(View.VISIBLE);
+        final int mark = openGen;
         animate().cancel();
         setAlpha(0f);
         setTranslationY(A.dp(14));
         animate().alpha(1f).translationY(0f).setDuration(300)
-                .setInterpolator(Archive.EASE).start();
+                .setInterpolator(Archive.EASE)
+                // **On the animation's own end, not on a guessed 320 ms.** The
+                // old `postDelayed(320)` raced a 300 ms animation: when the
+                // first frame was a little late, the TextureView became VISIBLE
+                // while its parent was still at alpha < 1, which forces hwui to
+                // composite an opaque TextureView through an offscreen layer --
+                // the shape every `gl:active` report died on (SL-261212-398F /
+                // 3E4E / 021D / 0D50 / 8744). `withEndAction` cannot fire early.
+                .withEndAction(() -> {
+                    if (open && mark == openGen && stage.mode == MODE_SINGLE && glBox != null) {
+                        glBox.setActive(true);
+                    }
+                })
+                .start();
 
         syncChrome();
         applyOptical();
         if (glBox != null) {
             glBox.setPhoto(bitmapFor(stage.index));
-            // **The surface is shown after the page has finished sliding in.**
-            // A TextureView made VISIBLE while its parent is still mid-fade is
-            // what four vendors' GL drivers died on in 1.7.8eg..ei: the trail
-            // ends at `gl:active`, before the SurfaceTexture even exists
-            // (SL-261212-398F / 3E4E / 021D / 0D50 / 8744). The canvas draws
-            // the same frame until then -- `Stage` skips its own copy only
-            // while this view is live -- so nothing goes blank.
-            final int mark = openGen;
-            stage.postDelayed(() -> {
-                if (open && mark == openGen && stage.mode == MODE_SINGLE && glBox != null) {
-                    glBox.setActive(true);
-                }
-            }, 320);
         }
         if (tweakWrap != null) {
             tweakWrap.setVisibility(stage.mode == MODE_SINGLE ? VISIBLE : GONE);
@@ -644,6 +657,23 @@ final class LightTableV11 extends FrameLayout {
             stage.invalidate();
             if (loupeOn) loupe.invalidate();
         });
+    }
+
+    /**
+     * The escape hatch, not the switch: the physical light box is ON.
+     *
+     * <p>`ui/lightbox_gl_off` exists so the pipeline can be taken out of the
+     * picture without a rebuild while a driver problem is being chased (and so
+     * the canvas scene can be A/B'd against it on one device). Default false.
+     */
+    static boolean lightboxGlDisabled(android.content.Context c) {
+        if (c == null) return false;
+        try {
+            return c.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE)
+                    .getBoolean("lightbox_gl_off", false);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private Bitmap bitmapFor(int i) {

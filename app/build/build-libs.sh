@@ -80,6 +80,15 @@ else
   exit 1
 fi
 
+# The in-app delta synthesizer (HDiffPatch patch side). Built by
+# build-hdiff.sh; links zlib from the platform, like every other stub.
+if [ -f app/build/native/libspkpatch.so ]; then
+  cp app/build/native/libspkpatch.so "$DST"/
+else
+  echo "  libspkpatch.so: MISSING (run app/build/build-hdiff.sh)" >&2
+  exit 1
+fi
+
 # Rewrite the historical vendor dependency strings without shifting offsets.
 python3 - "$DST" <<'PY'
 import sys, pathlib

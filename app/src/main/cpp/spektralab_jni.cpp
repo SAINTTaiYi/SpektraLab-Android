@@ -874,6 +874,20 @@ JNI(jstring, nativeGetBuildInfo)(JNIEnv* env, jclass) {
 static spk_result g_result{};
 static bool g_result_valid = false;
 
+// **Which live frame the UI is still waiting for.**
+//
+// The renderer runs on `live-preview` while the parameter it was told to draw
+// may already be several sliders old. `nativeBeginLiveGeneration` is called from
+// the frame *before* it renders; the two copy paths below check the number
+// again before they spend the view-layer pass, and return 0 when it has moved.
+// That is the whole native side of "latest wins": the frame is abandoned at a
+// stage boundary instead of being painted and then thrown away -- and it costs
+// the frame that superseded it nothing, because the work simply stops.
+//
+// It is a `uint32_t` rather than a big structure on purpose: one store and one
+// load, no lock, callable from the UI thread while the renderer is inside a node.
+static std::atomic<uint32_t> g_live_generation{0u};
+
 // **The source frame is linear; a screen is not.**
 //
 // `spk_export_source` returns the decoded working-space numbers with no
@@ -1218,6 +1232,11 @@ static const uint8_t* srgb_display_lut() {
 // parameter step); what it saves is the whole film side -- 200 ms of an
 // 800-pixel drag frame against 32 ms. The engine itself drops the cache when a
 // shoot-layer field changes, so this flag can never reprint a stale negative.
+// Announced by the request that is about to render. See `g_live_generation`.
+JNI(void, beginLiveGeneration)(JNIEnv*, jclass) {
+    g_live_generation.fetch_add(1u, std::memory_order_relaxed);
+}
+
 JNI(jintArray, nativeRenderBegin)(JNIEnv* env, jclass, jlong sessionHandle, jstring tier,
                                   jboolean reprint) {
     spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
@@ -1385,6 +1404,11 @@ static void for_each_row(uint32_t rows, Fn fn) {
 
 JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffset, jint rowCount) {
     if (!g_result_valid) { throw_runtime(env, "no rendered result"); return -1; }
+    // **Last exit before the expensive half.** Everything above was GPU; the
+    // view layer below is a CPU pass over every pixel (8-30 ms on a 1080-wide
+    // frame) and the frame it would produce is one the caller has already
+    // replaced. `0` is the documented "abandoned" answer.
+    const uint32_t was_generation = g_live_generation.load(std::memory_order_relaxed);
     const uint32_t w = g_result.width;
     const uint32_t h = g_result.height;
     if (rowOffset < 0 || rowCount <= 0 || uint32_t(rowOffset) >= h) return 0;
@@ -1440,6 +1464,7 @@ JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffse
                     line[x] = jint(0xFF000000u) | (jint(r) << 16) | (jint(g) << 8) | jint(b);
                 }
             });
+        if (g_live_generation.load(std::memory_order_relaxed) != was_generation) return 0;
         env->SetIntArrayRegion(dst, 0, jsize(tmp.size()), tmp.data());
         return jint(rows * w);
     }
@@ -1583,6 +1608,10 @@ JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffse
             }
         }
     });
+    // **Abandoned mid-pass.** The generation moved while the view layer was
+    // running: the frame was drawn for a parameter set the finger has already
+    // left, so its pixels are never handed to Java at all.
+    if (g_live_generation.load(std::memory_order_relaxed) != was_generation) return 0;
     env->SetIntArrayRegion(dst, 0, jsize(tmp.size()), tmp.data());
     return jint(rows * w);
 }

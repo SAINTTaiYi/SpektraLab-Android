@@ -1224,6 +1224,21 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native String nativeStageSnapshot(long sessionHandle);
     private static native int[] nativeProgressTick(long sessionHandle);
     private static native void nativeCancelRender(long sessionHandle);
+
+    /**
+     * **Marks the frame the live path is about to draw.**
+     *
+     * <p>`nativeCopyArgbRange` returns `0` instead of pixels when this counter
+     * has moved since the frame was announced: the parameter set that frame was
+     * rendered for is no longer the one on screen, and its view-layer pass is
+     * the most expensive part of a drag frame. Java reads `0` as "abandoned",
+     * not as an error -- the frame that superseded it is already in the queue.
+     */
+    public static void nativeBeginLiveGeneration() {
+        try { beginLiveGeneration(); } catch (Throwable ignored) { }
+    }
+
+    private static native void beginLiveGeneration();
     private static native int[] nativeGetSessionDimensions(long sessionHandle);
     private static native double nativeRenderToBuffer(long sessionHandle, String tier, ByteBuffer outBuffer, int outWidth, int outHeight);
     private static native int nativeGetLastRowStride();

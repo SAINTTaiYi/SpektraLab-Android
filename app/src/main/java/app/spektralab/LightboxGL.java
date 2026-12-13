@@ -61,10 +61,21 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
 
     private volatile boolean active;
     private volatile boolean live;
+    /**
+     * **Has the first frame actually been shown?**
+     *
+     * <p>`live` goes true on the GL thread the moment `eglSwapBuffers` returns;
+     * the view is still transparent at that instant (see `setActive`). `Stage`
+     * must keep drawing the canvas until the reveal has happened on the UI
+     * thread, or the page goes blank for a frame.
+     */
+    private volatile boolean revealed;
     private volatile boolean failed;
 
     LightboxGL(Context c, Archive A) {
         super(c);
+        engine.ctx = c == null ? null
+                : (c.getApplicationContext() == null ? c : c.getApplicationContext());
         view = new TextureView(c);
         view.setOpaque(true);
         view.setSurfaceTextureListener(this);
@@ -83,12 +94,17 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
      * (a mode switch, the way out) has to hand the page back to the canvas
      * immediately, or the fade-out runs over an empty stage.
      */
-    boolean isLive() { return active && live && !failed; }
+    boolean isLive() { return active && live && revealed && !failed; }
 
     /** Trail marks: which side of a surface lifecycle the process died on. */
     private void mark(String step) {
         DebugSink.text(TAG, step);
-        CrashTrail.mark(getContext(), "gl:" + step);
+        // **Written, not queued.** `mark` throttles and posts; a process that
+        // dies inside the driver never runs the post, which is how eight of
+        // these reports arrived with the trail stopping one step *before* the
+        // interesting one. These are five calls per session, so the cost of a
+        // synchronous write is nothing.
+        CrashTrail.markNow(getContext(), "gl:" + step);
     }
 
     // ── state pushed from the light table (UI thread) ─────────────────────
@@ -100,10 +116,14 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             // the call reaches the driver with a bad pointer. A picture that
             // cannot be uploaded is simply not uploaded -- the canvas keeps
             // drawing the frame while the GL view has nothing new to show.
-            final Bitmap.Config cfg = b.getConfig();
-            final boolean soft = !b.isRecycled()
-                    && (cfg == null || !"HARDWARE".equals(cfg.name()));
-            if (!soft) {
+            // **Only a plain ARGB_8888 goes to the driver.** `GLUtils.texImage2D`
+            // hands the bitmap's native pixel pointer straight to `glTexImage2D`;
+            // a HARDWARE bitmap has no such pointer, and a `null` config (which
+            // some providers do return) is not the same as a soft one. Copy
+            // anything that is not exactly what the upload wants.
+            final boolean plain = !b.isRecycled()
+                    && b.getConfig() == Bitmap.Config.ARGB_8888;
+            if (!plain) {
                 b = b.isRecycled() ? null : b.copy(Bitmap.Config.ARGB_8888, false);
             }
         }
@@ -134,8 +154,24 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
 
     void setActive(boolean on) {
         active = on;
-        setVisibility(on ? VISIBLE : GONE);
-        view.setVisibility(VISIBLE);
+        if (on) {
+            // **Visible, but transparent, until there is a frame to show.** A
+            // TextureView that hwui composites before its producer has drawn
+            // anything is the other half of this crash family: the surface
+            // exists, the buffer is empty, and several drivers fault on the
+            // first composite (SL-261212-54EE ends at `gl:first-frame`, one
+            // swap after the surface appears). With alpha 0 the view is
+            // skipped entirely; `Stage` keeps drawing the canvas underneath;
+            // the reveal happens in the first-frame post below.
+            revealed = false;
+            setAlpha(0f);
+            setVisibility(VISIBLE);
+            view.setVisibility(VISIBLE);
+        } else {
+            revealed = false;
+            setAlpha(0f);
+            setVisibility(GONE);
+        }
         if (painter != null) painter.wake();
         mark(on ? "active" : "inactive");
     }
@@ -190,6 +226,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         final Painter p = painter;
         painter = null;
         live = false;
+        revealed = false;
         if (p == null) return true;
         p.shutdown();
         p.quiesce(250);
@@ -252,6 +289,12 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         }
 
         @Override public void run() {
+            // **This thread had no stack for its own SIGSEGVs.** `sigaltstack`
+            // is per-thread; the handler installed at startup covers the main
+            // thread only, so every `lightbox-gl` crash arrived as
+            // 「reason=2 status=11」 with nothing under it. Arming it here is
+            // what turns the next report into a backtrace.
+            app.spektralab.engine.SpektraLabEngine.armCrashStack();
             if (!setup()) {
                 DebugSink.text(TAG, "egl setup failed: 0x" + Integer.toHexString(EGL14.eglGetError()));
                 failed = true;
@@ -274,6 +317,15 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
                         continue;
                     }
                     if (tw != engine.surfaceW || th != engine.surfaceH) engine.resize(tw, th);
+                    if (active && !engine.usable()) {
+                        // **A target the driver refused is not a frame.** Swapping
+                        // it would mark `live` and reveal a black TextureView over
+                        // the canvas; stand the pipeline down instead and let the
+                        // canvas keep the page.
+                        failed = true;
+                        mark("targets-unusable");
+                        break;
+                    }
                     if (active) {
                         frameLock.lock();
                         try {
@@ -294,7 +346,16 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
                                     live = true;
                                     mark("first-frame " + engine.surfaceW + "x" + engine.surfaceH);
                                     final FirstFrame cb = firstFrame;
-                                    if (cb != null) post(cb::onFirstFrame);
+                                    // **The reveal, on the UI thread, after the
+                                    // swap that produced the picture.** No
+                                    // animation: an alpha fade on an opaque
+                                    // TextureView asks hwui for a layer, which
+                                    // is the thing this is trying to avoid.
+                                    post(() -> {
+                                        revealed = true;
+                                        setAlpha(1f);
+                                        if (cb != null) cb.onFirstFrame();
+                                    });
                                 }
                             }
                         } finally {
@@ -672,6 +733,18 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
         private int fboA, texA, fboB, texB, fboC, texC;
         private boolean inited;
         boolean ready;
+        /** False when a render target failed completeness in `resize`. */
+        private boolean targetsOk = true;
+        /** Frames drawn on this thread; the first three are traced step by step. */
+        private int frames;
+        /** For the trail; set by the owning view at construction. */
+        android.content.Context ctx;
+
+        /** One step of the first frames, written to disk. */
+        private void step(String what) {
+            DebugSink.text(TAG, what);
+            CrashTrail.markNow(ctx, "gl:" + what);
+        }
         int surfaceW = 1, surfaceH = 1;
 
         private int locQuadP1, locQuadBlur, locQuadComp;
@@ -729,7 +802,15 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
 
         float[] tiltForProbe() { return new float[]{animTiltX, animTiltY}; }
 
-        void markDetached() { inited = false; ready = false; uploaded = null; }
+        /** Ready to draw, and every render target passed completeness. */
+        boolean usable() { return ready && targetsOk && surfaceW > 1 && surfaceH > 1; }
+
+        void markDetached() {
+            inited = false;
+            ready = false;
+            uploaded = null;
+            frames = 0;
+        }
 
         /** Probe only: a fixed, fully eased reflection so runs compare bit for bit. */
         void resetTiltForProbe() {
@@ -914,7 +995,24 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             fboA = attach(f[0], texA);
             fboB = attach(f[1], texB);
             fboC = attach(f[2], texC);
+            // **An incomplete target is a driver fault waiting to happen.** The
+            // report SL-261213-72F2 faults inside `libGLESv2_adreno` from a JNI
+            // entry point with a heap address; a colour attachment the driver
+            // refused is one of the ways a later draw reaches unmapped memory.
+            // Ask before drawing, and stand the pipeline down if it says no --
+            // `Stage` then keeps the canvas, which is a picture either way.
+            boolean complete = true;
+            for (int fb : new int[]{fboA, fboB, fboC}) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb);
+                final int st = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+                if (st != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                    complete = false;
+                    DebugSink.text(TAG, "fbo 0x" + Integer.toHexString(fb)
+                            + " incomplete 0x" + Integer.toHexString(st));
+                }
+            }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            targetsOk = complete;
         }
 
         private static int target(int tex, int w, int h) {
@@ -937,11 +1035,19 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
 
         // ── the frame ────────────────────────────────────────────────────
         void draw() {
-            if (!ready || surfaceW <= 1 || surfaceH <= 1) return;
+            if (!ready || !targetsOk || surfaceW <= 1 || surfaceH <= 1) return;
+            // **The first three frames are traced, one mark per step.** The
+            // crash report SL-261213-72F2 faults inside the Adreno driver from
+            // a JNI entry point, and the entry point has no exported name -- so
+            // the only way to name the call is to bracket them. Three frames is
+            // six writes, once per session.
+            final boolean trace = frames < 3;
+            if (trace) step("draw#" + frames);
             if (fboA == 0) resize(surfaceW, surfaceH);
 
             final Bitmap b = pendingPhoto;
             if (b != null && b != uploaded) {
+                if (trace) step("upload");
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, photoTex);
                 try {
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
@@ -977,6 +1083,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             GLES20.glColorMask(true, true, true, true);
 
+            if (trace) step("pass1");
             // ── pass 1 ──
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboA);
             GLES20.glViewport(0, 0, surfaceW, surfaceH);
@@ -1000,6 +1107,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             final int bw = Math.max(2, surfaceW / 2);
             final int bh = Math.max(2, surfaceH / 2);
 
+            if (trace) step("pass2");
             // ── pass 2: horizontal highlight extraction ──
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboB);
             GLES20.glViewport(0, 0, bw, bh);
@@ -1012,6 +1120,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             GLES20.glUniform1f(uBExtract, 1f);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
+            if (trace) step("pass3");
             // ── pass 3: vertical blur ──
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboC);
             GLES20.glViewport(0, 0, bw, bh);
@@ -1021,6 +1130,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             GLES20.glUniform1f(uBExtract, 0f);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
+            if (trace) step("pass4");
             // ── pass 4: composite + loupe + tone map ──
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
             GLES20.glViewport(0, 0, surfaceW, surfaceH);
@@ -1042,6 +1152,7 @@ final class LightboxGL extends FrameLayout implements TextureView.SurfaceTexture
             GLES20.glUniform1f(uCLoupeMag, loupeMag);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             GLES20.glUseProgram(0);
+            ++frames;
         }
 
         private void bindQuad(int prog, int loc) {

@@ -107,6 +107,25 @@ static void throw_runtime(JNIEnv* env, const char* fmt, ...) {
 static spk::io::RawDecodeCache g_raw_cache;
 static std::mutex g_raw_cache_mutex;
 
+// **The two decode-time stages the Java side has always been able to set.**
+// `CaptureSharpenParams` / `DenoiseParams` have been parameters of
+// `RawDecodeCache::decode` since the deconvolution landed, but nothing ever
+// handed them in: `SpektraLabEngine.setCaptureSharpen()` / `setDenoise()` are
+// declared native and had no implementation, so every import logged
+// `UnsatisfiedLinkError` and both controls did nothing at all. Strength 0 is
+// the structural bypass, which is also the default, so an app that never
+// touches them decodes exactly as before.
+static std::mutex g_pre_mutex;
+static spk::io::CaptureSharpenParams g_capture_sharpen;   // strength 0 = bypass
+static spk::io::DenoiseParams g_denoise;                  // strength 0 = bypass
+
+/** A copy for this decode; the mutex is only held long enough to copy two PODs. */
+static void decode_pre_params(spk::io::CaptureSharpenParams* cs, spk::io::DenoiseParams* dn) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    *cs = g_capture_sharpen;
+    *dn = g_denoise;
+}
+
 // **A big allocation inside the engine throws, and nothing caught it.**
 //
 // `std::vector` running out of memory raises `std::bad_alloc`; it escaped
@@ -132,6 +151,35 @@ static std::mutex g_raw_cache_mutex;
 JNI(void, nativeClearRawCache)(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
     g_raw_cache.clear();
+}
+
+// **Changing either one invalidates the kept file.** `RawDecodeCache` reuses an
+// unpacked frame keyed on the path, its mtime and the decode cap -- these two
+// stages are not in that key, so without the clear below a control moved after
+// the first decode would return the already-decoded (unsharpened) pixels.
+JNI(void, nativeSetCaptureSharpen)(JNIEnv*, jclass, jfloat strength, jfloat radius, jfloat threshold) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    const double s0 = g_capture_sharpen.strength, r0 = g_capture_sharpen.radius;
+    const double t0 = g_capture_sharpen.threshold;
+    g_capture_sharpen.strength = std::max(0.0, double(strength));
+    g_capture_sharpen.radius = std::max(0.0, double(radius));
+    g_capture_sharpen.threshold = double(threshold);
+    if (s0 != g_capture_sharpen.strength || r0 != g_capture_sharpen.radius
+            || t0 != g_capture_sharpen.threshold) {
+        std::lock_guard<std::mutex> cache(g_raw_cache_mutex);
+        g_raw_cache.clear();
+    }
+}
+
+JNI(void, nativeSetDenoise)(JNIEnv*, jclass, jfloat strength, jfloat luma) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    const double s0 = g_denoise.strength, l0 = g_denoise.luma;
+    g_denoise.strength = std::max(0.0, double(strength));
+    g_denoise.luma = double(luma);
+    if (s0 != g_denoise.strength || l0 != g_denoise.luma) {
+        std::lock_guard<std::mutex> cache(g_raw_cache_mutex);
+        g_raw_cache.clear();
+    }
 }
 
 static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
@@ -161,9 +209,14 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
     // and still more pixels than the session will keep.
     bool ok;
     {
+        spk::io::CaptureSharpenParams cs{};
+        spk::io::DenoiseParams dn{};
+        decode_pre_params(&cs, &dn);
         std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
         ok = g_raw_cache.decode(path, user_mul, raw, error,
-                                size_t(maxPixels > 0 ? maxPixels : 0));
+                                size_t(maxPixels > 0 ? maxPixels : 0),
+                                cs.strength > 0.0 ? &cs : nullptr,
+                                dn.strength > 0.0 ? &dn : nullptr);
     }
     env->ReleaseStringUTFChars(filePath, path);
     const double decode_ms = std::chrono::duration<double, std::milli>(
@@ -401,9 +454,14 @@ JNI(jlong, nativeOpenRawRows)(JNIEnv* env, jclass, jlong engineHandle, jstring f
     spk::io::RawDecodeThreadScope scope;
     bool ok;
     {
+        spk::io::CaptureSharpenParams cs{};
+        spk::io::DenoiseParams dn{};
+        decode_pre_params(&cs, &dn);
         std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
         ok = g_raw_cache.decode(path, nullptr, raw, error,
-                                size_t(maxPixels > 0 ? maxPixels : 0));
+                                size_t(maxPixels > 0 ? maxPixels : 0),
+                                cs.strength > 0.0 ? &cs : nullptr,
+                                dn.strength > 0.0 ? &dn : nullptr);
     }
     env->ReleaseStringUTFChars(filePath, path);
     if (!ok) {

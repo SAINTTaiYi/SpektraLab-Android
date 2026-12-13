@@ -2074,3 +2074,61 @@ SPTV 水印没有写进 fotufilm 成片	The SPTV watermark was not written into 
 溢光晕染	Light wrap
 片基微翘	Film curl
 光感微调滑杆	Optics fader
+增量更新 · %s MB	Delta update · %s MB
+下载更新 · %s MB	Download update · %s MB
+暂停下载	Pause
+继续下载 (断点续传)	Resume (HTTP Range)
+正在合成并校验...	Synthesizing and verifying...
+稍后安装	Install later
+点击安装 ↗	Install ↗
+■ 连接更新源超时 · 已缓存 %d%% (%s MB)	■ Update source timed out · %d%% cached (%s MB)
+请确认代理已开启后重试，或切换浏览器手动下载	Check that the proxy is on, or download in a browser
+浏览器下载 ↗	Open in browser ↗
+继续下载 (%d%%)	Resume (%d%%)
+■ 差分合成校验未通过 · 已自动切换完整包	■ Delta verification failed · switched to full package
+■ 完整包校验未通过 · 文件可能损坏	■ Full package failed verification · file may be damaged
+本地安装包签名/基底与补丁不匹配，建议直接下载完整包	The installed base and the patch do not match; download the full package
+请重新下载；若反复出现，请用浏览器手动下载	Please retry; if it keeps happening, download in a browser
+下载完整包 · %s MB	Download full package · %s MB
+HDIFF 增量	HDIFF DELTA
+FULL 完整包	FULL PACKAGE
+跨多版本直下	Direct full download
+手动链接 ▴	Manual link ▴
+手动链接 ▾	Manual link ▾
+01 下载完整包	01 Download full
+01 下载补丁	01 Download patch
+02 差分合成	02 Apply delta
+03 校验就绪	03 Verify & ready
+已暂停 · 已缓存 %s MB (Range 断点续传)	Paused · %s MB cached (HTTP Range)
+HDiffPatch · 合成 base.apk + patch.hdiff	HDiffPatch · base.apk + patch.hdiff
+SHA-256 · %s 校验中	SHA-256 · verifying %s
+■ 安装包就绪 · %s MB	■ Package ready · %s MB
+SHA-256 一致	SHA-256 verified
+已缓存至私有目录	cached in app storage
+安装器没有打开，请稍后再试	The installer did not open; please try again
+■ %s 已就绪 · 点击安装	■ %s is ready · tap to install
+■ 正在后台下载 %s · 点击查看进度	■ Downloading %s in the background · tap for progress
+■ %s 下载已暂停 · 点击继续	■ %s download paused · tap to resume
+■ %s 校验失败 · 点击处理	■ %s verification failed · tap to fix
+■ %s 更新中断 · 点击继续下载	■ %s update interrupted · tap to resume
+差分 %s MB (原 %s MB · 省 %d%%)	delta %s MB (was %s MB · %d%% saved)
+完整包 %s MB	full %s MB
+打开 ↗	Open ↗
+■ 增量下载失败 · 已缓存 %d%% (%s MB)	■ Delta download failed · %d%% cached (%s MB)
+■ 完整包下载中断 · 已缓存 %d%% (%s MB)	■ Full package interrupted · %d%% cached (%s MB)
+可以直接在应用内下载完整包并安装，不需要浏览器	Download the full package in the app — no browser needed
+已下载的部分会保留，可以继续下载	The bytes already downloaded are kept
+继续增量 (%d%%)	Resume delta (%d%%)
+■ 增量包校验未通过 · 请下载完整包	■ Delta verification failed · download the full package
+完整包在应用内下载并校验，安装前不会打开浏览器	The full package is downloaded and verified in the app
+请重新下载完整包；同名缓存会被覆盖	Download the full package again; the cached file is replaced
+重新下载完整包 · %s MB	Download full package again · %s MB
+作者未附对比图	The author attached no comparison photo
+已公开 · 这张照片本机读不到，没有附对比图	Published · this photo cannot be read here, so no comparison was attached
+已公开 · 对比图未传上，可点重试	Published · the comparison did not upload, tap to retry
+重试对比图	Retry comparison
+对比图载入中…	Loading the author's pair…
+对比图载入失败	The author's pair failed to load
+作者对比图	Author's pair
+滑杆声音	Slider sound
+拖滑杆、拨盘时的咔哒声	The detent click while dragging a slider or dial

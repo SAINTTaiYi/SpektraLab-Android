@@ -53,10 +53,11 @@ aapt package -f -m -M AndroidManifest.xml -S res -A assets -I "$SDK/platforms/an
   -0 lz -F "$OUT" >/dev/null
 python3 - "$OUT" "$TMP" <<'PY'
 from pathlib import Path
-import zipfile, sys
+import os, zipfile, sys
 src=Path(sys.argv[1])
 out=Path(sys.argv[2])
 root=Path.home()/'SpektraLab-apk'
+store_so = os.environ.get('SPK_STORE_SO', '0') != '0'
 
 lib=root/'app/build/apk/lib/arm64-v8a'
 with zipfile.ZipFile(src) as a, zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
@@ -75,6 +76,16 @@ with zipfile.ZipFile(src) as a, zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as
         if i.filename.endswith('.lz'):
             z.writestr(i, a.read(i.filename), compress_type=zipfile.ZIP_STORED)
             continue
+        # **Native libraries are STORED, not deflated.** A one-line Java change
+        # cannot move them, but a one-line engine change rewrites the whole
+        # deflate stream of a 3 MB .so and turns a 2 MB patch into a 9 MB one.
+        # Uncompressed, the bytes of the next build still cover the bytes of
+        # this one, which is what an app-update delta is for. The cost is real
+        # -- the package is ~11 MB larger -- and it is paid once per new
+        # install; the saving is paid on every update after it.
+        if store_so and i.filename.startswith('lib/') and i.filename.endswith('.so'):
+            z.writestr(i, a.read(i.filename), compress_type=zipfile.ZIP_STORED)
+            continue
         z.writestr(i,a.read(i.filename))
     if skipped:
         print('skip DI tables:', skipped)
@@ -82,8 +93,19 @@ with zipfile.ZipFile(src) as a, zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as
     for f in sorted(lib.iterdir()):
         if f.is_file():
             print('pack',f.name,f.stat().st_size)
-            z.write(f,'lib/arm64-v8a/'+f.name)
+            z.write(f,'lib/arm64-v8a/'+f.name,
+                    compress_type=zipfile.ZIP_STORED if store_so else zipfile.ZIP_DEFLATED)
 PY
+# **Page-align before signing, not after.** A STORED .so has to start on a
+# 16 KiB boundary for `extractNativeLibs` and for the loader's mmap; `zipalign`
+# moves bytes, so it runs before the signature that covers them. apksigner's
+# signing block goes between the data and the central directory and leaves the
+# entry offsets alone.
+if [ "${SPK_STORE_SO:-0}" = "0" ]; then
+  echo "SPK_STORE_SO=0: .so left deflated (smaller package, bigger engine patches)"
+fi
+zipalign -f -P 16 4 "$TMP" "$TMP.aligned"
+mv "$TMP.aligned" "$TMP"
 # v1 as well as v2/v3: apksigner skips JAR signing at minSdk 24 by default,
 # and a few OEM installers still refuse a v2-only package.
 apksigner sign --ks "$ROOT/debug.keystore" --ks-pass pass:android --key-pass pass:android \

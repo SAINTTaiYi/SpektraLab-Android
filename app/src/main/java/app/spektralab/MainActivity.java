@@ -868,6 +868,7 @@ public class MainActivity extends Activity {
         // Same contract: every bar reads the static at draw time, so setting it
         // before the first panel is built is enough.
         DialBar.setStyle(getSharedPreferences("ui", MODE_PRIVATE).getInt("slider_style", 0));
+        Ticker.setEnabled(getSharedPreferences("ui", MODE_PRIVATE).getBoolean("dial_sound", true));
         // **The engine is a per-photograph decision, never a remembered one.**
         //
         // It used to be read back from the preferences, and a remembered "spk"
@@ -928,6 +929,13 @@ public class MainActivity extends Activity {
         // apiece; nothing else in the app costs that much to produce, and nothing
         // else can be produced before a photograph exists. See `startBootWarm`.
         startBootWarm();
+        // Old `.part` / `.tmp` files from an update that never finished; a
+        // quiet worker, because it touches the cache, not the screen.
+        new Thread(() -> {
+            try { UpdateManager.cleanOld(this); } catch (Throwable t) {
+                DebugSink.text("update", "clean: " + t);
+            }
+        }, "update-clean").start();
         // **The album page fills while the splash is still up.** `showLibrary`
         // used to be the first thing to ask for the roll and the sixty cells, so
         // the three seconds of splash bought nothing and the page cleared into a
@@ -946,10 +954,10 @@ public class MainActivity extends Activity {
         // the photograph arrives.
         new android.os.Handler(android.os.Looper.getMainLooper()).post(this::restoreSessionState);
 
-        // Silent, and late enough not to compete with the first import. It only
-        // speaks when there is a newer build than this one.
-        new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(() -> UpdateCheck.check(this, false), 3000);
+        // **The splash tells us when the window is really ready.** Checking
+        // before it lifts put a dialog over the plate; checking three seconds
+        // after it lifted meant the first two seconds of the home page were
+        // spent not knowing. `Splash.onDone` now starts the check.
         // Once per build, and late enough that the canvas has settled first.
         maybeShowFeedbackGroup();
         // The settings page is forty views of `label()` + font spans. Built here,
@@ -1570,6 +1578,18 @@ public class MainActivity extends Activity {
         private static final long MIN_GAP_MS = 60;
 
         private static Ticker shared;
+        /**
+         * Off is off: no pool, no stream, no click.
+         *
+         * <p>Most phones answer a slider with haptics only, and the click on a
+         * speaker in a quiet room is the one sound this app makes. It is a
+         * preference now (设置 → 外观 → 滑杆声音), read at every play so the
+         * switch takes effect on the next notch.
+         */
+        private static volatile boolean enabled = true;
+
+        static void setEnabled(boolean on) { enabled = on; }
+
         private final android.media.SoundPool pool;
         private final int[] ids = new int[5];
         private long lastAt = -10000;
@@ -1618,6 +1638,7 @@ public class MainActivity extends Activity {
         private boolean armed;
 
         void play(int kind) {
+            if (!enabled) return;
             if (pool == null || ids[kind] == 0) return;
             final long now = android.os.SystemClock.uptimeMillis();
             final long gap = now - lastAt;
@@ -2691,9 +2712,21 @@ public class MainActivity extends Activity {
         GpsExif.Fix gps;
         /** Last import/edit/open, epoch ms; the album's 最近编辑 date. */
         long added;
+        /**
+         * **The frame, not just the file.**
+         *
+         * <p>Two frames can be cut from the same URI -- the same photograph
+         * imported twice, a duplicate pick, a repaired chip that points at a
+         * copy -- and the album addressed frames by URI only, so the *older*
+         * copy answered for both and 01 opened the first one whichever cell was
+         * tapped. This number is assigned once, survives the session file, and
+         * is what `Library.Item` carries back. Zero means "saved before it".
+         */
+        long sid;
         Frame(Uri uri, boolean raw, String name) {
             this.uri = uri; this.raw = raw; this.name = name;
             this.added = System.currentTimeMillis();
+            this.sid = nextFrameSid();
         }
     }
     /**
@@ -3317,8 +3350,11 @@ public class MainActivity extends Activity {
                 if (b == null) continue;
                 any = true;
                 runOnUiThread(() -> {
+                    // **Every frame cut from this file, not just the first.**
+                    // With a `break` the second copy of a re-imported picture
+                    // kept an empty chip while the first one got the thumbnail.
                     for (Frame f : frames) {
-                        if (f.uri.equals(uri)) { f.thumb = b; break; }
+                        if (f.uri.equals(uri) && f.thumb == null) f.thumb = b;
                     }
                 });
             }
@@ -3367,6 +3403,7 @@ public class MainActivity extends Activity {
                 o.put("raw", f.raw);
                 o.put("name", f.name == null ? "" : f.name);
                 o.put("added", f.added);
+                o.put("sid", f.sid);
                 o.put("look", lookToJson(f.look));
                 o.put("orig", f.original);
                 if (f.liveClip != null) {
@@ -3428,6 +3465,11 @@ public class MainActivity extends Activity {
                     frame.liveClip = lc;
                     frame.liveTsUs = o.optLong("lts", 0L);
                 }
+                // **The chip the user will tap, by the number it was filed
+                // under.** A session written before this field keeps the fresh
+                // one the constructor just gave it.
+                final long savedSid = o.optLong("sid", 0L);
+                if (savedSid != 0L) frame.sid = savedSid;
                 frame.thumb = readThumbCached(uri);
                 if (frame.thumb == null) missingThumbs.add(uri);
                 frame.added = o.optLong("added", 0L);
@@ -3480,6 +3522,14 @@ public class MainActivity extends Activity {
             try { DebugSink.text("session", "restore failed: " + t); } catch (Throwable ignored) { }
             return false;
         }
+    }
+
+    /** One tick per frame; the low bits keep two creations in the same ms apart. */
+    private static final java.util.concurrent.atomic.AtomicLong SID_TICK =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    private static long nextFrameSid() {
+        return (System.currentTimeMillis() << 12) | (SID_TICK.incrementAndGet() & 0xfffL);
     }
 
     private final java.util.List<Frame> frames = new java.util.ArrayList<>();
@@ -4178,6 +4228,17 @@ public class MainActivity extends Activity {
     /** 停手之后那一帧的长边 —— "能看清"的那一档。 */
     private static final int LIVE_LONG_EDGE = 800;
     /**
+     * **Every live knob is a switch, and all of them are on.** A regression
+     * hunt pins one of them off instead of editing code.
+     */
+    private static final boolean RT_SCALE = envOn("SPK_PREVIEW_ADAPTIVE", true);
+    private static final boolean RT_LATEST_WINS = envOn("SPK_PREVIEW_LATEST_WINS", true);
+    private static final boolean RT_DEFER_RELEASE = envOn("SPK_PREVIEW_RELEASE_DEFER", true);
+    /** 90 ms: longer than a double tap, shorter than the eye noticing a delay. */
+    private static final long RELEASE_REFINE_MS = 90;
+    /** Live scratch bitmaps kept per size: one rendering, one on screen, one spare. */
+    private static final int LIVE_BITMAP_SLOTS = 3;
+    /**
      * 手指还在动的时候那一帧的长边。
      *
      * <p>**工作量就是像素数，所以这是整条实时预览最重要的一个数字。** 现场日志
@@ -4870,6 +4931,36 @@ public class MainActivity extends Activity {
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
         } catch (Throwable ignored) { }
+    }
+
+    /** One line for the photo strip, in shared storage, where a terminal can
+     *  read it while nothing has a network.
+     *
+     *  <p>The strip's own bugs are about *which chip* a tap came from and what
+     *  index it resolved to, and neither survives into an error report: the
+     *  ring keeps the last sixty-four steps, and a screenshot cannot say where
+     *  the finger landed. This file can, and it needs no upload. */
+    private static void diagStrip(String line) {
+        if (line == null) return;
+        try {
+            final java.io.File dir = new java.io.File("/sdcard/Android/media/app.spektralab");
+            if (!dir.isDirectory()) dir.mkdirs();
+            final java.io.File f = new java.io.File(dir, "strip.txt");
+            if (f.length() > 24L * 1024L) f.delete();
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f, true)) {
+                out.write(((android.os.SystemClock.elapsedRealtime() / 1000L) + "s "
+                        + line + "\n").getBytes("UTF-8"));
+            }
+        } catch (Throwable t) {
+            // A diagnostic that throws is worse than one that is missing; the
+            // ring is enough of a note that it failed.
+            DebugSink.text("strip", "diag: " + t);
+        }
+    }
+
+    private static String tailOf(String s, int n) {
+        if (s == null) return "";
+        return s.length() <= n ? s : s.substring(s.length() - n);
     }
 
     static {
@@ -15254,6 +15345,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideLibrary() {
+        hideUpdateBanner();
         if (library == null || !libraryShown) return;
         libraryShown = false;
         library.setVisibility(View.GONE);
@@ -15268,12 +15360,27 @@ public class MainActivity extends Activity {
      */
     private void openLibraryItem(Library.Item item) {
         if (item == null) return;
+        // **By the frame first.** Two frames from one file share a URI, so the
+        // loop below always found the older copy and the page opened the first
+        // photograph of the pair whichever cell was tapped (SL-261213-4727's
+        // shape). The sid says which copy the cell was drawn from.
+        if (item.sid != 0L) {
+            for (int i = 0; i < frames.size(); ++i) {
+                if (frames.get(i).sid == item.sid) {
+                    diagStrip("album sid=" + item.sid + " at=" + i + "/" + frames.size());
+                    loadImage(item.uri, i);
+                    return;
+                }
+            }
+        }
         for (int i = 0; i < frames.size(); ++i) {
             if (frames.get(i).uri.equals(item.uri)) {
+                diagStrip("album uri at=" + i + "/" + frames.size() + " sid=" + item.sid);
                 loadImage(item.uri, i);
                 return;
             }
         }
+        diagStrip("album new n=" + frames.size() + " sid=" + item.sid);
         loadImage(item.uri, -1);
     }
 
@@ -15503,9 +15610,11 @@ public class MainActivity extends Activity {
             // `picture` is the print this frame produced, when one exists: a
             // file of ours, sharp, and the only thing left of a frame whose
             // source has gone.
-            out.add(new Library.Item(f.uri, f.name,
+            final Library.Item cell = new Library.Item(f.uri, f.name,
                     filmId.isEmpty() ? "" : prettyStock(filmId), filmId, printId, "", f.added,
-                    0, 0, tw, th, f.thumb, exportOfSource.get(f.uri.toString())));
+                    0, 0, tw, th, f.thumb, exportOfSource.get(f.uri.toString()));
+            cell.sid = f.sid;
+            out.add(cell);
         }
         // 最近编辑 means the latest edit first, not the order the strip was opened.
         java.util.Collections.sort(out, (a, b) -> Long.compare(b.added, a.added));
@@ -16085,6 +16194,8 @@ public class MainActivity extends Activity {
                 armedRecipe = r;
                 hideLibrary();
                 showArmedBar(r.title);
+                diagStrip("armed " + r.id + " n=" + frames.size() + " cur=" + currentFrame
+                        + " canvas=" + (canvasFrame == null ? "-" : frames.indexOf(canvasFrame)));
                 CrashTrail.markNow(MainActivity.this, "recipe:armed " + r.id);
                 DebugSink.text("recipe", "armed " + r.id + " · " + r.title);
             }
@@ -16945,6 +17056,30 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Are these two pictures the same framing?
+     *
+     * <p>**Two pictures that do not share a frame cannot be compared.** The
+     * export writes the *cropped* picture (SL-261212-6A16: source 5456x3632,
+     * `geometry_crop_w` 0.8885 -> 4848x3632, aspect 1.335) while the canvas
+     * bitmap on hand was rendered before that crop (aspect 1.502). Squashing
+     * both into one 48-column box moves every feature by 11 % of the width, and
+     * the measurement reads exactly what it read there: NCC 0.749, meanGap 15.9
+     * -- two numbers that say "different picture" about a file that was right.
+     * The verdict deleted it, the retry could not differ, and the user was left
+     * with 「导不出」.
+     *
+     * <p>2 % is a whole crop step on any of the gates and two orders of
+     * magnitude above what a resample can move an aspect ratio. A rebate or a
+     * print frame grows both sides and therefore keeps it.
+     */
+    static boolean sameFraming(int fileW, int fileH, int canvasW, int canvasH) {
+        if (fileW <= 0 || fileH <= 0 || canvasW <= 0 || canvasH <= 0) return false;
+        final double a = (double) fileW / fileH;
+        final double b = (double) canvasW / canvasH;
+        return Math.abs(a / b - 1.0) <= 0.02;
+    }
+
+    /**
      * The same measurement, against the picture the canvas is actually showing.
      *
      * <p>**Below 100 % the export is not the print, so the print is the wrong
@@ -16982,6 +17117,13 @@ public class MainActivity extends Activity {
             o.inSampleSize = sample;
             final Bitmap bm = BitmapFactory.decodeFile(path, o);
             if (bm == null) return new double[]{-1, -1};
+            if (!sameFraming(bm.getWidth(), bm.getHeight(),
+                             canvas.getWidth(), canvas.getHeight())) {
+                // **A different crop is not a different picture.** Say we do not
+                // know rather than condemn a file the canvas cannot vouch for.
+                bm.recycle();
+                return new double[]{-1, -1};
+            }
             final int gw = 48;
             final int gh = Math.max(8, Math.round(gw * (float) bm.getHeight() / bm.getWidth()));
             final Bitmap a = Bitmap.createScaledBitmap(bm, gw, gh, true);
@@ -17019,11 +17161,14 @@ public class MainActivity extends Activity {
             }
             if (da <= 1e-9 || db <= 1e-9) return new double[]{-1, -1};
             final double ncc = num / Math.sqrt(da * db);
-            // **A diluted export whose overlay was never built cannot be
-            // compared on tone** -- the file carries a blend and this side only
-            // has the print. Structure is still measurable; the gap is not, and
-            // guessing it would delete correct files for a second time.
-            if (diluted && noOverlay) return new double[]{ncc, -1};
+            // **An export whose overlay was never built cannot be compared on
+            // tone** -- the file may carry a blend (or, at 100, not) and this
+            // side only has the print. Structure is still measurable; the gap
+            // is not. SL-261213-55BD: 1.7.8ep wrote `mixed: yes`, the canvas
+            // overlay was null, and the gap read 18.9 -- nineteen levels of a
+            // difference the check had no way to reconstruct. It deleted the
+            // file and told the user the picture was broken.
+            if (noOverlay) return new double[]{ncc, -1};
             return new double[]{ncc, Math.abs(ma - mb)};
         } catch (Throwable t) {
             return new double[]{-1, -1};
@@ -17368,6 +17513,74 @@ public class MainActivity extends Activity {
                 .start();
         inAppToast.removeCallbacks(hideUiToast);
         inAppToast.postDelayed(hideUiToast, 2200);
+    }
+
+    // ---------------------------------------------------------------- update strip
+
+    private android.widget.LinearLayout updateBanner;
+    private android.widget.TextView updateBannerText;
+    private android.view.View updateBannerLine;
+
+    /**
+     * **The one place a background update may speak.**
+     *
+     * <p>Not a system toast, not a second dialog: a 0 dp strip under the status
+     * bar with a 3 dp edge, the same geometry as every other notice in this
+     * app. It is added last to `uiRoot` and never consumes a tap outside its
+     * own bounds. The sheet is a Dialog window, so while it is open this strip
+     * is hidden -- one statement of progress at a time.
+     */
+    boolean updateBannerAllowed() { return libraryShown; }
+
+    void showUpdateBanner(final CharSequence message, final boolean ready, final Runnable click) {
+        if (!libraryShown) return;
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread(() -> showUpdateBanner(message, ready, click));
+            return;
+        }
+        if (uiRoot == null) return;
+        final int d = dp(1);
+        if (updateBanner == null) {
+            updateBanner = new android.widget.LinearLayout(this);
+            updateBanner.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            updateBanner.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            updateBanner.setBackgroundColor(UI_PAPER);
+            updateBannerLine = new android.view.View(this);
+            updateBanner.addView(updateBannerLine,
+                    new android.widget.LinearLayout.LayoutParams(dp(3), -1));
+            updateBannerText = label("", 10.5f, UI_INK, tfHan);
+            updateBannerText.setSingleLine(true);
+            updateBannerText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            updateBannerText.setPadding(dp(11), 0, dp(8), 0);
+            updateBanner.addView(updateBannerText,
+                    new android.widget.LinearLayout.LayoutParams(0, -2, 1f));
+            final android.widget.TextView open = label(Lang.t("打开 ↗"), 10f, UI_BLUE, tfMono);
+            open.setPadding(dp(6), 0, dp(12), 0);
+            updateBanner.addView(open, new android.widget.LinearLayout.LayoutParams(-2, -2));
+            final android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    -1, dp(36), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+            lp.leftMargin = dp(16);
+            lp.rightMargin = dp(16);
+            lp.topMargin = dp(8);
+            uiRoot.addView(updateBanner, lp);
+        }
+        updateBannerLine.setBackgroundColor(ready ? (darkTheme ? 0xFF2BB673 : 0xFF0B7A54) : UI_BLUE);
+        updateBannerText.setText(message);
+        updateBanner.setOnClickListener(v -> { if (click != null) click.run(); });
+        if (updateBanner.getVisibility() != View.VISIBLE) {
+            updateBanner.setVisibility(View.VISIBLE);
+            updateBanner.setAlpha(0f);
+            updateBanner.setTranslationY(-dp(8));
+            updateBanner.animate().alpha(1f).translationY(0f).setDuration(180).start();
+        }
+        updateBanner.bringToFront();
+    }
+
+    void hideUpdateBanner() {
+        if (updateBanner != null && updateBanner.getVisibility() == View.VISIBLE) {
+            updateBanner.animate().cancel();
+            updateBanner.setVisibility(View.GONE);
+        }
     }
 
     /**
@@ -19270,7 +19483,11 @@ public class MainActivity extends Activity {
             // display transform that only a raw decode can supply, and a JPEG
             // went through it twice and came back white (`sourcePixelsForMix`).
             final boolean bordered = strengthMixBlocked(w, h);
-            final android.graphics.Bitmap mixSrc = bordered ? null : sourceBitmapForMix(w, h, false);
+            // **At 100 there is no mix**, and saying otherwise put a lie into
+            // the self-check: it asked for the overlay, found none (the canvas
+            // never built one), and measured the file against the print.
+            final android.graphics.Bitmap mixSrc = (bordered || !strengthMixActive())
+                    ? null : sourceBitmapForMix(w, h, false);
             // The file about to be written, recorded for the self-check below:
             // `null` here means these pixels are the print itself.
             lastExportMixed = mixSrc != null;
@@ -19327,6 +19544,17 @@ public class MainActivity extends Activity {
      * column is not maintained here, and the log says so instead of being read
      * as "our file was rejected".
      */
+    /**
+     * **A "no column" ROM answers the same way on every launch.**
+     *
+     * <p>`is_motion_photo` is asked for by name because the public SDK does not
+     * export it; a provider that does not know it throws
+     * `IllegalArgumentException: Invalid column is_motion_photo`. That throw is
+     * the answer, not a failure -- but written verbatim it reads as a bug on
+     * every start (SL-261213-D662). One line per process says what it means.
+     */
+    private static boolean motionColumnSaid;
+
     private void probeMotionPhotoColumn() {
         if (android.os.Build.VERSION.SDK_INT < 34) return;
         new Thread(() -> {
@@ -19364,7 +19592,14 @@ public class MainActivity extends Activity {
                 DebugSink.text("motion-photo", "column: " + yes + "/" + total
                         + " of the newest images are flagged" + names);
             } catch (Throwable t) {
-                DebugSink.text("motion-photo", "column: " + t);
+                final String m = String.valueOf(t);
+                final boolean unknown = m.contains("Invalid column") || m.contains("no such column");
+                if (!motionColumnSaid) {
+                    motionColumnSaid = true;
+                    DebugSink.text("motion-photo", unknown
+                            ? "column: this ROM does not maintain is_motion_photo (expected; the LIVE badge uses XMP)"
+                            : "column: " + m);
+                }
             } finally {
                 if (c != null) try { c.close(); } catch (Throwable t2) { }
             }
@@ -19397,7 +19632,14 @@ public class MainActivity extends Activity {
                     if (i >= 0 && !c.isNull(i)) v = c.getInt(i);
                 }
             } catch (Throwable t) {
-                if (attempt == 0) DebugSink.text("motion-photo", "written: " + t);
+                final String m = String.valueOf(t);
+                if (attempt == 0 && !motionColumnSaid) {
+                    motionColumnSaid = true;
+                    DebugSink.text("motion-photo", m.contains("Invalid column")
+                            || m.contains("no such column")
+                            ? "written: this ROM does not maintain is_motion_photo (expected)"
+                            : "written: " + m);
+                }
             } finally {
                 if (c != null) try { c.close(); } catch (Throwable t2) { }
             }
@@ -19758,7 +20000,14 @@ public class MainActivity extends Activity {
     private void requestStrengthSource(int w, int h) {
         if (strengthSrcBusy || strengthSrcDead || w <= 0 || h <= 0) return;
         final Bitmap preview = beforeBitmap;
-        if (preview == null || preview.isRecycled()) return;
+        if (preview == null || preview.isRecycled()) {
+            // **Said out loud.** A canvas that quietly stops blending looks
+            // exactly like a dial that does nothing, and the export then mixes
+            // against a source this side never had.
+            try { DebugSink.text("strength", "overlay: no source bitmap"); }
+            catch (Throwable t) { DebugSink.text("strength", "overlay log: " + t); }
+            return;
+        }
         strengthSrcBusy = true;
         final long t0 = nowMs();
         try {
@@ -20048,6 +20297,13 @@ public class MainActivity extends Activity {
                     showInAppToast("批量导出中，等它跑完再换图");
                     return;
                 }
+                diagStrip("tap child=" + thumbStrip.indexOfChild(v)
+                        + " at=" + frames.indexOf(frame) + " n=" + frames.size()
+                        + " x=" + Math.round(v.getX()) + " w=" + v.getWidth()
+                        + " scroll=" + (thumbScroll == null ? -1 : thumbScroll.getScrollX())
+                        + " fold=" + Math.round(shelfFold * 100f)
+                        + " folded=" + shelfCollapsed
+                        + " name=" + (frame.name == null ? "?" : frame.name));
                 reopenFrame(frames.indexOf(frame));
             });
             box.setOnLongClickListener(v -> {
@@ -20085,6 +20341,17 @@ public class MainActivity extends Activity {
         }
         updateShelfHandle();
         updateShelfVisibility();
+        // **Who is on which chip, on the card.** If the tap resolves to a
+        // different index than the child it came from, this line says so --
+        // and it can be read from a terminal, with no network.
+        final StringBuilder roster = new StringBuilder();
+        for (int i = 0; i < frames.size(); ++i) {
+            final Frame f = frames.get(i);
+            roster.append(i).append(':').append(f.sid).append(':')
+                    .append(tailOf(f.uri == null ? "" : f.uri.toString(), 16)).append(' ');
+        }
+        diagStrip("strip n=" + frames.size() + " cur=" + currentFrame
+                + " kids=" + thumbStrip.getChildCount() + " | " + roster);
         // 缩略图是新的，而它们的位置要等排完版才知道：那时按当前的 `p` 再算一遍。
         thumbStrip.post(() -> {
             if (shelfFoldAnim == null || !shelfFoldAnim.isRunning()) applyShelfFold(shelfFold);
@@ -20197,10 +20464,35 @@ public class MainActivity extends Activity {
     /** Re-open a frame from the strip. Same entry point the picker uses, so a
      *  RAW chip and a JPEG chip take exactly the roads they took the first time. */
     private void reopenFrame(int index) {
+        diagStrip("reopen " + index + " n=" + frames.size() + " cur=" + currentFrame
+                + " owns=" + canvasOwnsSelection() + " session=" + (session != null)
+                + " armed=" + (armedRecipe == null ? "-" : armedRecipe.id)
+                + " name=" + (index >= 0 && index < frames.size() && frames.get(index).name != null
+                        ? frames.get(index).name : "?"));
         CrashTrail.markNow(this, "frame:reopen " + index + " of " + frames.size());
         if (index < 0 || index >= frames.size()) return;
         if (photoOpens.active() == null && index == currentFrame && canvasOwnsSelection()
-                && session != null) return;
+                && session != null) {
+            // **A waiting preset is not a reason to do nothing.** Tapping the
+            // frame that is already on the canvas used to drop the tap: the bar
+            // still said 「点照片栏里的照片」, so the next tap landed on another
+            // chip and the canvas jumped there -- which reads as 「点照片栏上的
+            // 照片，自动跳到第一张照片」. With a recipe armed, the tap means
+            // "develop this one with it", and that needs no re-decode.
+            if (armedRecipe != null && !rendering && !exportInFlight() && !batchExportRunning) {
+                final Look lk = armedLook(canvasFrame.look);
+                applyLook(lk);
+                canvasFrame.look = lk;
+                if (filmStock != null) {
+                    renderImage();
+                } else {
+                    showingOriginal = true;
+                    setOriginalVisual(true);
+                }
+                diagStrip("reopen armed-in-place at=" + index + " film=" + filmStock);
+            }
+            return;
+        }
         reopenFrameForced(index);
     }
 
@@ -20268,6 +20560,27 @@ public class MainActivity extends Activity {
      */
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        // **Any finger on the glass is a gesture, whoever it lands on.** The
+        // refine pass only exists for the gaps a slider's own listener cannot
+        // see -- a release that runs a press animation first, a nudge with a
+        // keyboard, a tap on the ruler. The moment a new press begins that pass
+        // is the stale one, so it is cancelled here rather than after it has
+        // started a render; the moment the last finger lifts, it is due.
+        if (RT_DEFER_RELEASE) {
+            final int action = ev.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                onGestureDown();
+            } else if (action == android.view.MotionEvent.ACTION_UP
+                    || action == android.view.MotionEvent.ACTION_CANCEL) {
+                // A row's own listener normally disarms first; this is the
+                // fallback for a press that ends on something with no listener.
+                if (gestureDown) {
+                    gestureDown = false;
+                    uiHandler.removeCallbacks(refinePass);
+                    uiHandler.postDelayed(refinePass, RELEASE_REFINE_MS);
+                }
+            }
+        }
         if (inspectWork != null) return true;
         // A tap anywhere but the open card closes it, and still reaches what it
         // was aimed at: `collapse` takes no event.
@@ -24295,6 +24608,7 @@ public class MainActivity extends Activity {
                 // 第二引擎的白平衡是增益、不重解，所以它这一行拖起来是可以走
                 // 实时预览的；第一引擎的重解行不行（那要重读文件）。
                 if (bar.isDragging() && (!redecode || isFotuStock(filmStock))) {
+                    onGestureDown();
                     requestLivePreview();
                 } else if (!redecode) {
                     // The value moved but the bar says it is not being dragged:
@@ -24331,7 +24645,10 @@ public class MainActivity extends Activity {
                 if (uiReady && session != null) {
                     showingOriginal = false;
                     setOriginalVisual(false);
-                    renderImage();
+                    // **90 ms, then refine.** A 2048 pass queued on the same
+                    // millisecond a finger lifts is what made the next drag
+                    // wait a second for a picture nobody would look at.
+                    scheduleReleaseRefine();
                 }
             }
         });
@@ -35103,7 +35420,10 @@ public class MainActivity extends Activity {
                     // live frame would spend half a second drawing what the mix
                     // just made for free.
                     if (bar != strengthBar && !sptvBars.contains(bar)
-                            && (!glowBars.contains(bar) || !showingOriginal)) requestLivePreview();
+                            && (!glowBars.contains(bar) || !showingOriginal)) {
+                        onGestureDown();
+                        requestLivePreview();
+                    }
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
@@ -35114,6 +35434,10 @@ public class MainActivity extends Activity {
                 // whole set). Send on release: one JNI call per gesture, not
                 // one per hundredth of a stop.
                 onEdgeChanged();
+                // `onEdgeChanged` answered the cheap half (a repaint, a stamp
+                // move, a decode); this asks for the picture at the size the
+                // release deserves -- or skips it when the drag already was.
+                scheduleReleaseRefine();
             }
         });
         // **The same double tap as the optics rows.** These rows had none: the
@@ -36213,6 +36537,11 @@ public class MainActivity extends Activity {
                 return batchExportRunning || exportInFlight() || exportSheetBusy;
             }
 
+            @Override public String currentKey() {
+                // The canvas' frame: what a single export renders.
+                return sourceUri == null ? null : sourceUri.toString();
+            }
+
             @Override public boolean readyToExport() {
                 return startSheetExport(null, null, false, null);
             }
@@ -36369,6 +36698,34 @@ public class MainActivity extends Activity {
         exportReuseCanvas = false;
         liveClipEdge = edge;
         developLiveWanted = dev;
+        // **The sheet names a photo; the canvas is under no obligation to hold
+        // it.** `exportImage` renders `sourceUri` -- whatever the canvas is
+        // showing -- so a single export used to write the *canvas'* frame while
+        // the panel listed the picked one (SL-261212-6A16: panel says
+        // `mmexport1796767141681.jpg`, the editor says `DSC02895.jpg`, and the
+        // file was the latter). That is the whole of 「缩略图跟导出的不是同一张
+        // 照片」. Open the named frame first, exactly as the queue does; when it
+        // already is the canvas, nothing is reopened and the tap stays instant.
+        final Frame sheetPick = exportFrameForKey(exportSheetKey);
+        if (sheetPick != null && sheetPick != canvasFrame) {
+            try {
+                CrashTrail.markNow(this, "export:open-sheet-pick "
+                        + (sheetPick.name == null ? "?" : sheetPick.name));
+            } catch (Throwable ignored) { }
+            final String fmt2 = (dev || edge > 0) ? "jpeg" : format;
+            final String size2 = (dev || edge > 0) ? "full" : size;
+            requestFrameOpen(new FrameOpen(sheetPick.uri, sheetPick, sheetPick.look, 0, problem -> {
+                if (batchExportRunning) return;
+                if (problem != null || canvasFrame != sheetPick || !canvasOwnsSelection()) {
+                    exportSheetBusy = false;
+                    final String why = problem != null ? problem : Lang.t("照片尚未就绪");
+                    if (exportSheet != null) exportSheet.settleDead(why);
+                    return;
+                }
+                exportImage(fmt2, size2, new SheetWrite());
+            }));
+            return true;
+        }
         // **The sheet stays up.** It used to close on the tap and leave the
         // canvas to tell the story; the progress view is now the sheet's own
         // sub-view, so the window must outlive the tap.
@@ -37210,12 +37567,41 @@ public class MainActivity extends Activity {
             standIn = on;
             invalidate();
         }
+        /**
+         * **The short fade from a coarse drag frame to the native refine.**
+         *
+         * <p>Only a jump between two very different resolutions is visible as a
+         * jump: at or above 85 % the difference is sub-pixel and a fade would be
+         * a soft frame for no reason. Below that it is a real softening, and
+         * 60 ms of cross-fade is long enough to hide the swap and far too short
+         * to read as an animation.
+         */
+        private Bitmap fadeFrom;
+        private long fadeAt, fadeMs;
+        private final android.os.Handler fadeHandler =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        private final Runnable fadeEnd = () -> { fadeFrom = null; fadeMs = 0; invalidate(); };
+
+        void crossFade(Bitmap from, long ms) {
+            if (from == null || from == after || ms <= 0) return;
+            fadeFrom = from;
+            fadeAt = android.os.SystemClock.uptimeMillis();
+            fadeMs = Math.max(16, ms);
+            fadeHandler.removeCallbacks(fadeEnd);
+            fadeHandler.postDelayed(fadeEnd, fadeMs);
+            invalidate();
+        }
+
         void setAfter(Bitmap b) {
             // A new frame is not the one the overlay was laid on. The caller
             // re-establishes it (`applyStrengthToCanvas`) right after setting
             // the picture, so the drop is invisible and a stale one can never
             // sit on a frame it does not belong to.
             if (b != mixBase) { mixBase = null; mixOver = null; mixAlpha = 0; }
+            // The old frame is not fading over the new one; whoever asked for a
+            // fade does it after this lands, in that order.
+            fadeFrom = null;
+            fadeMs = 0;
             sdrAfter = b;
             after = b;
             standIn = false;          // a developed frame just landed
@@ -37343,6 +37729,22 @@ public class MainActivity extends Activity {
                 drawTag(canvas, "冲印后", x + density * 16f, ty, false);
             }
             if (rotateMode) drawCropFrame(canvas);
+            // **The tail of a refine fade -- last, at the bottom of onDraw.**
+            // It repaints the previous picture over the same rectangle with a
+            // falling alpha; drawn here it dims nothing the new frame drew (no
+            // tag, no grid, no watermark), only the picture's own pixels.
+            if (fadeFrom != null && fadeFrom != base && !fadeFrom.isRecycled()
+                    && fadeMs > 0 && dst.width() > 0f && dst.height() > 0f) {
+                final long t = android.os.SystemClock.uptimeMillis() - fadeAt;
+                if (t >= fadeMs) { fadeFrom = null; }
+                else {
+                    final int was = paint.getAlpha();
+                    paint.setAlpha(255 - Math.round(255f * t / fadeMs));
+                    canvas.drawBitmap(fadeFrom, null, dst, paint);
+                    paint.setAlpha(was);
+                    invalidate();
+                }
+            }
         }
 
         /** The typeface the two tags are drawn with: the page's own CJK face,
@@ -38695,6 +39097,7 @@ public class MainActivity extends Activity {
             s.lens = lensfunOn;
             s.jpgGps = matchCompanionJpeg();
             s.driverReport = DeviceReport.enabled(MainActivity.this);
+            s.dialSound = getSharedPreferences("ui", MODE_PRIVATE).getBoolean("dial_sound", true);
 
             final int presets = presetList().length();
             s.presetValue = Lang.f("%d 组", presets);
@@ -38799,6 +39202,11 @@ public class MainActivity extends Activity {
                     break;
                 case "driverReport":
                     DeviceReport.setEnabled(MainActivity.this, on);
+                    break;
+                case "dialSound":
+                    // Before the write: the next notch must already be quiet.
+                    Ticker.setEnabled(on);
+                    ui.edit().putBoolean("dial_sound", on).apply();
                     break;
                 default:
                     break;
@@ -39793,6 +40201,12 @@ public class MainActivity extends Activity {
         hdrPreviewBroken = false;
         // Whatever is rendering belongs to the photograph being replaced.
         renderEpoch++;
+        // **A new photograph is a new speed.** The adaptive scale describes
+        // what *this* frame costs on this device; a 50 MP import that taught it
+        // to sit at 70 % must not make the next 12 MP frame soft. The clean
+        // flag goes with it -- the canvas is about to hold unrefined pixels.
+        previewFlow.reset();
+        previewFlowFotu.reset();
         // **The previous photograph's dimensions are not this one's.**
         // `originalAspect()` prefers `importedWidth` when it is set, and only
         // the RAW path ever set it. So a RAW followed by a JPEG kept the RAW's
@@ -42041,7 +42455,16 @@ public class MainActivity extends Activity {
         // value; the per-pixel map below is wired and switches on with this one.
         kv.put("scan_hdr_headroom", scannedPositive ? scanHdrHeadroom() : "0.0");
         kv.put("output_color_space", q(space == null ? "sRGB" : space));
-        kv.put("preview_long_edge", Integer.toString(longEdge));
+        // **The live lane is the one that states a preview size.** Everything
+        // else (`0` -- the shelf's cards, and an export that forked its own
+        // session) leaves the field out: `spk_set_params` treats a change of
+        // `preview_long_edge` as a new tier image *and* a new negative, so the
+        // shelf asking for 384 used to throw away the canvas' 1080 for a card
+        // nobody was looking at -- and the first live frame after it paid to
+        // rebuild both.
+        int statedEdge = longEdge;
+        if (target == session && liveParamEdge > 0) statedEdge = liveParamEdge;
+        if (statedEdge > 0) kv.put("preview_long_edge", Integer.toString(statedEdge));
         kv.put("print_exposure", f("%.2f", printExposure));
         kv.put("grain_amount", f("%.3f", wireGrain(stock)));
         kv.put("developer_depletion", f("%.3f", developerDepletion));
@@ -42468,6 +42891,15 @@ public class MainActivity extends Activity {
         // frame waits for the full one to finish and paints immediately after.
         // Dragging a slider while the canvas shows the source means "show me
         // what this does", so the canvas has to be showing the print.
+        //
+        // **Nothing is queued behind a superseded frame.** `liveSlot` is the
+        // generation: this request overwrites the slot, and the worker drops
+        // whatever it is drawing for an older one at its next stage boundary.
+        // That is what "latest wins" means here -- no FIFO, no backlog, and a
+        // release cannot be spent on parameters the finger has already left.
+        final int slot = liveSlot.incrementAndGet();
+        liveRequestSlot = slot;
+        gestureDown = true;
         if (showingOriginal) {
             showingOriginal = false;
             setOriginalVisual(false);
@@ -42480,7 +42912,10 @@ public class MainActivity extends Activity {
         // slider bumped the generation, and the pass restarted from the first
         // card each time, burning the six retries in a minute.
         pauseShelf();
-        liveLog("request ok");
+        if (liveThreadLogMs == 0 || nowMs() - liveThreadLogMs > 4000) {
+            liveThreadLogMs = nowMs();
+            liveLog("request ok");
+        }
         liveLastInput = nowMs();
         stopPrefetch();
         if (liveThread == null) {
@@ -42496,13 +42931,52 @@ public class MainActivity extends Activity {
      * Drop whatever a live frame is about to paint.
      *
      * <p>A full-size render is starting, or the photograph is changing. The
-     * frame already inside `renderBegin` cannot be interrupted -- it will
-     * finish and then throw its bitmap away, which is exactly what the
-     * generation check is for.
+     * frame already inside `renderBegin` cannot be interrupted from Java -- the
+     * native generation check returns before the pixel copy, and the engine's
+     * own `spk_cancel` unwinds it at the next node -- so the bitmap it would
+     * have produced is dropped here.
      */
     private void cancelLivePreview() {
-        liveGeneration.incrementAndGet();
+        liveSlot.incrementAndGet();
         liveWanted = false;
+        gestureDown = false;
+        // **Not `spk_cancel` here.** This runs when a full render is about to
+        // start or the photograph is changing; the engine may well be idle, and
+        // cancelling a live frame it is still drawing would be answered by the
+        // catch in `drawLivePreview` as if it had failed. A frame that is in
+        // flight is dropped by the slot check under `renderMutex` -- at most one
+        // node's worth of work.
+        previewFlow.markClean(false);
+        repositionLiveGeneration();
+    }
+
+    /** Tell the native copy its current pixels are stale; safe with no session. */
+    private void repositionLiveGeneration() {
+        SpektraLabEngine.nativeBeginLiveGeneration();
+    }
+
+    /**
+     * **The finger is on a slider.** Anything deferred for the release runs
+     * later than this or not at all: the refine is what has to give way, never
+     * the drag it interrupted.
+     */
+    private void onGestureDown() {
+        gestureDown = true;
+        gestureDrewFrame = false;
+        uiHandler.removeCallbacks(refinePass);
+        if (RT_LATEST_WINS) liveSlot.incrementAndGet();
+    }
+
+    /**
+     * **The finger left.** 90 ms of quiet, then the whole-viewport refine --
+     * unless the drag frame was already native and untouched, in which case the
+     * canvas is exactly what the refine would draw and the pass is skipped.
+     */
+    private void scheduleReleaseRefine() {
+        gestureDown = false;
+        if (!RT_DEFER_RELEASE) { refinePass.run(); return; }
+        uiHandler.removeCallbacks(refinePass);
+        uiHandler.postDelayed(refinePass, RELEASE_REFINE_MS);
     }
 
     private void liveLoop() {
@@ -42519,6 +42993,14 @@ public class MainActivity extends Activity {
                 try { Thread.sleep(LIVE_MIN_GAP_MS - since); } catch (InterruptedException e) { return; }
             }
             liveWanted = false;
+            if (!RT_LATEST_WINS) {
+                // The old behaviour, kept so a bisect can tell the two apart.
+            } else if (liveRequestSlot != liveSlot.get()) {
+                // Whether this is still the newest request. Only the newest
+                // one is worth being drawn; anything older is a picture the
+                // user has already moved past by the time it lands.
+                continue;
+            }
             if (session == null || filmStock == null || wbDecoding) continue;
             // The release that ended the drag has already started the full-size
             // pass. It sets `rendering` before it takes the lock, so this is the
@@ -42527,17 +43009,16 @@ public class MainActivity extends Activity {
             if (rendering) continue;
             liveLastStart = nowMs();
             // Still moving? Then the frame that matters is the next one, not the
-            // prettiest one: 560 until the input stops, 800 for the last frame.
+            // prettiest one: the drag edge until the input stops, the full
+            // preview edge for the last frame.
             final boolean moving =
                     nowMs() - liveLastInput < LIVE_SETTLE_MS;
             // **A drag frame does not carry the glow.** That is a whole extra
-            // pass over the frame (60-100 ms at 800 px) for a look the slider
-            // under the finger is not changing; the settled frame -- 260 ms
-            // after the input stops -- puts it back.
-            drawLivePreview(moving ? LIVE_DRAG_EDGE : LIVE_LONG_EDGE, !moving);
+            // pass over the frame for a look the slider under the finger is not
+            // changing; the frame after the input stops puts it back.
+            drawLivePreview(moving ? interactiveEdge() : previewEdge(), !moving);
         }
     }
-
     /**
      * One frame at `LIVE_LONG_EDGE`, on the same lock, with the same delta a
      * full render sends -- stock and paper included.
@@ -42563,7 +43044,7 @@ public class MainActivity extends Activity {
         final SpektraLabEngine.Session s = session;
         final String stock = filmStock;
         if (s == null || stock == null) return;
-        // **Read the generation, never advance it here.**
+        // **Read the generations, never advance `liveGeneration` here.**
         //
         // `runOnUiThread` only posts; this method returns immediately and the
         // loop starts the next frame, whose `++` lands microseconds later. The
@@ -42572,18 +43053,42 @@ public class MainActivity extends Activity {
         // thrown away, which is exactly "the number changes and the picture does
         // not". Advancing on cancel alone keeps the invalidation the caller
         // actually means: stop showing frames from before the user let go.
+        //
+        // `slot` is the *newest request* generation: a frame drawn for a slot
+        // the user has already replaced is dropped at the next boundary, which
+        // is what stops a release being spent on a stale parameter set.
         final int gen = liveGeneration.get();
+        final int slot = liveRequestSlot;
         final int fullGen = fullGeneration.get();
         final int frame = currentFrame;
         final String paper = printStock == null ? "kodak_portra_endura" : printStock;
+        // **The two edges this frame can be.** `movingEdge` is what the drag
+        // controller asks for right now; `nativeEdge` is the whole viewport.
+        // Both are read once, before the lock, so the sample test below is
+        // comparing against the number this frame was actually asked for.
+        final int movingEdge = RT_SCALE ? interactiveEdge() : LIVE_DRAG_EDGE;
+        final int nativeEdge = RT_SCALE ? refineEdge() : LIVE_LONG_EDGE;
         Bitmap bmp = null;
         long liveHash = 0;
         int[] liveBins = null;
+        long liveMs = 0;
+        boolean liveClean = false;
         synchronized (renderMutex) {
             // `renderImage` may have taken the session while this frame was
             // waiting for the lock.
             if (s != session || fullGen != fullGeneration.get()) return;
+            if (RT_LATEST_WINS && slot != liveSlot.get()) {
+                liveLog("drop: superseded before render");
+                return;
+            }
             try {
+                // **The frame states its own size.** `preview_long_edge` is a
+                // print-layer field, and the live tier is keyed by it: a delta
+                // that changes it flushes the tier image and re-renders the
+                // cached negative inside `spk_set_params`. Sending it every
+                // frame is free when it has not moved (the delta ledger drops
+                // unchanged keys) and correct when the adaptive scale stepped.
+                liveParamEdge = edge;
                 // **Two ways to answer an edit, and the cheap one is most of
                 // them.**
                 //
@@ -42601,6 +43106,7 @@ public class MainActivity extends Activity {
                 // shoot-layer field drops that cache inside `spk_set_params`
                 // itself, so a full develop only ever happens on the sliders
                 // that genuinely need one (grain, halation, geometry, rebate).
+                if (RT_LATEST_WINS) repositionLiveGeneration();
                 final boolean touched = applyParams(stock, paper, edge);
                 final long liveStart = nowMs();
                 int[] dims = touched ? null : s.resultSize();
@@ -42610,22 +43116,43 @@ public class MainActivity extends Activity {
                 if (dims != null && dims.length > 2 && dims[2] != 0) dims = null;
                 final boolean reused = dims != null && dims[0] > 0 && dims[1] > 0;
                 if (!reused) dims = s.renderBegin("live", true);
+                if (RT_LATEST_WINS && dims != null && slot != liveSlot.get()) {
+                    // The user has moved on while the engine was drawing. The
+                    // pixels are already stale; the next frame will supersede
+                    // this one anyway.
+                    try { s.renderEnd(); }
+                    catch (RuntimeException e) { liveLog("abandon: renderEnd " + e); }
+                    liveLog("drop: superseded after render");
+                    return;
+                }
                 final int w = dims[0], h = dims[1];
                 if (w <= 0 || h <= 0) throw new RuntimeException("empty live frame");
                 if (livePixels == null || livePixels.length < w * h) livePixels = new int[w * h];
                 final int copied = s.copyArgbRange(livePixels, 0, h);
+                if (copied == 0 && slot != liveSlot.get()) {
+                    // **A stale frame that the native side refused to copy.**
+                    // Not an error: `nativeCopyArgbRange` checks the generation
+                    // before it spends the view-layer pass, precisely so this
+                    // frame does not delay the next one.
+                    try { s.renderEnd(); }
+                    catch (RuntimeException e) { liveLog("abandon: renderEnd " + e); }
+                    liveLog("drop: native superseded");
+                    return;
+                }
                 if (copied != w * h) throw new RuntimeException("live copy " + copied + "/" + (w * h));
-                bmp = newFrameBitmap(w, h);
+                // **Rotated, not allocated.** See `reuseLiveBitmap`: the old
+                // path built a fresh 4.6 MB bitmap per frame and left it to the
+                // collector, which is a GC pause every few seconds of drag.
+                bmp = reuseLiveBitmap(w, h);
                 bmp.setPixels(livePixels, 0, w, 0, 0, w, h);
                 // The settled frame carries the glow; a drag frame does not.
-                // It is a second full pass over the pixels (60-100 ms) and the
-                // look it adds is not what the finger is changing.
+                // It is a second full pass over the pixels and the look it adds
+                // is not what the finger is changing.
                 if (withGlow) glowInPlace(bmp);
                 // **The result is kept, not released.** `renderEnd` frees it,
                 // and the next frame may want to read it again for free. The
                 // next `renderBegin` replaces it anyway, so the only cost is
-                // one frame's worth of pixels (1 MB at a drag size) living a
-                // moment longer.
+                // one frame's worth of pixels living a moment longer.
                 if (touched) {
                     try { rememberAppliedEv(s.progressJson(), "live"); } catch (Throwable ignored) { }
                 }
@@ -42638,20 +43165,36 @@ public class MainActivity extends Activity {
                 // array that already exists, never a Bitmap).
                 if (histogram != null && (++liveHistCounter % 3) == 0)
                     liveBins = HistogramView.computeBins(livePixels, w, h);
-                try { DebugSink.text("live", "frame " + w + "x" + h + " "
-                        + (nowMs() - liveStart) + " ms edge=" + edge
-                        + (withGlow ? " glow" : "") + (reused ? " reuse" : "")
-                        + " " + Long.toHexString(liveHash)); }
-                catch (Throwable ignored) { }
+                // **The number the finger feels.** Parameter snapshot to pixels
+                // ready: the engine, the copy and the bitmap fill. Only a frame
+                // that actually rendered at the drag size is a sample -- a
+                // reused result (optics-only) and a settled frame are not the
+                // same measurement and would bias the average.
+                liveMs = nowMs() - liveStart;
+                gestureDrewFrame = true;
+                final boolean movingSample = !withGlow && !reused && edge == movingEdge;
+                liveClean = !withGlow && !reused && edge >= nativeEdge;
+                lastLiveEdge = edge;
+                try {
+                    DebugSink.text("live", "frame " + w + "x" + h + " "
+                            + liveMs + " ms edge=" + edge
+                            + (withGlow ? " glow" : "") + (reused ? " reuse" : "")
+                            + (liveClean ? " native" : "")
+                            + " lvl=" + previewFlow.percent()
+                            + " " + Long.toHexString(liveHash));
+                } catch (RuntimeException e) { liveLog("frame log: " + e); }
+                if (movingSample) previewFlow.onFrame(liveMs, edge);
             } catch (Throwable t) {
-                try { s.renderEnd(); } catch (Throwable ignored) { }
-                try { DebugSink.text("live", "fail " + describe(t)); } catch (Throwable ignored) { }
+                try { s.renderEnd(); }
+                catch (RuntimeException e) { liveLog("fail: renderEnd " + e); }
+                liveLog("fail " + describe(t));
                 return;
             }
         }
         final Bitmap out = bmp;
         final long hash = liveHash;
         final int[] histBins = liveBins;
+        final boolean clean = liveClean;
         runOnUiThread(() -> {
             if (!uiReady || gen != liveGeneration.get()) {
                 liveLog("drop: superseded");
@@ -42669,6 +43212,10 @@ public class MainActivity extends Activity {
                 liveLog("drop: no session/canvas");
                 return;
             }
+            if (RT_LATEST_WINS && slot != liveSlot.get()) {
+                liveLog("drop: slot superseded");
+                return;
+            }
             // **The canvas shows the border the file will carry.** The seven
             // gauges the first engine cannot draw itself are composed here by
             // the same `print_frame` the export runs -- one table, one
@@ -42683,16 +43230,36 @@ public class MainActivity extends Activity {
                             overscanFormat, 1, 3f, edgeTextOn,
                             twin != null ? twin : filmStock, sz);
                     if (framedPx != null && sz[0] > 0 && sz[1] > 0) {
-                        final Bitmap nb = Bitmap.createBitmap(sz[0], sz[1], Bitmap.Config.ARGB_8888);
+                        final Bitmap nb = reuseLiveFramed(sz[0], sz[1]);
                         nb.setPixels(framedPx, 0, sz[0], 0, 0, sz[0], sz[1]);
                         shown = nb;
+                        // The composite is another size and another pass; the
+                        // frame is no longer "native and unprocessed" even at
+                        // 1.00, so the release has to redo it.
+                        previewFlow.markClean(false);
                     }
                 } catch (Throwable pfFail) {
                     try { DebugSink.text("print-frame", "preview " + pfFail); } catch (Throwable ignored) { }
                 }
             }
+            // **The bitmap slots already track it** (`reuseLiveBitmap` put it
+            // in the busy list before anyone could paint it), so the rotation
+            // needs no second retention here.
+            if (shown == out) previewFlow.markClean(clean);
+            // **A cross-fade only where the jump would be visible.** Two native
+            // frames swap in one reference; a 0.55 drag frame becoming a 1.00
+            // refine is a real change of sharpness, and 60 ms hides the edge.
+            // A finger back on the glass cancels it -- never block the next
+            // edit for an animation.
+            final Bitmap wasShown = lastRenderedBitmap;
+            final boolean fadeIn = !gestureDown && wasShown != null && wasShown != shown
+                    && clean && PreviewFlow.worthCrossFade(wasShown.getWidth(), shown.getWidth());
+            // **Front, then swap.** The canvas keeps drawing the bitmap it
+            // holds until this line replaces it; nothing is cleared, nothing
+            // flashes, so a frame change is one reference and one invalidate.
             lastRenderedBitmap = shown;
             compare.setAfter(shown);
+            if (fadeIn) compare.crossFade(wasShown, 60);
             setStage(1, null);
             // Only a frame that is actually shown updates the bins; a dropped
             // one describes a picture the canvas never had.
@@ -42788,6 +43355,187 @@ public class MainActivity extends Activity {
     /** Below this the strip is not drawn: on a drag frame it is a 6% band of mush. */
     private static final int FOTU_REBATE_MIN_EDGE = 720;
     private boolean fotuLiveSettled;
+
+    // ── the drag-resolution controller and its scratch ──────────────────
+    //
+    // `drawLivePreview` used to build a fresh ARGB_8888 bitmap for every frame
+    // (12 MB at 2048, ~4.6 MB at 1080, thirty times a second) and throw the last
+    // one away: straight into the ART allocator and back out through the GC.
+    // The slots below rotate instead, and a bitmap is only recycled when it is
+    // the third one back -- by then neither the canvas nor `lastRenderedBitmap`
+    // can still be holding it.
+    private final PreviewFlow previewFlow = new PreviewFlow();
+    private final PreviewFlow previewFlowFotu = new PreviewFlow();
+    private final java.util.ArrayDeque<Bitmap> liveBitmapFree = new java.util.ArrayDeque<>();
+    private final java.util.ArrayList<Bitmap> liveBitmapBusy = new java.util.ArrayList<>();
+    private int liveBitmapW, liveBitmapH, liveBitmapP3;
+    /** The print-frame composite is another size; same rotation, own slots. */
+    private final java.util.ArrayDeque<Bitmap> liveFramedFree = new java.util.ArrayDeque<>();
+    private final java.util.ArrayList<Bitmap> liveFramedBusy = new java.util.ArrayList<>();
+    private int liveFramedW, liveFramedH;
+    /**
+     * The button that proves a gesture is in flight. `ACTION_MOVE` keeps
+     * arriving for a moment after a slider is released and a tap on the ruler
+     * is not a drag at all, so "a finger is down" cannot be read off
+     * `liveLastInput`.
+     */
+    private volatile boolean gestureDown = false;
+    /**
+     * Did the gesture now ending draw anything at all? A tap on a button, a pan
+     * of the canvas, a pinch: none of them asked for a preview, and none of them
+     * has a drag frame to refine. Without this the refine would fire a render at
+     * the release of every touch on the screen.
+     */
+    private volatile boolean gestureDrewFrame = false;
+    /** The single slot. Incremented by every request and every cancel. */
+    private final java.util.concurrent.atomic.AtomicInteger liveSlot =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** The long edge the last finished live frame was actually drawn at. */
+    private volatile int lastLiveEdge = 0;
+    /** The slot the newest `requestLivePreview` wrote; `liveSlot` is the newest *made*. */
+    private volatile int liveRequestSlot = 0;
+    private long liveThreadLogMs = 0;
+    /** The `preview_long_edge` the next delta states; read by `applyParamsTo`. */
+    private volatile int liveParamEdge = 0;
+    private final Runnable refinePass = () -> {
+        if (!uiReady || appPaused || session == null || filmStock == null) return;
+        if (gestureDown || rendering || fotuRendering || wbDecoding) return;
+        // No drag frame means the gesture was not an edit: nothing to refine,
+        // and a render here would be a picture nobody asked for.
+        if (!gestureDrewFrame) return;
+        if (isFotuStock(filmStock)) {
+            if (!previewFlowFotu.interactiveClean()) requestFotuLive(true);
+            return;
+        }
+        // The drag frame was already native: there is nothing left to refine.
+        if (previewFlow.interactiveClean()) {
+            note("preview-refine", "skipped (drag frame was native)");
+            return;
+        }
+        note("preview-refine", "refine edge=" + refineEdge());
+        renderImage(refineEdge());
+    };
+
+    /** A diagnostic line from the release path: never throws into the caller. */
+    private static void note(String tag, String body) {
+        try { DebugSink.text(tag, body); } catch (RuntimeException e) { DebugSink.text("sink", tag + ": " + e); }
+        catch (OutOfMemoryError e) { /* the ring buffer failed; nothing to log into */ }
+    }
+
+    private static boolean envOn(String name, boolean on) {
+        try {
+            final String v = System.getenv(name);
+            if (v == null || v.isEmpty()) return on;
+            return !"0".equals(v);
+        } catch (Throwable ignored) { return on; }
+    }
+
+    /**
+     * **One-to-one pixels of the canvas the user is looking at.**
+     *
+     * <p>The picture is fitted by its width, so the width is what decides
+     * whether a frame is natively resolved on this screen. The preview edge is
+     * the ceiling: a 3:2 frame fitted to a 1080-wide canvas is 720 tall, and
+     * nothing above 1080 adds a visible pixel.
+     */
+    private int stageViewportEdge() {
+        final int w = canvasStage == null ? 0 : canvasStage.getWidth();
+        final int h = canvasStage == null ? 0 : canvasStage.getHeight();
+        final int longest = Math.max(w, h);
+        if (longest <= 0) return previewEdge();
+        return Math.max(PreviewFlow.MIN_PIXELS, Math.min(previewEdge(), longest));
+    }
+
+    /**
+     * The long edge a moving drag frame is drawn at.
+     *
+     * <p>Quantised to 120 px so a two-pixel pan does not change the number every
+     * gesture, and 8-aligned because the engine's tier arithmetic assumes it.
+     * **A change here flushes the live tier** inside `spk_set_params` --
+     * `preview_long_edge` rebuilds the tier image and re-renders the cached
+     * negative -- which is exactly why the step is coarse and sticky.
+     */
+    private int interactiveEdge() {
+        final int want = Math.round(stageViewportEdge() * previewFlow.interactiveScale(true));
+        final int snapped = Math.max(PreviewFlow.MIN_PIXELS, (want + 60) / 120 * 120);
+        final int edge = Math.min(previewEdge(), snapped);
+        return Math.max(240, (edge + 7) / 8 * 8);
+    }
+
+    /** The release frame: the whole viewport, never past the engine's own ceiling. */
+    private int refineEdge() {
+        final int edge = Math.min(previewEdge(), stageViewportEdge());
+        return Math.max(PreviewFlow.MIN_PIXELS, (edge + 7) / 8 * 8);
+    }
+
+    /** The second engine's drag edge -- its chain has no tiers, so pixels are the lever. */
+    private int fotuInteractiveEdge() {
+        final int want = Math.round(stageViewportEdge() * previewFlowFotu.interactiveScale(true));
+        final int snapped = Math.max(PreviewFlow.MIN_PIXELS, (want + 60) / 120 * 120);
+        return Math.min(FOTU_PREVIEW_EDGE, Math.max(240, (snapped + 7) / 8 * 8));
+    }
+
+    private void flushLiveBitmaps() {
+        for (Bitmap b : liveBitmapBusy) if (!b.isRecycled()) b.recycle();
+        for (Bitmap b : liveFramedBusy) if (!b.isRecycled()) b.recycle();
+        liveBitmapBusy.clear();
+        liveFramedBusy.clear();
+        liveBitmapFree.clear();
+        liveFramedFree.clear();
+        liveBitmapW = liveBitmapH = liveFramedW = liveFramedH = 0;
+    }
+
+    /**
+     * One ARGB_8888 bitmap of exactly `w x h`, rotated rather than allocated.
+     *
+     * <p>**Only ever trimmed from the front.** The canvas and
+     * `lastRenderedBitmap` hold the two most recent frames; the third one back
+     * is unreachable and is what gets recycled.
+     */
+    private Bitmap reuseLiveBitmap(int w, int h) {
+        final int p3 = "Display P3".equals(previewSpace) ? 1 : 0;
+        if (w != liveBitmapW || h != liveBitmapH || p3 != liveBitmapP3) {
+            flushLiveBitmaps();
+            liveBitmapW = w;
+            liveBitmapH = h;
+            liveBitmapP3 = p3;
+        }
+        Bitmap b = liveBitmapFree.pollFirst();
+        while (b != null && b.isRecycled()) b = liveBitmapFree.pollFirst();
+        if (b == null) b = PreviewBitmaps.frame(w, h, p3 != 0);
+        liveBitmapBusy.add(b);
+        while (liveBitmapBusy.size() > LIVE_BITMAP_SLOTS) {
+            final Bitmap old = liveBitmapBusy.remove(0);
+            if (old == b || old.isRecycled()) continue;
+            liveBitmapFree.addLast(old);
+            // Two spares is one more than any frame can have in flight; past
+            // that the memory is worth more than the reuse.
+            while (liveBitmapFree.size() > 2) liveBitmapFree.removeFirst().recycle();
+        }
+        return b;
+    }
+
+    /** The same rotation for the print-frame composite, which is another size. */
+    private Bitmap reuseLiveFramed(int w, int h) {
+        if (w != liveFramedW || h != liveFramedH) {
+            for (Bitmap b : liveFramedBusy) if (!b.isRecycled()) b.recycle();
+            liveFramedBusy.clear();
+            liveFramedFree.clear();
+            liveFramedW = w;
+            liveFramedH = h;
+        }
+        Bitmap b = liveFramedFree.pollFirst();
+        while (b != null && b.isRecycled()) b = liveFramedFree.pollFirst();
+        if (b == null) b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        liveFramedBusy.add(b);
+        while (liveFramedBusy.size() > LIVE_BITMAP_SLOTS) {
+            final Bitmap old = liveFramedBusy.remove(0);
+            if (old == b || old.isRecycled()) continue;
+            liveFramedFree.addLast(old);
+            while (liveFramedFree.size() > 2) liveFramedFree.removeFirst().recycle();
+        }
+        return b;
+    }
     private final android.os.Handler uiHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -43398,6 +44146,9 @@ public class MainActivity extends Activity {
             lightSystemBars();
             // **The home page is what the splash clears into.**
             showLibrary();
+            // The plate is gone, so a version card lands on the page rather
+            // than on top of the launch animation. `cold` skips the interval.
+            UpdateCheck.check(this, false, true);
         });
         // **Edge to edge, like the design.** The plate paints the status and
         // navigation bar areas with its own colour; its content keeps out from
@@ -45179,7 +45930,14 @@ public class MainActivity extends Activity {
         final String geo = fotuGeoSlot();
         fotuRendering = true;
         fotuBusySince = nowMs();
-        final int edge = settled ? FOTU_LIVE_EDGE : FOTU_DRAG_EDGE;
+        gestureDrewFrame = true;
+        // **The second engine's drag edge adapts too.** Its chain is CPU, its
+        // samples are its own, and its ceiling is `FOTU_PREVIEW_EDGE` rather
+        // than the viewport: the host's normalisation is what makes a 900 px
+        // frame read sharp, so that number stays where it was.
+        final int edge = settled ? FOTU_LIVE_EDGE
+                : (RT_SCALE ? fotuInteractiveEdge() : FOTU_DRAG_EDGE);
+        final boolean movingSample = !settled;
         final long liveStart = nowMs();
         new Thread(() -> {
             java.io.File file = null;
@@ -45193,10 +45951,12 @@ public class MainActivity extends Activity {
             }
             // The one number the next report needs: what a drag frame costs on
             // that device, at the size it was drawn at.
+            final long ms = nowMs() - liveStart;
+            if (movingSample) previewFlowFotu.onFrame(ms, edge);
             try {
-                DebugSink.text("fotu-live", "frame " + edge + " "
-                        + (nowMs() - liveStart) + " ms"
-                        + (settled ? " settled" : ""));
+                DebugSink.text("fotu-live", "frame " + edge + " " + ms + " ms"
+                        + (settled ? " settled" : "")
+                        + " lvl=" + previewFlowFotu.percent());
             } catch (Throwable ignored) { }
             final Bitmap drawn = frame;
             runOnUiThread(() -> {
@@ -46145,7 +46905,10 @@ public class MainActivity extends Activity {
                 // away and spend the fifth of a second drawing the frame the
                 // mix just made for free. The first engine's row has skipped
                 // the same request since the dial shipped.
-                if (bar.isDragging() && bar != strengthBar) requestFotuLive();
+                if (bar.isDragging() && bar != strengthBar) {
+                    onGestureDown();
+                    requestFotuLive();
+                }
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
@@ -46160,7 +46923,10 @@ public class MainActivity extends Activity {
                         schedulePersist();
                         return;
                     }
-                    renderFotu();
+                    // The last frame was developed at the drag edge; a 1.00
+                    // develop is what puts the strip and the grain back -- but
+                    // only if it is not already what the canvas holds.
+                    scheduleReleaseRefine();
                 }
             }
         });
@@ -51723,6 +52489,14 @@ public class MainActivity extends Activity {
                 // skipped for exactly this export; the container check still
                 // runs.
                 boolean pfFramedExport = false;
+                // **The canvas may be showing 原图.** 「冲印前」 is the photograph
+                // without the film; comparing the finished print against it reads
+                // NCC 0.75 / gap 15.9 on a file that is correct -- and the verdict
+                // deleted it (SL-261212-6A16, SL-261212-35A8: both measured
+                // exactly those two numbers while the editor's chip said 冲印前).
+                // Captured here because the toggle can move while this thread
+                // works, and the check must answer for the state the export began in.
+                final boolean refIsOriginal = showingOriginal;
                 final boolean reuseCanvas = viewer == null && !requireFullRaw && exportReuseCanvas;
                 if (viewer == null) exportReuseCanvas = false;
                 exportSizedDown = false;
@@ -52767,11 +53541,34 @@ public class MainActivity extends Activity {
                     // correct file, and its retry could not differ (`tier=full`
                     // never borrows the canvas) -- so the file was deleted and the
                     // user was told 「这次导出没有成功」. Ask the writer instead.
+                    // **The SPTV watermark exists only on the file.** The canvas
+                    // draws it through `CompareView`'s painter, on top of the
+                    // bitmap, so `lastRenderedBitmap` never carries it while
+                    // `exportJpegMixed` stamps the file -- and the two pictures
+                    // then differ by a bright caption bar across the bottom.
+                    // Measured on the owner's frame (SL-261212-F2E7 and
+                    // SL-261212-6A16, both 4848x3632, filmStrength 100):
+                    // NCC 0.749, meanGap 15.9 -- the exact pair that condemned a
+                    // correct file, deleted it, and began again. Two reports
+                    // blamed a crop and then 「冲印前」 before the watermark was
+                    // ruled in with a file that had one and a canvas that did
+                    // not (NCC 0.768 on a naked copy of the same frame).
                     final Bitmap refOver = (lastExportMixed && !pfFramedExport)
                             ? strengthSrcBitmap() : null;
+                    // **Glow is not one picture at two sizes.** `lrglow` picks its
+                    // pyramid from the frame's own pixel count (`chooseLevel`), so
+                    // a 1792 px canvas and a 5296 px file do not carry the same
+                    // halo -- same radius in proportion, different level count.
+                    // Comparing them on tone measures the pyramid, not a fault.
+                    final boolean refMissing = lastExportMixed && refOver == null;
+                    final boolean noCanvasCheck = batchExportRunning || pfFramedExport
+                            || refIsOriginal || sptvOn || refMissing;
                     final String refLabel = refOver != null
                             ? String.format(java.util.Locale.US, "mix %.2f", filmStrength)
-                            : "print";
+                            : refIsOriginal ? "original"
+                            : sptvOn ? "sptv"
+                            : glowActive() ? "glow"
+                            : refMissing ? "mix-missing" : "print";
                     // **A framed export is not the canvas.** The print-frame
                     // compositor draws the border after the engine returns, at the
                     // file's own millimetres per pixel, while the canvas draws its
@@ -52781,11 +53578,18 @@ public class MainActivity extends Activity {
                     // NCC is the same comparison and is skipped with it. The
                     // row-stripe measurement stays: it reads the engine's buffer,
                     // not the canvas.
-                    final double[] match = (batchExportRunning || pfFramedExport)
+                    final double[] match = noCanvasCheck
                             ? new double[]{-1, -1}
                             : exportMatchesCanvas(tmp.getAbsolutePath(), lastRenderedBitmap,
                                     refOver, filmStrength);
                     final double ncc = match[0];
+                    // **Glow moves tone and not structure.** Its pyramid is built
+                    // from the frame's pixel count, so the halo of a 1792 px
+                    // canvas is not the halo of a 5296 px file -- the gap between
+                    // them measured 19 levels on SL-261213-55BD and condemned a
+                    // correct file. NCC still tells a different picture (<0.55)
+                    // from this one (0.79), so only the gap steps aside.
+                    final double glowGap = glowActive() ? -1 : match[1];
                     // **A picture that is merely brighter is still the wrong
                     // picture.** 15/255 is an order of magnitude above what a
                     // re-encode and a resample can move (1-2 levels), so it
@@ -52793,7 +53597,7 @@ public class MainActivity extends Activity {
                     // 100+. A batch is never checked here (its canvas belongs to
                     // another frame), which is why this rides on `match`, not on
                     // a fresh measurement.
-                    final double meanGap = match[1];
+                    final double meanGap = glowGap;
                     // **The measurement that actually catches this.** A frame
                     // replaced by row-to-row noise survives every check that
                     // averages: at 48 columns the noise is flat grey, so a
@@ -52965,6 +53769,34 @@ public class MainActivity extends Activity {
                 // a second time and should just be reported.
                 if (viewer != null) { viewer.error = msg; return; }
                 batchWriteProblem(onDone, msg);
+                // **A lost device is the driver timing out, not a bad frame.**
+                // Measured 2026-12-13 (SL-261213-D662, Adreno 825, 4284x5712):
+                // the same frame and the same parameters render in 6.1-6.5 s on
+                // nine runs out of ten and answer `Vulkan upload failed
+                // (VkResult -4, DEVICE_LOST)` on the tenth -- in one process, so
+                // it is the frame's luck and not its size. The VkDevice stays
+                // dead for every later call, so a retry has to start from a
+                // rebuilt engine: `rebuildEngineOnly` is exactly that half, the
+                // one the batch already uses for this failure. It touches the
+                // shelf queue and the engine, so it runs on the UI thread, and
+                // `SPK_FORCE_CHECKPOINT` makes the rebuilt engine keep two
+                // planes instead of four -- the same lever the canvas heal has
+                // pulled since the 44 MP reports.
+                if (!batchExportRunning && exportHeals < 2 && isDeviceLost(msg)) {
+                    ++exportHeals;
+                    try { SpektraLabEngine.setEnv("SPK_FORCE_CHECKPOINT", "1"); }
+                    catch (Throwable ignored) { }
+                    SelfHeal.repaired("export-device-lost",
+                            msg.substring(0, Math.min(90, msg.length())));
+                    final String f2 = format, t2 = tier;
+                    runOnUiThread(() -> {
+                        if (exportProgressBar != null) hideBusy();
+                        statusText.setText("显卡驱动重置了一次，正在重建引擎重试…");
+                        rebuildEngineOnly("export device lost");
+                        exportImage(f2, t2, onDone);
+                    });
+                    return;
+                }
                 if (!batchExportRunning && exportHeals < 2 && healCanvasFromError(msg)) {
                     ++exportHeals;
                     final String f2 = format, t2 = tier;
@@ -52984,6 +53816,17 @@ public class MainActivity extends Activity {
                         exportImage(f2, t2, onDone);
                     });
                     return;
+                }
+                // **The panel is in front of every other window.** A dialog
+                // behind it looks like nothing happened, and the panel was left
+                // waiting forever -- 100 %, 「冲印中」, and a cancel with nothing
+                // to cancel (SL-261212-6A16). End the panel's wait here.
+                {
+                    final String why = SpkError.shortForm(msg);
+                    runOnUiThread(() -> {
+                        if (!batchExportRunning && exportSheet != null)
+                            exportSheet.settleDead(why);
+                    });
                 }
                 uploadExportProgress(tmp);
                 uploadVkLog();
@@ -53082,6 +53925,17 @@ public class MainActivity extends Activity {
                     // complaint. A rescan is what drops it.
                     runOnUiThread(MainActivity.this::loadAlbum);
                     batchWriteProblem(onDone, "写出的 JPEG 未通过内容自检");
+                    // **Views are the main thread's.** `settleDead` lays out and
+                    // invalidates, and this runs on `SpektraLab-spk-export`; called
+                    // here it threw `CalledFromWrongThreadException` and took the
+                    // whole process down on every failed export (SL-261212-35A8,
+                    // 1.7.8er/es).
+                    {
+                        final String why = Lang.t("内容自检未通过");
+                        runOnUiThread(() -> {
+                            if (exportSheet != null) exportSheet.settleDead(why);
+                        });
+                    }
                     final String ref = DebugSink.REF;
                     runOnUiThread(() -> showErrorDialog("这次导出没有成功",
                             "写出来的画面是坏的：整幅几乎同一个颜色，或整幅逐行噪声。"
@@ -53430,7 +54284,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onResume() {
+        UpdateManager.get(this).onResume(this);
+        UpdateCheck.resumeStrip(this);
         super.onResume();
+        // A phone that comes back from the installer (or from a day in the
+        // background) should look again. The splash path already covers the
+        // cold start; `bootSplash != null` keeps this from racing it.
+        if (bootSplash == null) UpdateCheck.check(this, false);
         // **A render outlives a pause.** The poller stops in `onPause` (the
         // canvas is not on screen), but the engine keeps working; coming back
         // has to pick the same render up rather than leave the strip frozen at
@@ -53521,6 +54381,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        // **A deferred refine does not outlive the foreground.** It is a render
+        // nobody is looking at, and one posted just before a swipe to recents
+        // would race the process going away.
+        uiHandler.removeCallbacks(refinePass);
+        gestureDown = false;
+        gestureDrewFrame = false;
         // **Leaving is not dying.** Swiping the app out of recents kills the
         // process without `onDestroy`, which made every ordinary exit look like
         // a crash on the next launch. `onPause` is the last callback that always

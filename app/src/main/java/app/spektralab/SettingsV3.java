@@ -111,6 +111,7 @@ final class SettingsV3 extends FrameLayout {
         boolean histogram = false;
         boolean rawLift = true;
         boolean lens = true;
+        boolean dialSound = true;
         boolean jpgGps = true;
         boolean driverReport = false;
 
@@ -1164,6 +1165,10 @@ final class SettingsV3 extends FrameLayout {
         body.addView(switchRow("界面动画",
                 "文字逐字、边框、滑竿刻度、相纸条、页面转场；关掉更快",
                 s.anim, on -> host.setToggle("anim", on)));
+        // **The one sound the app makes.** A detent click under the thumb while
+        // a slider or a dial is dragged; off is silent for every bar at once.
+        body.addView(switchRow("滑杆声音", "拖滑杆、拨盘时的咔哒声", s.dialSound,
+                on -> host.setToggle("dialSound", on)));
 
         section(body, 2, "预览", "PREVIEW", false);
         body.addView(switchRow("直方图", "叠在画布左上角的分布",

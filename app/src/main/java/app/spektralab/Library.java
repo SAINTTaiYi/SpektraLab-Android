@@ -129,6 +129,14 @@ public final class Library extends FrameLayout {
          */
         public final Uri picture;
 
+        /**
+         * **Which frame this cell was drawn from.** The host assigns it from
+         * `MainActivity.Frame.sid`; zero means the cell came from a file (an
+         * export, a MediaStore row) or from a build that predates it, and the
+         * host falls back to matching the source URI.
+         */
+        public long sid;
+
         public Item(Uri uri, String name, String film, String filmId, String printId,
                     String source, long added) {
             this(uri, name, film, filmId, printId, source, added, 0, 0, 0, 0, null);
@@ -381,10 +389,20 @@ public final class Library extends FrameLayout {
 
     public void setEdits(List<Item> list) {
         if (sameItems(edits, list)) return;
+        final long keepSid = hero >= 0 && hero < edits.size() ? edits.get(hero).sid : 0L;
         final String keep = hero >= 0 && hero < edits.size() ? edits.get(hero).uri.toString() : null;
         edits.clear();
         if (list != null) edits.addAll(list);
-        if (keep != null) {
+        // **The frame survives a refresh, not just the file.** With two copies
+        // of one photograph on the page, "keep the hero by URI" found the older
+        // copy, so the stage jumped back to the first cell after every refresh.
+        boolean kept = false;
+        if (keepSid != 0L) {
+            for (int i = 0; i < edits.size(); ++i) {
+                if (edits.get(i).sid == keepSid) { hero = i; kept = true; break; }
+            }
+        }
+        if (!kept && keep != null) {
             for (int i = 0; i < edits.size(); ++i) {
                 if (keep.equals(edits.get(i).uri.toString())) { hero = i; break; }
             }
@@ -2218,7 +2236,10 @@ public final class Library extends FrameLayout {
         final Item sample = cardSample != null ? cardSample
                 : currentHero() != null ? currentHero() : heroSample(0);
         final boolean local = cardSample != null && preferSample;
-        final ComparePlate cmp = new ComparePlate(getContext(), A, sample, r, local);
+        // A row from the board with no picture of its own: the plate must not
+        // pass off this install's frame as the author's.
+        final boolean authorOnly = !local && r.remote && !r.img;
+        final ComparePlate cmp = new ComparePlate(getContext(), A, sample, r, local, authorOnly);
         // -2: the plate measures itself from the photograph's aspect.
         sheet.content.addView(cmp, new LinearLayout.LayoutParams(-1, -2));
         cmp.bind(this, sample);
@@ -2230,7 +2251,11 @@ public final class Library extends FrameLayout {
         // **Say which right half the plate is showing.** A real print and a
         // ColorMatrix guess are not the same claim.
         final boolean hasPrint = sample != null && sample.picture != null;
-        final Label mid = label(hasPrint ? "成片 · 本机冲印"
+        // The plate itself says whether the pair is loading or failed; this
+        // line only names what the right half is meant to be.
+        final Label mid = label(authorOnly ? "作者未附对比图"
+                : !local ? "作者对比图"
+                : hasPrint ? "成片 · 本机冲印"
                 : "近似预演 · 成片以暗房为准", sp(9.5f), A.han, A.text3);
         mid.setAlign(1);
         readout.addView(mid, new LinearLayout.LayoutParams(0, -2, 1.4f));
@@ -2675,7 +2700,9 @@ public final class Library extends FrameLayout {
                     refreshShelf();
                     submitBtn[0].setText("上传中 · 对比图");
                     warn.setText("正在上传 · 对比图…");
-                    uploadStrip(value.id, chosen[0], r, new RecipeNet.Back<Integer>() {
+                    // Self-reference: the retry button posts the same task again.
+                    final RecipeNet.Back<Integer>[] again = new RecipeNet.Back[1];
+                    again[0] = new RecipeNet.Back<Integer>() {
                         @Override public void ok(Integer bytes) {
                             bar.stop(true);
                             submitBtn[0].setText("已上传 ✓");
@@ -2688,15 +2715,33 @@ public final class Library extends FrameLayout {
 
                         @Override public void fail(String why) {
                             // **The recipe is on the board; only the picture
-                            // missed.** Say which one, not "upload failed".
-                            bar.stop(true);
-                            submitBtn[0].setText("已上传 ✓");
-                            warn.setColor(A.text2);
-                            warn.setText("已公开 · 对比图稍后补传");
+                            // missed.** Say which one, and leave a way to try
+                            // again: the old sheet closed on the spot and the
+                            // row stayed picture-less for good.
+                            bar.stop(false);
+                            final boolean noSample = "no_sample".equals(why) || "encode".equals(why);
+                            warn.setColor(A.accent);
+                            warn.setText(noSample ? "已公开 · 这张照片本机读不到，没有附对比图"
+                                    : "已公开 · 对比图未传上，可点重试");
+                            if (noSample) {
+                                submitBtn[0].setText("关闭");
+                                submitBtn[0].setOnClickListener(v -> {
+                                    if (self.isOpen()) self.close(true);
+                                });
+                            } else {
+                                submitBtn[0].setText("重试对比图");
+                                submitBtn[0].setOnClickListener(v -> {
+                                    submitBtn[0].setOnClickListener(null);
+                                    submitBtn[0].setText("上传中 · 对比图");
+                                    warn.setText("正在上传 · 对比图…");
+                                    bar.start();
+                                    uploadStrip(value.id, chosen[0], r, again[0]);
+                                });
+                            }
                             refreshRemote(true);
-                            self.panel.postDelayed(closeWhenDone, 1100);
                         }
-                    });
+                    };
+                    uploadStrip(value.id, chosen[0], r, again[0]);
                 }
 
                 @Override public void fail(String why) {
@@ -2730,9 +2775,30 @@ public final class Library extends FrameLayout {
      * <p>Best effort on purpose: a strip that fails to upload costs the picture,
      * not the recipe -- the recipe is already on the board by this point.
      */
-    private void uploadStrip(final String id, final Item sample, final Recipe r,
+    private void uploadStrip(final String id, final Item chosen, final Recipe r,
                              final RecipeNet.Back<Integer> done) {
-        if (id == null || id.isEmpty() || sample == null || r == null) {
+        if (id == null || id.isEmpty() || r == null) {
+            if (done != null) done.fail("no_sample");
+            return;
+        }
+        // **The photograph the preset was made from, not whatever the form
+        // happened to have selected.** A seeded upload arrives with no chosen
+        // frame at all (the sheet only lists presets), and the preset still
+        // remembers its own `sampleUri` -- that is the picture the uploader
+        // saw, so that is the picture the strip must carry.
+        final Item own = sampleOf(r);
+        final Item sample = own != null ? own : chosen;
+        // **A strip already on disk is the whole answer.** It outlives the
+        // session, so a picture post that missed is retried without decoding
+        // the frame again -- and without needing the frame at all.
+        final byte[] cached = readStrip(id);
+        if (cached != null) {
+            DebugSink.text("library", "strip " + id + " cached " + (cached.length / 1024) + " KB");
+            uploadStripBytes(id, cached, done);
+            return;
+        }
+        if (sample == null) {
+            DebugSink.text("library", "strip " + id + ": no sample");
             if (done != null) done.fail("no_sample");
             return;
         }
@@ -2765,22 +2831,126 @@ public final class Library extends FrameLayout {
             }
             DebugSink.text("library", "strip " + id + " " + (jpeg.length / 1024) + " KB"
                     + (right != null ? " print" : " grade"));
-            RecipeNet.putImage(id, jpeg, new RecipeNet.Back<Integer>() {
-                @Override public void ok(Integer bytes) {
-                    DebugSink.text("library", "strip ok " + bytes);
-                    // The row only learns `img=1` when the upload lands, and
-                    // until it does every card for it draws *our* borrowed
-                    // frame. One re-pull closes that window.
-                    refreshRemote(true);
-                    if (done != null) done.ok(bytes);
-                }
-
-                @Override public void fail(String why) {
-                    DebugSink.text("library", "strip failed " + why);
-                    if (done != null) done.fail(why);
-                }
-            });
+            // **On disk before on the wire.** A POST that never lands must not
+            // also cost the bytes: the repair pass reads this file later.
+            writeStrip(id, jpeg);
+            uploadStripBytes(id, jpeg, done);
         });
+    }
+
+    /** The picture half of a publish: one POST, and the row learns `img=1`. */
+    private void uploadStripBytes(final String id, final byte[] jpeg,
+                                  final RecipeNet.Back<Integer> done) {
+        RecipeNet.putImage(id, jpeg, new RecipeNet.Back<Integer>() {
+            @Override public void ok(Integer bytes) {
+                DebugSink.text("library", "strip ok " + bytes);
+                // The row only learns `img=1` when the upload lands, and
+                // until it does every card for it draws a borrowed frame.
+                // One re-pull closes that window (and starts the next repair).
+                refreshRemote(true);
+                if (done != null) done.ok(bytes);
+            }
+
+            @Override public void fail(String why) {
+                DebugSink.text("library", "strip failed " + why);
+                if (done != null) done.fail(why);
+            }
+        });
+    }
+
+    /**
+     * The strip of a preset that is already on the board but has no picture.
+     *
+     * <p>Rows only ever had one shot at the picture: the sheet closed a second
+     * after the POST, and a failure left `img=0` forever -- the recipe was
+     * public, and every reader got a borrowed frame of their own instead of
+     * the uploader's photograph. The bytes are now kept on disk and this pass
+     * retries one row per pull, so a missed post heals by itself.
+     */
+    private boolean repairingStrip;
+
+    private void repairStrips() {
+        if (repairingStrip) return;
+        Recipe target = null;
+        byte[] cached = null;
+        Item own = null;
+        for (Recipe r : shelf) {
+            if (r == null || r.id == null || r.id.isEmpty()) continue;
+            if (!(r.remote && r.mine) || r.img) continue;
+            final byte[] f = readStrip(r.id);
+            final Item s = sampleOf(r);
+            if (f == null && s == null) continue;
+            target = r;
+            cached = f;
+            own = s;
+            break;
+        }
+        if (target == null) return;
+        repairingStrip = true;
+        final String id = target.id;
+        final Recipe row = target;
+        final byte[] bytes = cached;
+        final Item sample = own;
+        final RecipeNet.Back<Integer> back = new RecipeNet.Back<Integer>() {
+            @Override public void ok(Integer n) {
+                repairingStrip = false;
+                DebugSink.text("library", "strip repaired " + id + " " + n);
+                // The re-pull inside uploadStripBytes lands img=1 and calls
+                // this again, which takes the next row.
+            }
+
+            @Override public void fail(String why) {
+                repairingStrip = false;
+                DebugSink.text("library", "strip repair failed " + id + ": " + why);
+            }
+        };
+        DebugSink.text("library", "strip repair " + id + (bytes != null ? " cached" : " fresh"));
+        if (bytes != null) uploadStripBytes(id, bytes, back);
+        else uploadStrip(id, sample, row, back);
+    }
+
+    /** One JPEG per preset under filesDir, so a missed strip can be retried. */
+    private java.io.File stripFile(final String id) {
+        final java.io.File dir = new java.io.File(getContext().getFilesDir(), "recipe_strips");
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        return new java.io.File(dir, id + ".jpg");
+    }
+
+    private void writeStrip(final String id, final byte[] jpeg) {
+        final java.io.File f = stripFile(id);
+        if (f == null || jpeg == null) return;
+        java.io.FileOutputStream out = null;
+        try {
+            out = new java.io.FileOutputStream(f);
+            out.write(jpeg);
+        } catch (Throwable t) {
+            DebugSink.text("library", "strip write " + id + ": " + t);
+        } finally {
+            if (out != null) try { out.close(); }
+            catch (Throwable t) { DebugSink.text("library", "strip close " + id + ": " + t); }
+        }
+    }
+
+    private byte[] readStrip(final String id) {
+        final java.io.File f = stripFile(id);
+        if (f == null || !f.isFile()) return null;
+        final long len = f.length();
+        // The worker's own window: shorter is not a JPEG, longer it refuses.
+        if (len < 1024 || len > (400 << 10)) return null;
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream(f);
+            final byte[] buf = new byte[(int) len];
+            int at = 0, n;
+            while (at < buf.length && (n = in.read(buf, at, buf.length - at)) > 0) at += n;
+            return at == buf.length ? buf : null;
+        } catch (Throwable t) {
+            DebugSink.text("library", "strip read " + id + ": " + t);
+            return null;
+        } finally {
+            if (in != null) try { in.close(); }
+            catch (Throwable t) { DebugSink.text("library", "strip read close " + id + ": " + t); }
+        }
     }
 
     /**
@@ -2792,7 +2962,9 @@ public final class Library extends FrameLayout {
         if (left == null) return null;
         final int sw = left.getWidth(), sh = left.getHeight();
         if (sw <= 0 || sh <= 0) return null;
-        final float k = Math.min(640f / sw, 640f / sh);
+        // **720 on the long edge, q72.** The 960x640 / q78 this used to write
+        // measured 243 KB -- 19 s on the link that failed to show it at all.
+        final float k = Math.min(1f, Math.min(720f / sw, 720f / sh));
         final int w = Math.max(1, Math.round(sw * k));
         final int h = Math.max(1, Math.round(sh * k));
         Bitmap strip = null;
@@ -2817,7 +2989,7 @@ public final class Library extends FrameLayout {
                 c.drawBitmap(left, from, rightBox, pg);
             }
             final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            strip.compress(Bitmap.CompressFormat.JPEG, 78, bos);
+            strip.compress(Bitmap.CompressFormat.JPEG, 72, bos);
             return bos.toByteArray();
         } catch (Throwable t) {
             DebugSink.text("library", "strip build: " + t);
@@ -3062,6 +3234,8 @@ public final class Library extends FrameLayout {
                 if (recipeCount != null) recipeCount.setText(String.valueOf(workshopCount()));
                 fillRecipes();
                 if (fullIndex != null) fullIndex.refill();
+                // A row published without its picture gets another try here.
+                repairStrips();
             }
 
             @Override public void fail(String why) {
@@ -3850,13 +4024,22 @@ public final class Library extends FrameLayout {
 
     /** The right half of the author's strip: the frame with the recipe on it. */
     private void coverFromStrip(final PhotoView cover, final Recipe r) {
+        // **A strip can take 20 s on a slow link.** An empty grey band reads as
+        // "no picture"; the pulse says the picture is coming.
+        cover.setLoading(true);
         RecipeNet.halves(r.id, new RecipeNet.Back<Bitmap[]>() {
             @Override public void ok(Bitmap[] pair) {
-                if (pair == null || pair.length < 2 || pair[1] == null) return;
+                cover.setLoading(false);
+                if (pair == null || pair.length < 2 || pair[1] == null) {
+                    cover.setFailed(true);
+                    return;
+                }
                 cover.setBitmap(pair[1]);
             }
 
             @Override public void fail(String why) {
+                cover.setLoading(false);
+                cover.setFailed(true);
                 DebugSink.text("library", "cover " + r.id + ": " + why);
             }
         });
@@ -3940,7 +4123,13 @@ public final class Library extends FrameLayout {
             // and a cover that disagrees with the board is the worse bug.
             if (sample != null && sampleExact) bind(cover, sample, 760);
             else if (r.remote && r.img) coverFromStrip(cover, r);
-            else if (sample != null) bind(cover, sample, 760);
+            // A borrowed frame is only honest on a row of our own. Somebody
+            // else's picture-less row shows its four colours -- the cover
+            // must not claim to be a photograph it is not.
+            else if (sample != null && (r.mine || !r.remote)) bind(cover, sample, 760);
+            // Neither the author's picture nor one of ours: its four colours,
+            // not a blank band that reads as a broken image.
+            else cover.setFailed(true);
 
             final LinearLayout meta = new LinearLayout(c);
             meta.setOrientation(VERTICAL);
@@ -4066,6 +4255,16 @@ public final class Library extends FrameLayout {
         private final Item sample;
         /** True when the card handed us its own frame (not the album hero). */
         private final boolean local;
+        /**
+         * A public row whose author never attached a picture.
+         *
+         * <p>Without this the plate borrowed a local frame and showed *the
+         * reader's own* photograph where the uploader's pair belongs -- two
+         * different people looking at one preset each saw their own picture
+         * and concluded the upload had worked. An empty plate that says why is
+         * the honest answer.
+         */
+        private final boolean authorOnly;
         /** Display ratio (EXIF already applied) known before any bitmap lands. */
         private float ratio = 1.5f;
         private boolean logged;
@@ -4075,6 +4274,8 @@ public final class Library extends FrameLayout {
         /** The author's two frames, when this row carries a strip. */
         private Bitmap stripBefore, stripAfter;
         private boolean stripAsked;
+        /** The author's pair did not arrive: say so instead of borrowing. */
+        private boolean stripFailed;
         private final Paint plain = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private float split = 0.5f;
         /** Where the current gesture started, and where the divider was. */
@@ -4089,9 +4290,15 @@ public final class Library extends FrameLayout {
         private final RectF imageRect = new RectF();
 
         ComparePlate(Context c, Archive A, Item sample, Recipe r, boolean local) {
+            this(c, A, sample, r, local, false);
+        }
+
+        ComparePlate(Context c, Archive A, Item sample, Recipe r, boolean local,
+                     boolean authorOnly) {
             super(c);
             this.sample = sample;
             this.local = local;
+            this.authorOnly = authorOnly;
             recipe = r;
             this.ratio = displayRatio();
             graded.setColorFilter(new android.graphics.ColorMatrixColorFilter(gradeMatrix(r)));
@@ -4103,7 +4310,11 @@ public final class Library extends FrameLayout {
             // The sheet of a 我的 card must show this install's own frame; the
             // uploaded pair is only for rows that have no local frame at all.
             if (!local) loadStrip();
-            if (sample == null) { invalidate(); return; }
+            // **A public row has exactly one honest picture: the author's.**
+            // It used to fall back to *this install's* frame whenever the
+            // download was slow, so two people looking at one preset each saw
+            // their own photograph and believed the upload had worked.
+            if (authorOnly || !local || sample == null) { invalidate(); return; }
             // **原图 on the left, 成片 on the right.** The card used to put a
             // ColorMatrix of the same bitmap on the right, which is a guess at
             // the grade; a frame that has been through the darkroom already has
@@ -4218,11 +4429,15 @@ public final class Library extends FrameLayout {
                     if (pair == null || pair.length < 2) return;
                     stripBefore = pair[0];
                     stripAfter = pair[1];
+                    stripFailed = false;
                     requestLayout();
                     invalidate();
                 }
 
                 @Override public void fail(String why) {
+                    stripFailed = true;
+                    requestLayout();
+                    invalidate();
                     DebugSink.text("library", "strip " + recipe.id + ": " + why);
                 }
             });
@@ -4239,13 +4454,18 @@ public final class Library extends FrameLayout {
             A.fill(c, A.paint, imageRect.left, imageRect.top,
                     imageRect.right, imageRect.bottom, A.imgPlaceholder);
 
-            final Bitmap left = stripBefore != null ? stripBefore : bitmap;
+            // **Ours only on our own row.** A public row draws the author's
+            // halves and nothing else; our frame is not a stand-in for them.
+            final Bitmap left = stripBefore != null ? stripBefore
+                    : (local ? bitmap : null);
             final Bitmap right = stripAfter != null ? stripAfter
-                    : finished != null ? finished : bitmap;
+                    : (local ? (finished != null ? finished : bitmap) : null);
             final float sx = imageRect.left + imageRect.width() * split;
             if (left == null || right == null) {
                 // Above the handle, not under it.
-                A.drawText(c, "NO SAMPLE", imageRect.centerX(),
+                A.drawText(c, authorOnly ? "作者未附对比图"
+                                : !local ? (stripFailed ? "对比图载入失败" : "对比图载入中…")
+                                : "NO SAMPLE", imageRect.centerX(),
                         imageRect.top + imageRect.height() * 0.16f + A.dp(4),
                         sp(10f), A.mono, A.text3, Paint.Align.CENTER);
             } else {

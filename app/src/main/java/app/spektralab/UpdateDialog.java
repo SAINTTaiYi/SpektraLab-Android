@@ -11,6 +11,8 @@ package app.spektralab;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -73,7 +75,20 @@ final class UpdateDialog extends LinearLayout {
     static final class Model {
         String version = "", delta = "", meta = "", headline = "";
         String url = "", mirror = "", urlLabel = "GitHub", mirrorLabel = "国内镜像";
+        /** **What the in-app updater needs, as opposed to what the browser
+         *  button needs.** These come from the same payload; a sheet without
+         *  a hash is a browser-only sheet and says so by falling back. */
+        int versionCode;
+        String buildDate = "", manualUrl = "", fullUrl = "", fullSha256 = "", patchUrl = "", patchSha256 = "";
+        long fullSize, patchSize;
+        int patchFromCode;
         final List<Group> groups = new ArrayList<>();
+
+        boolean hasPatch() {
+            return patchUrl != null && !patchUrl.isEmpty()
+                    && patchSha256 != null && !patchSha256.isEmpty()
+                    && patchFromCode > 0;
+        }
         /**
          * **The same sheet, with nothing to install.** A manual 「检查更新」 that
          * finds the build it is running has to say so in the place the answer
@@ -133,6 +148,8 @@ final class UpdateDialog extends LinearLayout {
         void toast(String message);
         /** Any button that answers the question; 「关闭」/back does not. */
         void seen();
+        /** The sheet went away, by close, back, or a tap outside. */
+        void sheetClosed();
     }
 
     // ---------------------------------------------------------------- tokens
@@ -162,13 +179,37 @@ final class UpdateDialog extends LinearLayout {
     /** Set by {@link #present}: the dialog's own dismiss, so the view can close itself. */
     private Runnable closer;
 
+    // ---------------------------------------------------------------- live update
+    //
+    // The sheet draws a *job*, not a download. `UpdateManager` owns the bytes
+    // and outlives this view; everything below is a projection of its state,
+    // re-drawn in place on every callback. A closed sheet only detaches.
+
+    private final UpdateManager flow;
+    private UpdateManager.Request request;
+    private UpdateManager.State flowState = new UpdateManager.State();
+    private UpdateManager.Phase renderedPhase = UpdateManager.Phase.IDLE;
+    private boolean renderedDelta;
+    private String footerDetail = "";
+    private String footerAlert = "";
+    private boolean urlOpen;
+    private Runnable relayout;
+    private final UpdateManager.Listener flowListener = state -> post(() -> applyState(state));
+    private TextView telLeft, telPct;
+    private View progFill, sweep;
+    private FrameLayout progTrack;
+    private android.animation.ValueAnimator sweepAnim;
+
+    private int error, errorBg, success, successBg, accentSoft;
+
     // ---------------------------------------------------------------- build
 
-    UpdateDialog(Context ctx, Archive archive, Model model, Host host) {
+    UpdateDialog(Context ctx, Archive archive, Model model, Host host, UpdateManager flow) {
         super(ctx);
         this.A = archive;
         this.model = model;
         this.host = host;
+        this.flow = flow;
         this.d = ctx.getResources().getDisplayMetrics().density;
         final boolean dark = archive.dark;
         paper = dark ? 0xFF121215 : 0xFFF9F9F7;
@@ -181,6 +222,11 @@ final class UpdateDialog extends LinearLayout {
         accent = dark ? 0xFFFF6B00 : 0xFF002FA7;
         onAccent = 0xFFFFFFFF;
         scrim = dark ? 0xBD000000 : 0x70121216;
+        error = dark ? 0xFFF05252 : 0xFFC92A2A;
+        errorBg = dark ? 0xFF261414 : 0xFFFDF2F2;
+        success = dark ? 0xFF2BB673 : 0xFF0B7A54;
+        successBg = dark ? 0xFF10241B : 0xFFEFF8F4;
+        accentSoft = dark ? 0xFF26190F : 0xFFE9EEFA;
 
         setOrientation(VERTICAL);
         setBackgroundColor(paper);
@@ -244,6 +290,40 @@ final class UpdateDialog extends LinearLayout {
         if (model.upToDate) bodyWrap.setVisibility(View.GONE);
 
         render();
+        if (flow != null && !model.upToDate) {
+            request = requestFromModel();
+            flow.adopt(request);
+            flowState = flow.snapshot();
+            flow.attach(flowListener);
+        }
+        renderFooter();
+    }
+
+    private String fullUrl() {
+        if (model.fullUrl != null && !model.fullUrl.isEmpty()) return model.fullUrl;
+        return model.url;
+    }
+
+    private boolean canFull() {
+        final String u = fullUrl();
+        return model.fullSize > 0 && u != null && !u.isEmpty();
+    }
+
+    private UpdateManager.Request requestFromModel() {
+        final UpdateManager.Request r = new UpdateManager.Request();
+        r.versionCode = model.versionCode;
+        r.versionName = model.version != null && model.version.startsWith("v")
+                ? model.version.substring(1) : model.version;
+        r.buildDate = model.buildDate;
+        r.fullUrl = fullUrl();
+        r.fullSha256 = model.fullSha256;
+        r.fullSize = model.fullSize;
+        r.patchUrl = model.patchUrl;
+        r.patchSha256 = model.patchSha256;
+        r.patchSize = model.patchSize;
+        r.patchFromCode = model.patchFromCode;
+        r.manualUrl = model.manualUrl;
+        return r;
     }
 
     private void buildHead(Context ctx) {
@@ -348,9 +428,26 @@ final class UpdateDialog extends LinearLayout {
     }
 
     private void buildFoot(Context ctx) {
-        final View rule = new View(ctx);
+        renderFooter();
+    }
+
+    /**
+     * **One footer, six states, no window jump.**
+     *
+     * <p>The head and the changelog never move. Only this block changes shape,
+     * and it changes in place: the sheet is re-measured after the swap so a
+     * taller pipeline block does not hang off the bottom of the window. The
+     * buttons are rebuilt because their meaning changes; the progress line is
+     * not, because a 250 ms text update must not steal a pressed button.
+     */
+    private void renderFooter() {
+        if (sweepAnim != null) { sweepAnim.cancel(); sweepAnim = null; }
+        telLeft = null; telPct = null; progFill = null; progTrack = null; sweep = null;
+        foot.removeAllViews();
+        final View rule = new View(getContext());
         rule.setBackgroundColor(hairline);
         foot.addView(rule, new LayoutParams(-1, Math.max(1, p(1))));
+
         if (model.upToDate) {
             final LinearLayout actions = row();
             actions.setPadding(p(20), p(16), p(20), p(16));
@@ -358,7 +455,7 @@ final class UpdateDialog extends LinearLayout {
             ok.setBackground(flat(accent));
             ok.setGravity(Gravity.CENTER);
             ok.setOnClickListener(v -> close());
-            final TextView okLabel = new TextView(ctx);
+            final TextView okLabel = new TextView(getContext());
             okLabel.setText(A.runs("知道了", A.sans));
             okLabel.setTextColor(onAccent);
             okLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -366,89 +463,467 @@ final class UpdateDialog extends LinearLayout {
             ok.addView(okLabel, new LayoutParams(-2, -2));
             actions.addView(ok, new LayoutParams(-1, p(46)));
             foot.addView(actions);
+            renderedPhase = UpdateManager.Phase.IDLE;
             return;
         }
 
-        final LinearLayout urlHead = row();
-        urlHead.setPadding(p(20), p(14), p(20), p(6));
-        final TextView label = text("下载地址 · URL", 10f, A.monoM, ink3);
-        label.setLetterSpacing(0.06f);
-        urlHead.addView(label, new LayoutParams(0, -2, 1f));
-        if (model.mirror != null && !model.mirror.isEmpty()) {
-            // **Two nodes, one strip.** The switch only exists when the payload
-            // carries a mirror; a screen with one address shows one address.
-            final LinearLayout gh = sourceCell("GitHub", v -> selectSource(true));
-            final LinearLayout cn = sourceCell(model.mirrorLabel, v -> selectSource(false));
-            final LayoutParams lp = new LayoutParams(-2, -2);
-            lp.leftMargin = p(14);
-            urlHead.addView(gh, lp);
-            final LayoutParams lp2 = new LayoutParams(-2, -2);
-            lp2.leftMargin = p(14);
-            urlHead.addView(cn, lp2);
-            sourceGh = gh;
-            sourceCn = cn;
-            selectSource(true);
-        }
-        foot.addView(urlHead);
+        final UpdateManager.State st = flowState == null ? new UpdateManager.State() : flowState;
+        if (request == null) request = requestFromModel();
+        if (st.phase != UpdateManager.Phase.READY) footerAlert = "";
+        final boolean delta = deltaNow(st);
 
+        switch (st.phase) {
+            case IDLE:
+                foot.addView(deliveryStrip(delta));
+                if (urlOpen) foot.addView(urlDrawer());
+                foot.addView(buttonRow(
+                        Lang.t("稍后更新"), () -> { if (host != null) host.seen(); close(); }, true,
+                        delta ? Lang.f("增量更新 · %s MB", UpdateManager.mb1(model.patchSize))
+                              : Lang.f("下载更新 · %s MB", UpdateManager.mb1(model.fullSize)),
+                        this::startDownload, true, false, false));
+                break;
+            case DOWNLOADING:
+                foot.addView(pipelineBlock(st, delta));
+                foot.addView(buttonRow(Lang.t("取消"), this::cancelDownload, true,
+                        Lang.t("暂停下载"), this::pauseDownload, true, true, false));
+                break;
+            case PAUSED:
+                foot.addView(pipelineBlock(st, delta));
+                foot.addView(buttonRow(Lang.t("取消"), this::cancelDownload, true,
+                        Lang.t("继续下载 (断点续传)"), this::resumeDownload, true, false, false));
+                break;
+            case PATCHING:
+            case VERIFYING:
+                foot.addView(pipelineBlock(st, delta));
+                foot.addView(buttonRow(Lang.t("取消"), null, false,
+                        Lang.t("正在合成并校验..."), null, false, false, true));
+                break;
+            case READY:
+                foot.addView(verifiedBlock(st));
+                if (!footerAlert.isEmpty()) {
+                    foot.addView(alertBlock(footerAlert,
+                            Lang.t("请检查系统是否允许安装未知应用；也可以直接浏览器下载完整包")));
+                }
+                foot.addView(buttonRow(Lang.t("稍后安装"), () -> { if (host != null) host.seen(); close(); }, true,
+                        Lang.t("点击安装 ↗"), this::installNow, true, false, false));
+                break;
+            case TIMEOUT_ERROR: {
+                final int pct = percentOf(st);
+                // **Two ways forward, both inside the app.** A patch that will
+                // not come down is not a reason to send someone to a browser;
+                // the full package is the same bytes the patch would have
+                // synthesized, and this manager can fetch and install it.
+                foot.addView(alertBlock(
+                        delta ? Lang.f("■ 增量下载失败 · 已缓存 %d%% (%s MB)", pct, UpdateManager.mb(st.done))
+                              : Lang.f("■ 完整包下载中断 · 已缓存 %d%% (%s MB)", pct, UpdateManager.mb(st.done)),
+                        delta ? Lang.t("可以直接在应用内下载完整包并安装，不需要浏览器")
+                              : Lang.t("已下载的部分会保留，可以继续下载")));
+                if (delta) {
+                    foot.addView(buttonRow(Lang.f("继续增量 (%d%%)", pct), this::resumeDownload, true,
+                            Lang.f("下载完整包 · %s MB", UpdateManager.mb1(model.fullSize)),
+                            this::fallbackFull, canFull(), false, false));
+                } else {
+                    foot.addView(buttonRow(Lang.t("取消"), this::cancelDownload, true,
+                            Lang.f("继续下载 (%d%%)", pct), this::resumeDownload, true, false, false));
+                }
+                break;
+            }
+            case VERIFY_ERROR: {
+                foot.addView(alertBlock(
+                        delta ? Lang.t("■ 增量包校验未通过 · 请下载完整包")
+                              : Lang.t("■ 完整包校验未通过 · 文件可能损坏"),
+                        delta ? Lang.t("完整包在应用内下载并校验，安装前不会打开浏览器")
+                              : Lang.t("请重新下载完整包；同名缓存会被覆盖")));
+                if (delta) {
+                    foot.addView(buttonRow(Lang.t("稍后更新"), () -> {
+                        if (host != null) host.seen();
+                        close();
+                    }, true,
+                            Lang.f("下载完整包 · %s MB", UpdateManager.mb1(model.fullSize)),
+                            this::fallbackFull, canFull(), false, false));
+                } else {
+                    foot.addView(buttonRow(Lang.t("取消"), this::cancelDownload, true,
+                            Lang.f("重新下载完整包 · %s MB", UpdateManager.mb1(model.fullSize)),
+                            this::fallbackFull, canFull(), false, false));
+                }
+                break;
+            }
+        }
+        renderedPhase = st.phase;
+        renderedDelta = delta;
+        if (relayout != null) post(relayout);
+    }
+
+    private boolean deltaNow(UpdateManager.State st) {
+        if (st.phase == UpdateManager.Phase.IDLE && st.targetCode == 0) return model.hasPatch();
+        return st.delta;
+    }
+
+    private int percentOf(UpdateManager.State st) {
+        if (st.total <= 0) return st.percent;
+        return (int) Math.max(0, Math.min(100, st.done * 100 / st.total));
+    }
+
+    // ---------------------------------------------------------------- blocks
+
+    private LinearLayout deliveryStrip(boolean delta) {
         final LinearLayout strip = row();
         strip.setBackground(flat(recessed));
-        strip.setPadding(p(12), 0, p(4), 0);
-        final LinearLayout stripWrap = new LinearLayout(ctx);
-        stripWrap.setOrientation(VERTICAL);
-        stripWrap.setPadding(p(20), 0, p(20), 0);
-        stripWrap.addView(strip, new LayoutParams(-1, p(36)));
-        final TextView url = text(currentUrl(), 11f, A.mono, ink2);
-        url.setSingleLine(true);
-        url.setEllipsize(TextUtils.TruncateAt.END);
-        strip.addView(url, new LayoutParams(0, -2, 1f));
-        urlView = url;
-        strip.setOnClickListener(v -> doCopy());
-        copyButton = text("复制", 11f, A.monoM, ink);
-        copyButton.setGravity(Gravity.CENTER);
-        copyButton.setPadding(p(10), 0, p(10), 0);
-        copyButton.setOnClickListener(v -> doCopy());
-        strip.addView(copyButton, new LayoutParams(-2, p(28)));
-        foot.addView(stripWrap);
+        strip.setPadding(p(11), p(9), p(11), p(9));
+        final LinearLayout left = row();
+        strip.addView(left, new LayoutParams(0, -2, 1f));
 
+        final TextView badge = text(delta ? "HDIFF 增量" : "FULL 完整包", 9.5f, A.monoM,
+                delta ? onAccent : paper);
+        badge.setLetterSpacing(0.04f);
+        badge.setPadding(p(5), p(2), p(5), p(2));
+        badge.setBackground(flat(delta ? accent : ink));
+        left.addView(badge, new LayoutParams(-2, -2));
+
+        final TextView now = text((delta ? UpdateManager.mb1(model.patchSize)
+                : UpdateManager.mb1(model.fullSize)) + " MB", 12f, A.monoM, ink);
+        final LayoutParams nowLp = new LayoutParams(-2, -2);
+        nowLp.leftMargin = p(7);
+        left.addView(now, nowLp);
+
+        if (delta && model.fullSize > 0) {
+            final TextView old = text(UpdateManager.mb1(model.fullSize) + " MB", 11f, A.mono, ink3);
+            old.setPaintFlags(old.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+            final LayoutParams lp = new LayoutParams(-2, -2);
+            lp.leftMargin = p(6);
+            left.addView(old, lp);
+        }
+        if (!delta) {
+            final TextView note = text(Lang.t("跨多版本直下"), 10.5f, A.sans, ink3);
+            final LayoutParams lp = new LayoutParams(-2, -2);
+            lp.leftMargin = p(7);
+            left.addView(note, lp);
+        }
+
+        final TextView toggle = text(urlOpen ? "手动链接 ▴" : "手动链接 ▾", 11f, A.mono, ink2);
+        toggle.setGravity(Gravity.END);
+        toggle.setPadding(p(6), p(2), 0, p(2));
+        toggle.setOnClickListener(v -> { urlOpen = !urlOpen; renderFooter(); });
+        strip.addView(toggle, new LayoutParams(-2, -2));
+        return strip;
+    }
+
+    private LinearLayout urlDrawer() {
+        final LinearLayout box = row();
+        box.setBackground(flat(recessed));
+        box.setPadding(p(11), p(8), p(8), p(8));
+        final String url = currentUrl();
+        final TextView u = text(url, 11f, A.mono, ink2);
+        u.setSingleLine(true);
+        u.setEllipsize(TextUtils.TruncateAt.END);
+        box.addView(u, new LayoutParams(0, -2, 1f));
+        urlView = u;
+        copyButton = text(Lang.t("复制"), 11.5f, A.monoM, ink);
+        copyButton.setGravity(Gravity.CENTER);
+        copyButton.setPadding(p(10), 0, p(6), 0);
+        copyButton.setOnClickListener(v -> doCopy());
+        box.addView(copyButton, new LayoutParams(-2, p(28)));
+        return box;
+    }
+
+    private LinearLayout pipelineBlock(UpdateManager.State st, boolean delta) {
+        final LinearLayout block = new LinearLayout(getContext());
+        block.setOrientation(VERTICAL);
+        block.setBackground(flat(recessed));
+        block.setPadding(p(11), p(10), p(11), p(10));
+
+        final LinearLayout steps = row();
+        block.addView(steps, new LayoutParams(-1, -2));
+        final boolean full = !delta;
+        final boolean downloading = st.phase == UpdateManager.Phase.DOWNLOADING
+                || st.phase == UpdateManager.Phase.PAUSED;
+        final boolean patching = st.phase == UpdateManager.Phase.PATCHING;
+        final boolean verifying = st.phase == UpdateManager.Phase.VERIFYING;
+        step(steps, full ? "01 下载完整包" : "01 下载补丁",
+                downloading ? 1 : 2, false);
+        arrow(steps);
+        step(steps, "02 差分合成", full ? 3 : (patching ? 1 : (verifying ? 2 : 0)), full);
+        arrow(steps);
+        step(steps, "03 校验就绪", verifying ? 1 : 0, false);
+
+        final LinearLayout tel = row();
+        final LayoutParams telLp = new LayoutParams(-1, -2);
+        telLp.topMargin = p(8);
+        block.addView(tel, telLp);
+        telLeft = text(leftTelemetry(st), 11f, A.mono, ink2);
+        telLeft.setSingleLine(true);
+        telLeft.setEllipsize(TextUtils.TruncateAt.END);
+        tel.addView(telLeft, new LayoutParams(0, -2, 1f));
+        telPct = text(percentOf(st) + "%", 11f, A.monoM, ink);
+        telPct.setGravity(Gravity.END);
+        tel.addView(telPct, new LayoutParams(-2, -2));
+
+        progTrack = new FrameLayout(getContext());
+        final LayoutParams trackLp = new LayoutParams(-1, Math.max(3, p(3)));
+        trackLp.topMargin = p(8);
+        block.addView(progTrack, trackLp);
+        progFill = new View(getContext());
+        progFill.setBackgroundColor(accent);
+        progFill.setPivotX(0f);
+        progFill.setScaleX(percentOf(st) / 100f);
+        progTrack.addView(progFill, new FrameLayout.LayoutParams(-1, -1));
+        sweep = new Sweep(getContext());
+        sweep.setVisibility(patching || verifying ? View.VISIBLE : View.GONE);
+        progTrack.addView(sweep, new FrameLayout.LayoutParams(-1, -1));
+        if (patching || verifying) startSweep();
+        return block;
+    }
+
+    private void step(LinearLayout parent, String label, int state, boolean strikethrough) {
+        final TextView t = text(label, 10f, state == 1 ? A.monoM : A.mono,
+                state == 2 ? success : (state == 1 ? ink : ink3));
+        if (state == 1) {
+            t.setText(Lang.t("■ ") + t.getText());
+        } else if (state == 2) {
+            t.setText(Lang.t("✓ ") + t.getText());
+        }
+        if (state == 3 || strikethrough) {
+            t.setPaintFlags(t.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+            t.setAlpha(0.36f);
+        }
+        parent.addView(t, new LayoutParams(-2, -2));
+    }
+
+    private void arrow(LinearLayout parent) {
+        final TextView a = text("→", 9.5f, A.mono, hairline);
+        final LayoutParams lp = new LayoutParams(-2, -2);
+        lp.leftMargin = p(4);
+        lp.rightMargin = p(4);
+        parent.addView(a, lp);
+    }
+
+    private String leftTelemetry(UpdateManager.State st) {
+        switch (st.phase) {
+            case DOWNLOADING:
+                return UpdateManager.mb(st.done) + " / " + UpdateManager.mb(st.total)
+                        + " MB · " + String.format(Locale.US, "%.1f", st.bytesPerSecond / 1048576.0) + " MB/s";
+            case PAUSED:
+                return Lang.f("已暂停 · 已缓存 %s MB (Range 断点续传)", UpdateManager.mb(st.done));
+            case PATCHING:
+                return "HDiffPatch · 合成 base.apk + patch.hdiff";
+            case VERIFYING:
+                return Lang.f("SHA-256 · %s 校验中", shortSha(model.fullSha256));
+            default:
+                return "";
+        }
+    }
+
+    private static String shortSha(String sha) {
+        if (sha == null || sha.trim().isEmpty()) return "—";
+        final String s = sha.trim();
+        return s.length() > 16 ? s.substring(0, 8) + "…" + s.substring(s.length() - 4) : s;
+    }
+
+    private LinearLayout verifiedBlock(UpdateManager.State st) {
+        final LinearLayout block = new LinearLayout(getContext());
+        block.setOrientation(HORIZONTAL);
+        block.setBackground(flat(successBg));
+        final View bar = new View(getContext());
+        bar.setBackgroundColor(success);
+        block.addView(bar, new LayoutParams(Math.max(2, p(2)), -1));
+        final LinearLayout col = new LinearLayout(getContext());
+        col.setOrientation(VERTICAL);
+        col.setPadding(p(11), p(9), p(11), p(9));
+        block.addView(col, new LayoutParams(0, -2, 1f));
+
+        final LinearLayout line = row();
+        col.addView(line, new LayoutParams(-1, -2));
+        final TextView title = text(Lang.f("■ 安装包就绪 · %s MB",
+                UpdateManager.mb1(st.apk == null ? model.fullSize : st.apk.length())), 11.5f, A.monoM, success);
+        line.addView(title, new LayoutParams(0, -2, 1f));
+        final TextView ok = text(Lang.t("SHA-256 一致"), 10.5f, A.mono, success);
+        ok.setGravity(Gravity.END);
+        line.addView(ok, new LayoutParams(-2, -2));
+
+        final String name = st.fileName == null || st.fileName.isEmpty()
+                ? "SpektraLab_" + model.version + ".apk" : st.fileName;
+        final TextView sub = text(name + " · " + shortSha(model.fullSha256)
+                + " · " + Lang.t("已缓存至私有目录"), 10f, A.mono, ink2);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        final LayoutParams lp = new LayoutParams(-1, -2);
+        lp.topMargin = p(4);
+        col.addView(sub, lp);
+        return block;
+    }
+
+    private LinearLayout alertBlock(String title, String body) {
+        final LinearLayout block = new LinearLayout(getContext());
+        block.setOrientation(HORIZONTAL);
+        block.setBackground(flat(errorBg));
+        final View bar = new View(getContext());
+        bar.setBackgroundColor(error);
+        block.addView(bar, new LayoutParams(Math.max(2, p(2)), -1));
+        final LinearLayout col = new LinearLayout(getContext());
+        col.setOrientation(VERTICAL);
+        col.setPadding(p(11), p(9), p(11), p(9));
+        block.addView(col, new LayoutParams(0, -2, 1f));
+        final TextView t = text(title, 11.5f, A.monoM, error);
+        t.setLineSpacing(p(3), 1.05f);
+        col.addView(t, new LayoutParams(-1, -2));
+        final TextView b = text(body, 11f, A.sans, ink2);
+        b.setLineSpacing(p(3), 1.1f);
+        final LayoutParams lp = new LayoutParams(-1, -2);
+        lp.topMargin = p(4);
+        col.addView(b, lp);
+        return block;
+    }
+
+    private LinearLayout buttonRow(String leftLabel, Runnable leftAction, boolean leftEnabled,
+                                   String rightLabel, Runnable rightAction, boolean rightEnabled,
+                                   boolean rightTinted, boolean rightBusy) {
         final LinearLayout actions = row();
         actions.setPadding(p(20), p(14), p(20), p(16));
-        final TextView later = new TextView(ctx);
-        later.setText(A.runs("稍后更新", A.sans));
-        later.setTextColor(ink2);
-        later.setBackground(flat(recessed));
-        later.setGravity(Gravity.CENTER);
-        later.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        later.setTypeface(A.sansM);
-        later.setOnClickListener(v -> {
-            if (host != null) host.seen();
-            close();
-        });
-        final LayoutParams laterLp = new LayoutParams(0, p(46), 0.34f);
-        laterLp.rightMargin = p(10);
-        actions.addView(later, laterLp);
 
-        final LinearLayout go = row();
-        go.setBackground(flat(accent));
-        go.setGravity(Gravity.CENTER);
-        go.setOnClickListener(v -> {
-            if (host != null) {
-                host.seen();
-                host.openUrl(currentUrl());
-            }
-        });
-        final TextView goLabel = new TextView(ctx);
-        goLabel.setText(A.runs("去下载", A.sans));
-        goLabel.setTextColor(onAccent);
-        goLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        goLabel.setTypeface(A.sansS);
-        go.addView(goLabel, new LayoutParams(-2, -2));
-        final TextView arrow = text("↗", 12f, A.sym, onAccent);
-        final LayoutParams arrowLp = new LayoutParams(-2, -2);
-        arrowLp.leftMargin = p(5);
-        go.addView(arrow, arrowLp);
-        actions.addView(go, new LayoutParams(0, p(46), 1f));
-        foot.addView(actions);
+        final TextView left = new TextView(getContext());
+        left.setText(A.runs(leftLabel, A.sans));
+        left.setTextColor(ink);
+        left.setBackground(flat(recessed));
+        left.setGravity(Gravity.CENTER);
+        left.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        left.setTypeface(A.sansM);
+        left.setIncludeFontPadding(false);
+        if (leftEnabled && leftAction != null) left.setOnClickListener(v -> leftAction.run());
+        else { left.setAlpha(0.42f); left.setEnabled(false); }
+        final LayoutParams leftLp = new LayoutParams(0, p(44), 1f);
+        leftLp.rightMargin = p(10);
+        actions.addView(left, leftLp);
+
+        final TextView right = new TextView(getContext());
+        right.setText(A.runs(rightLabel, rightTinted || rightBusy ? A.sans : A.sansS));
+        right.setGravity(Gravity.CENTER);
+        right.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        right.setIncludeFontPadding(false);
+        if (rightBusy) {
+            right.setTextColor(accent);
+            right.setBackground(box(accentSoft, accent));
+            right.setAlpha(0.72f);
+            right.setEnabled(false);
+        } else if (rightTinted) {
+            right.setTextColor(accent);
+            right.setBackground(box(accentSoft, accent));
+            right.setTypeface(A.sansM);
+        } else {
+            right.setTextColor(onAccent);
+            right.setBackground(flat(accent));
+        }
+        if (rightEnabled && rightAction != null) right.setOnClickListener(v -> rightAction.run());
+        else if (!rightBusy) { right.setAlpha(0.42f); right.setEnabled(false); }
+        actions.addView(right, new LayoutParams(0, p(44), 2f));
+        return actions;
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    private void startDownload() {
+        if (host != null) host.seen();
+        if (flow == null) { if (host != null) host.openUrl(model.url); return; }
+        if (request == null) request = requestFromModel();
+        flow.start(request);
+    }
+
+    private void pauseDownload() { if (flow != null) flow.pause(); }
+    private void resumeDownload() { if (flow != null) flow.resume(); }
+    private void cancelDownload() { if (flow != null) flow.cancel(); }
+    private void fallbackFull() { if (flow != null) flow.fallbackFull(); }
+
+    private void installNow() {
+        if (host != null) host.seen();
+        if (flow == null) return;
+        final Context c = getContext();
+        if (!(c instanceof Activity) || !flow.install((Activity) c)) {
+            // **In the sheet, not behind it.** A toast lives on the Activity's
+            // window; this sheet is a Dialog window above it, so the toast was
+            // drawn under the very card that asked for it.
+            final String why = flow.installError();
+            footerAlert = Lang.t("安装器没有打开") +
+                    (why == null || why.isEmpty() ? "" : "：" + shortReason(why));
+            renderFooter();
+        } else {
+            footerAlert = "";
+        }
+    }
+
+    private static String shortReason(String why) {
+        final String s = why.replace('\n', ' ').trim();
+        return s.length() > 110 ? s.substring(0, 110) + "…" : s;
+    }
+
+    private void openBrowser() {
+        if (host != null) {
+            host.seen();
+            final String u = model.manualUrl == null || model.manualUrl.isEmpty() ? model.url : model.manualUrl;
+            host.openUrl(u);
+        }
+    }
+
+    // ---------------------------------------------------------------- live state
+
+    private void applyState(UpdateManager.State incoming) {
+        if (incoming == null) return;
+        if (request == null) request = requestFromModel();
+        if (incoming.targetCode != 0 && request != null && request.versionCode != 0
+                && incoming.targetCode != request.versionCode) return;
+        flowState = incoming;
+        if (incoming.phase != renderedPhase || incoming.delta != renderedDelta) {
+            renderFooter();
+        } else {
+            updateProgress(incoming);
+        }
+    }
+
+    private void updateProgress(UpdateManager.State st) {
+        if (telLeft != null) telLeft.setText(leftTelemetry(st));
+        if (telPct != null) telPct.setText(percentOf(st) + "%");
+        if (progFill != null) progFill.setScaleX(percentOf(st) / 100f);
+    }
+
+    /** A 3 dp bar is a target, not a gradient: the sweep is a clipped rect. */
+    private final class Sweep extends View {
+        private final Paint paint = new Paint();
+        private float t;
+        Sweep(Context c) {
+            super(c);
+            paint.setColor(0x66FFFFFF);
+        }
+        void at(float v) { t = v; invalidate(); }
+        @Override protected void onDraw(Canvas c) {
+            final float w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            final float band = Math.max(w * 0.26f, 24f * d);
+            final float x = -band + (w + band) * t;
+            c.drawRect(x, 0, x + band, h, paint);
+        }
+    }
+
+    private void startSweep() {
+        if (sweep == null) return;
+        // Off-screen (probe) there is no Choreographer tick, and starting an
+        // infinite animator there keeps the process alive. A still band is
+        // enough for a measured render.
+        if (!isAttachedToWindow()) {
+            ((Sweep) sweep).at(0.46f);
+            return;
+        }
+        sweepAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        sweepAnim.setDuration(1100);
+        sweepAnim.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        sweepAnim.setInterpolator(new android.view.animation.LinearInterpolator());
+        sweepAnim.addUpdateListener(a -> { if (sweep != null) ((Sweep) sweep).at((Float) a.getAnimatedValue()); });
+        sweepAnim.start();
+    }
+
+    private GradientDrawable box(int fill, int stroke) {
+        final GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(0f);
+        g.setStroke(Math.max(1, p(1)), stroke);
+        return g;
     }
 
     private LinearLayout sourceGh, sourceCn;
@@ -489,8 +964,14 @@ final class UpdateDialog extends LinearLayout {
     }
 
     private String currentUrl() {
+        // **The manual link is the human link.** A `/releases/tag/...` page is
+        // where a browser lands on a release, not where a user goes to fetch an
+        // APK; the manifest's `manualUrl` is the download page. The GitHub /
+        // mirror switch still wins when the payload carries a mirror.
         final String mirror = model.mirror;
-        return mirrorOn && mirror != null && !mirror.isEmpty() ? mirror : model.url;
+        if (mirrorOn && mirror != null && !mirror.isEmpty()) return mirror;
+        if (model.manualUrl != null && !model.manualUrl.isEmpty()) return model.manualUrl;
+        return model.url;
     }
 
     private void doCopy() {
@@ -699,6 +1180,13 @@ final class UpdateDialog extends LinearLayout {
 
     private void close() {
         if (closer != null) closer.run();
+        else if (host != null) host.sheetClosed();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (flow != null) flow.detach(flowListener);
+        if (sweepAnim != null) sweepAnim.cancel();
+        super.onDetachedFromWindow();
     }
 
     // ---------------------------------------------------------------- show
@@ -727,14 +1215,16 @@ final class UpdateDialog extends LinearLayout {
     }
 
     /** Wrap in a Dialog, clamp it at 82 % of the window, and slide it in. */
-    static UpdateDialog present(Activity activity, Archive archive, Model model, Host host) {
+    static UpdateDialog present(Activity activity, Archive archive, Model model, Host host,
+                                UpdateManager flow) {
         if (activity == null || activity.isFinishing()) return null;
-        final UpdateDialog view = new UpdateDialog(activity, archive, model, host);
+        final UpdateDialog view = new UpdateDialog(activity, archive, model, host, flow);
         final android.app.Dialog dialog = new android.app.Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setContentView(view);
         dialog.setCanceledOnTouchOutside(true);
         view.closer = dialog::dismiss;
+        dialog.setOnDismissListener(d -> { if (host != null) host.sheetClosed(); });
         try {
             dialog.show();
         } catch (Throwable t) {
@@ -748,7 +1238,15 @@ final class UpdateDialog extends LinearLayout {
             final int screenH = activity.getResources().getDisplayMetrics().heightPixels;
             final int width = Math.min(Math.round(390 * activity.getResources().getDisplayMetrics().density),
                     screenW - Math.round(32 * activity.getResources().getDisplayMetrics().density));
-            w.setLayout(width, view.naturalHeight(width, Math.round(screenH * 0.82f)));
+            final int cap = Math.round(screenH * 0.82f);
+            view.relayout = () -> {
+                try {
+                    w.setLayout(width, view.naturalHeight(width, cap));
+                } catch (Throwable t) {
+                    DebugSink.text("dialog", "relayout: " + t);
+                }
+            };
+            w.setLayout(width, view.naturalHeight(width, cap));
             w.setGravity(Gravity.CENTER);
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             w.setDimAmount(archive.dark ? 0.74f : 0.44f);
@@ -772,6 +1270,30 @@ final class UpdateDialog extends LinearLayout {
     // every other probe hook in this tree; the app never calls them.
 
     void probeFilter(String key) { filter = key; render(); }
+
+    /** Draw a state off-screen; the app never calls this. */
+    void probeState(UpdateManager.State st) {
+        flowState = st == null ? new UpdateManager.State() : st;
+        renderFooter();
+    }
+
+    UpdateManager.State probeStateNow() { return flowState; }
+    String probeFooterText() {
+        final StringBuilder b = new StringBuilder();
+        collect(foot, b);
+        return b.toString();
+    }
+
+    private void collect(View v, StringBuilder b) {
+        if (v instanceof TextView) {
+            final CharSequence t = ((TextView) v).getText();
+            if (t != null) b.append(t).append('|');
+        }
+        if (v instanceof ViewGroup) {
+            final ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); ++i) collect(g.getChildAt(i), b);
+        }
+    }
     void probeTelemetry() { telemetry(); }
     void probeScrollTo(int y) { scroll.scrollToPos(y); telemetry(); }
 

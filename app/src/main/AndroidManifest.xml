@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     package="app.spektralab"
-    android:versionCode="1071"
-    android:versionName="1.7.8ep">
+    android:versionCode="1092"
+    android:versionName="1.7.8fk">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" tools:ignore="GradleOverrides"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32"/>
@@ -28,6 +28,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- **Installing our own update.** The installer is a different process and
+         needs a one-shot read grant on a file in our cache; the permission says
+         we may ask the user to allow installing from this source. Neither is a
+         runtime permission. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!-- **What the pickers are.** targetSdk is 36, so package visibility is in
          force: without these declarations `resolveActivity("…GET_CONTENT")`
          answers null even when the system picker exists, and every storage
@@ -80,5 +85,15 @@
         <service android:name=".ExportService"
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
+        <!-- The delta/update APK lives in cacheDir/update and is handed to the
+             package installer as content://, not as a file path: targetSdk 36
+             refuses file:// to another app. -->
+        <provider android:name=".ApkFileProvider"
+            android:authorities="app.spektralab.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"/>
+        </provider>
     </application>
 </manifest>

@@ -35,7 +35,16 @@ final class RecipeNet {
 
     static final String BASE = "https://recipes.workshop.skin";
     private static final String PREF_KEY = "remote.v1";
-    private static final int TIMEOUT = 9000;
+    private static final int TIMEOUT = 20000;
+    /**
+     * A strip is 150-250 KB and this is a phone on 4G.
+     *
+     * <p>Measured on a real handset (Adreno 825, China Mobile): the response
+     * headers alone took 10.1 s and the 243 KB body another 8.8 s -- 18.9 s in
+     * all. The 9 s budget the JSON calls use cut that off every time, so the
+     * cards fell back to a borrowed frame and the sheet to its approximation.
+     */
+    private static final int IMG_TIMEOUT = 30000;
 
     interface Back<T> {
         void ok(T value);
@@ -51,6 +60,26 @@ final class RecipeNet {
         }
         return pool;
     }
+
+    /** Pictures get their own threads: a 30 s strip must not block the list. */
+    private static ExecutorService imgPool;
+
+    private static ExecutorService imgPool() {
+        if (imgPool == null || imgPool.isShutdown()) {
+            imgPool = Executors.newFixedThreadPool(2);
+        }
+        return imgPool;
+    }
+
+    /**
+     * One request per strip, however many views ask for it.
+     *
+     * <p>The card cover, the sheet and every rebuild all ask for the same id;
+     * three 250 KB downloads on a slow link would starve each other and all
+     * three would time out. The waiters are answered together.
+     */
+    private static final java.util.HashMap<String, java.util.ArrayList<Back<android.graphics.Bitmap[]>>> waiting =
+            new java.util.HashMap<>();
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("recipes", Context.MODE_PRIVATE);
@@ -283,23 +312,54 @@ final class RecipeNet {
             final android.graphics.Bitmap[] hit = pairs.get(id);
             if (hit != null) { main.post(() -> back.ok(hit)); return; }
         }
-        pool().execute(() -> {
-            try {
-                final byte[] bytes = getBytes(imgUrl(id));
-                final android.graphics.Bitmap strip =
-                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                if (strip == null) throw new java.io.IOException("not an image");
-                final int half = strip.getWidth() / 2;
-                if (half < 8) throw new java.io.IOException("strip is not two frames");
-                final android.graphics.Bitmap[] pair = {
-                        android.graphics.Bitmap.createBitmap(strip, 0, 0, half, strip.getHeight()),
-                        android.graphics.Bitmap.createBitmap(strip, half, 0, half, strip.getHeight()),
-                };
-                synchronized (pairs) { pairs.put(id, pair); }
-                main.post(() -> back.ok(pair));
-            } catch (Throwable t) {
-                DebugSink.text("recipe-net", "image " + id + ": " + t);
-                main.post(() -> back.fail(String.valueOf(t)));
+        synchronized (waiting) {
+            final java.util.ArrayList<Back<android.graphics.Bitmap[]>> list = waiting.get(id);
+            if (list != null) { list.add(back); return; }
+            final java.util.ArrayList<Back<android.graphics.Bitmap[]>> fresh = new java.util.ArrayList<>();
+            fresh.add(back);
+            waiting.put(id, fresh);
+        }
+        imgPool().execute(() -> fetchStrip(id, 0));
+    }
+
+    /** Two attempts: a cold header on this link can eat most of one budget. */
+    private static void fetchStrip(final String id, final int attempt) {
+        Throwable last = null;
+        try {
+            final byte[] bytes = getBytes(imgUrl(id));
+            final android.graphics.Bitmap strip =
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (strip == null) throw new java.io.IOException("not an image");
+            final int half = strip.getWidth() / 2;
+            if (half < 8) throw new java.io.IOException("strip is not two frames");
+            final android.graphics.Bitmap[] pair = {
+                    android.graphics.Bitmap.createBitmap(strip, 0, 0, half, strip.getHeight()),
+                    android.graphics.Bitmap.createBitmap(strip, half, 0, half, strip.getHeight()),
+            };
+            synchronized (pairs) { pairs.put(id, pair); }
+            finishStrip(id, pair, null);
+            return;
+        } catch (Throwable t) {
+            last = t;
+        }
+        DebugSink.text("recipe-net", "image " + id + " try" + attempt + ": " + last);
+        if (attempt < 1) {
+            try { Thread.sleep(600); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            fetchStrip(id, attempt + 1);
+            return;
+        }
+        finishStrip(id, null, String.valueOf(last));
+    }
+
+    private static void finishStrip(final String id, final android.graphics.Bitmap[] pair,
+                                    final String why) {
+        final java.util.ArrayList<Back<android.graphics.Bitmap[]>> list;
+        synchronized (waiting) { list = waiting.remove(id); }
+        if (list == null) return;
+        main.post(() -> {
+            for (Back<android.graphics.Bitmap[]> b : list) {
+                if (pair != null) b.ok(pair); else b.fail(why);
             }
         });
     }
@@ -319,8 +379,8 @@ final class RecipeNet {
 
     private static byte[] getBytes(String url) throws Exception {
         final HttpURLConnection cn = (HttpURLConnection) new URL(url).openConnection();
-        cn.setConnectTimeout(TIMEOUT);
-        cn.setReadTimeout(TIMEOUT);
+        cn.setConnectTimeout(IMG_TIMEOUT);
+        cn.setReadTimeout(IMG_TIMEOUT);
         try {
             final int code = cn.getResponseCode();
             if (code != 200) throw new java.io.IOException("HTTP " + code);
@@ -342,8 +402,8 @@ final class RecipeNet {
 
     private static int postBytes(String url, byte[] body) throws Exception {
         final HttpURLConnection cn = (HttpURLConnection) new URL(url).openConnection();
-        cn.setConnectTimeout(TIMEOUT);
-        cn.setReadTimeout(TIMEOUT);
+        cn.setConnectTimeout(IMG_TIMEOUT);
+        cn.setReadTimeout(IMG_TIMEOUT);
         cn.setRequestMethod("POST");
         cn.setDoOutput(true);
         cn.setFixedLengthStreamingMode(body.length);

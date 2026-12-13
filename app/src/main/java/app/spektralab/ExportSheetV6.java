@@ -73,6 +73,15 @@ final class ExportSheetV6 extends FrameLayout {
 
     interface Host {
         boolean isFotu();
+        /**
+         * The frame the canvas is showing -- the one a single export writes.
+         *
+         * <p>**A single export is that frame, not the first row of the roll.**
+         * The row/thumbnail used to name `tiles.get(0)`, so the panel described
+         * the first photo in the strip while the file was the picture on the
+         * canvas (SL-261212-0379: 蛋糕 on the canvas, 花 in the row).
+         */
+        String currentKey();
         boolean formatAvailable(String id);
         String formatWhy(String id);
         boolean sizeAvailable(String format, String size);
@@ -1400,8 +1409,12 @@ final class ExportSheetV6 extends FrameLayout {
         host.savePrefs(format, tier);
         final ArrayList<String> keys = new ArrayList<>();
         if (batch) keys.addAll(picks);
-        else if (!tiles.isEmpty()) keys.add(tiles.get(0).key);
-        if (keys.isEmpty()) return;
+        else {
+            final String cur = host.currentKey();
+            if (cur != null) keys.add(cur);
+            else if (!tiles.isEmpty()) keys.add(tiles.get(0).key);
+        }
+        if (keys.isEmpty() || keys.get(0) == null) return;
 
         progBatch = batch;
         progRunning = true;
