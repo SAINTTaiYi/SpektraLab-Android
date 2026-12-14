@@ -117,6 +117,22 @@ python3 "$ROOT/app/build/check-libs.py" "$TMP"
 python3 "$ROOT/app/build/check-apk-assets.py" "$TMP"
 apksigner verify --verbose --min-sdk-version 24 "$TMP" > /dev/null
 zipalign -c -P 16 4 "$TMP"
+# **Every signed build is a potential delta base.** The app's updater needs
+# the exact bytes of the build a tester is running; Download copies get
+# overwritten and old ones are cleaned, so keep the last 40 here. 29.9 MB each
+# is 1.2 GB at the cap, and one missing base turns a 1 MB update into 29.9 MB
+# (1.7.8fu was lost that way on 2026-12-14).
+VN=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$ROOT/app/src/main/AndroidManifest.xml" | head -1)
+BASES="$HOME/spk-debug/delta-bases"
+mkdir -p "$BASES"
+if [ -n "$VN" ]; then
+  cp "$TMP" "$BASES/$VN.apk"
+  ls -1t "$BASES"/*.apk 2>/dev/null | tail -n +41 | while read -r old; do
+    [ "$old" = "$BASES/$VN.apk" ] || rm -f "$old"
+  done
+  echo "delta base: $BASES/$VN.apk (keeping 40)"
+fi
+
 if [ "${SPK_COPY_TO_DOWNLOAD:-1}" = "1" ]; then
   cp "$TMP" /sdcard/Download/SpektraLab-dev.apk
   echo "Development APK copied to /sdcard/Download/SpektraLab-dev.apk"

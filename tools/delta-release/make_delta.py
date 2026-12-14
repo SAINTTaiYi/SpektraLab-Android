@@ -47,7 +47,18 @@ def find_hdiffz(explicit):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--new', required=True)
-    ap.add_argument('--old', action='append', required=True)
+    ap.add_argument('--old', action='append', default=[],
+                    help='signed APK to patch from; repeat for several bases')
+    ap.add_argument('--bases-dir', default='',
+                    help='also use every *.apk here (newest version first)')
+    ap.add_argument('--max-patches', type=int, default=30,
+                    help='the Worker stores at most this many sources')
+    ap.add_argument('--max-patch-mb', type=float, default=18.0,
+                    help='skip a base whose patch is bigger than this')
+    ap.add_argument('--max-total-patch-mb', type=float, default=80.0,
+                    help='stop adding bases once the patches reach this size')
+    ap.add_argument('--max-patch-fraction', type=float, default=0.90,
+                    help='skip a patch bigger than this fraction of the full APK')
     ap.add_argument('--version-code', type=int, required=True)
     ap.add_argument('--version-name', required=True)
     ap.add_argument('--asset-base', required=True,
@@ -84,19 +95,40 @@ def main():
         changelog = json.loads(Path(a.changelog).read_text())
     patches = []
     print('new %s  %d B  %s' % (new.name, full_size, full_sha))
-    for old_path in a.old:
-        old = Path(old_path).expanduser()
-        if not old.is_file():
-            raise SystemExit('missing old APK: ' + str(old))
+    olds = [Path(p).expanduser() for p in a.old]
+    if a.bases_dir:
+        olds += sorted(Path(a.bases_dir).expanduser().glob('*.apk'))
+    # **Every archived build is a possible starting point.** Newest first,
+    # because the Worker keeps only a bounded number of sources and a tester is
+    # far more likely to be one build behind than twenty.
+    pairs, seen = [], set()
+    for old in olds:
+        key = str(old.resolve())
+        if key in seen or not old.is_file():
+            continue
+        seen.add(key)
         from_code, from_name = version_of(old)
-        if from_code >= a.version_code:
-            raise SystemExit('%s is newer than the target' % old)
+        if from_code < a.version_code:
+            pairs.append((from_code, from_name, old))
+    pairs.sort(key=lambda x: x[0], reverse=True)
+    pairs = pairs[:max(0, a.max_patches)]
+    total_patch = 0
+    for from_code, from_name, old in pairs:
         patch = out / ('patch_%d_to_%d.hdiff' % (from_code, a.version_code))
         tmp = (Path(a.cachedir).expanduser() if a.cachedir else out) / (patch.name + '.tmp')
         cmd = [hdiffz, '-c-zlib-9', '-p-8', str(old), str(new), str(tmp)]
         print('running', ' '.join(cmd))
         subprocess.check_call(cmd)
         os.replace(tmp, patch)
+        psize = patch.stat().st_size
+        if (psize > a.max_patch_mb * 1048576.0 or
+                psize > a.max_patch_fraction * full_size or
+                total_patch + psize > a.max_total_patch_mb * 1048576.0):
+            print('  skip %s (%d): %d B is too large for the asset budget' %
+                  (from_name, from_code, psize))
+            patch.unlink()
+            continue
+        total_patch += psize
         entry = {
             'fromVersionCode': from_code,
             'url': a.asset_base.rstrip('/') + '/' + patch.name,

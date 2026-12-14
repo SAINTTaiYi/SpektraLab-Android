@@ -184,7 +184,7 @@ export default {
                 JSON.stringify(changelog), String(full.url), Number(full.size),
                 String(full.sha256), String(p.manualUrl || ""), Date.now()).run();
 
-        const patches = Array.isArray(p.patches) ? p.patches.slice(0, 8) : [];
+        const patches = Array.isArray(p.patches) ? p.patches.slice(0, 40) : [];
         await env.DB.prepare("DELETE FROM patches WHERE to_code = ?").bind(code).run();
         for (const x of patches) {
           const from = Number(x.fromVersionCode | 0);
@@ -195,7 +195,9 @@ export default {
             "url=excluded.url, size=excluded.size, sha256=excluded.sha256, ts=excluded.ts")
             .bind(from, code, String(x.url), Number(x.size), String(x.sha256), Date.now()).run();
         }
-        // Keep the manifest small: the newest five patch sources survive.
+        // Keep the manifest small: the newest five *releases* survive; every source
+        // of the newest release is kept (up to 40), which is what a tester on an
+        // unreleased build needs.
         await env.DB.prepare(
           "DELETE FROM patches WHERE to_code < (SELECT version_code FROM releases " +
           "ORDER BY version_code DESC LIMIT 1 OFFSET 4)").run();
