@@ -51,7 +51,7 @@ def main():
                     help='signed APK to patch from; repeat for several bases')
     ap.add_argument('--bases-dir', default='',
                     help='also use every *.apk here (newest version first)')
-    ap.add_argument('--max-patches', type=int, default=30,
+    ap.add_argument('--max-patches', type=int, default=40,
                     help='the Worker stores at most this many sources')
     ap.add_argument('--max-patch-mb', type=float, default=18.0,
                     help='skip a base whose patch is bigger than this')
