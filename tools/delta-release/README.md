@@ -37,3 +37,12 @@ data, and every full download grows by 14.5 MB. With them deflated, an
 unchanged `.so` is a byte-identical deflate stream, so a Java-only release is
 already a 2.5 MB patch. Flip `SPK_STORE_SO=1` only if you are willing to ship
 two stored baselines first.
+
+## Keep every base APK
+
+A patch can only be built from the **exact signed APK** a client has. Keep the
+last six releases under `~/spk-debug/delta-bases/<versionName>.apk` and pass
+each as `--old`; delete the Download copies, never the bases. On 2026-12-14
+`1.7.8fu` was removed during cleanup, so 1102 → 1103 had to fall back to the
+full package even though only `classes.dex` had moved.
+
