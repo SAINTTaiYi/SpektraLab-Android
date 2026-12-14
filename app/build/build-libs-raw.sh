@@ -42,6 +42,17 @@ fi
 # lookup is unchanged. Idempotent: safe on every build.
 python3 app/build/libraw-new-cameras.py "$SRC/src/tables/colordata.cpp"
 
+# **DNG 1.7 JPEG XL (compression 52546).** Upstream hands that compression to
+# Adobe's DNG SDK, which this GPL build cannot link, so the loader is written
+# against jxldec instead: one plain-C file, no dependencies, bit-exact on the
+# Modular streams every camera writes here. The sources ship in the app tree
+# (`app/src/main/cpp/jxldec`), the loader patch is idempotent, and the file is
+# copied into LibRaw's own decoder directory because that is where the
+# `#include "jxl.h"` in `fp_dng.cpp` resolves.
+cp -f app/src/main/cpp/jxldec/jxl.c "$SRC/src/decoders/jxl.c"
+cp -f app/src/main/cpp/jxldec/jxl.h "$SRC/src/decoders/jxl.h"
+python3 app/build/libraw-jxl-dng.py "$SRC"
+
 # *_ph.cpp are placeholder translation units; they duplicate symbols that the
 # real files define.
 build_one() {   # $1 = extra flags, $2 = output, $3 = object dir
@@ -49,6 +60,8 @@ build_one() {   # $1 = extra flags, $2 = output, $3 = object dir
   rm -rf "$obj"; mkdir -p "$obj"
   ( cd "$SRC" && find src -name '*.cpp' | grep -v '_ph\.cpp$' | sort | \
       xargs -P 8 -I{} sh -c 'o="'"$obj"'/$(echo "$1" | tr "/" "_").o"; exec clang++ -std=c++17 -O2 -fPIC -I. -DUSE_ZLIB -DUSE_JPEG -DUSE_JPEG8 -DUSE_LCMS2 '"$extra"' -w -c "$1" -o "$o"' _ {} )
+  # jxldec is C, not C++: `clang` with `-x c`, straight into the same archive.
+  clang -O2 -fPIC -w -x c -c "$SRC/src/decoders/jxl.c" -o "$obj/jxldec.o"
   shift 3          # flags, output, objects — the rest is link flags
   relink_one "$out" "$obj" "$@"
 }
@@ -60,7 +73,7 @@ relink_one() { # $1 absolute output; $2 absolute objects; rest = link flags
 }
 
 if [ "${RAW_RELINK_ONLY:-0}" = "1" ]; then
-  relink_one "$TREE/$OUT/libraw.so" "$TREE/$ROOT/obj-nothreads" -fopenmp -static-openmp
+  relink_one "$TREE/$OUT/libraw.so" "$TREE/$ROOT/obj-nothreads"
   relink_one "$TREE/$OUT/libraw_r.so" "$TREE/$ROOT/obj-threads"
 else
   # **PPG in parallel.** `misc_demosaic.cpp` -- where `ppg_interpolate` lives --

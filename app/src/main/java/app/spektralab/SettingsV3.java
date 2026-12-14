@@ -64,6 +64,13 @@ final class SettingsV3 extends FrameLayout {
         void openPresets();
         /** Clear the three one-time guide marks; the album replays after closing. */
         default void resetGuides() { }
+        /**
+         * Drop the private copies of imported originals.
+         *
+         * @param everything also the ones the strip is still using; those frames
+         *                   need the original file to reopen afterwards
+         */
+        default void clearImportCache(boolean everything) { }
         void setHdrKey(String key);
         void checkUpdate();
         void rescan(Progress cb);
@@ -117,6 +124,11 @@ final class SettingsV3 extends FrameLayout {
 
         String presetValue = "0 组";
         String presetSub = "还没有";
+
+        /** The imported-originals cache: how much it holds and what is unused. */
+        String importCacheValue = "";
+        String importCacheSub = "";
+        String importCacheOrphan = "";
 
         String hdrKey = "off";
         String hdrSub = "关 · 画布走 SDR";
@@ -1185,6 +1197,12 @@ final class SettingsV3 extends FrameLayout {
                 "导入 RAW 时读同目录同名 JPG 的位置，导出 JPEG 写回；DNG 母版不带位置",
                 s.jpgGps, on -> host.setToggle("jpgGps", on)));
         body.addView(row("预设", s.presetSub, s.presetValue, true, true, host::openPresets));
+        // **What the app keeps of everything it imported.** One private copy per
+        // photograph, full size, because a picker grant can die with the process;
+        // deleting a chip now takes its copy with it, and this row is where the
+        // rest can be seen and cleared.
+        body.addView(row("导入缓存", s.importCacheSub, s.importCacheValue, true, true,
+                this::showImportCacheSheet));
         body.addView(row("重置新手提示", "重新看一遍取景器、观片台与上传引导", null, false, true, () -> {
             host.resetGuides();
             host.toast("■ 已重置全部新手提示");
@@ -1932,6 +1950,44 @@ final class SettingsV3 extends FrameLayout {
                     refresh();
                 }));
             }
+        });
+    }
+
+    /**
+     * What the imported-originals cache holds, and the two ways to shrink it.
+     *
+     * <p>Unused copies are what a deleted chip leaves behind; they are the safe
+     * half. The rows a frame still points at are the reason 照片已不可访问 went
+     * away in 1.7.8, so clearing those is offered with its consequence in the
+     * line under it rather than as a default.
+     */
+    private void showImportCacheSheet() {
+        final Snapshot s = host.snap();
+        sheet("导入缓存 · IMPORT CACHE", null, body -> {
+            final TextView note = txt("导入时会把原文件整份复制到应用目录，这样相册收回权限之后这张照片还能打开。"
+                    + "删除照片栏里的照片会连带删掉它那一份；下面的按钮清的是剩下的。", 12.5f, ink2, 0);
+            note.setLineSpacing(P(2), 1.6f);
+            body.addView(note);
+            body.addView(space(D(12)));
+
+            final TextView usage = txt(s.importCacheValue, 20, ink, MONO | SEMI);
+            body.addView(usage);
+            final TextView sub = txt(s.importCacheSub, 12, ink2, 0);
+            body.addView(sub);
+            body.addView(space(D(14)));
+
+            body.addView(pickRow("清理未使用的副本",
+                    "删掉照片之后留下的那些，清掉不影响照片栏", false,
+                    null, () -> {
+                        host.clearImportCache(false);
+                        closeOverlay(true);
+                    }));
+            body.addView(pickRow("清理全部导入副本",
+                    "照片栏里的照片之后要原文件才能重新打开", false,
+                    null, () -> {
+                        host.clearImportCache(true);
+                        closeOverlay(true);
+                    }));
         });
     }
 

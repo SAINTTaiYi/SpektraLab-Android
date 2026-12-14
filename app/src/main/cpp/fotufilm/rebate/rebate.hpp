@@ -98,6 +98,11 @@ struct DateImprintParams {
     std::string corner = "br";
     double inset_x = 3.0;
     double inset_y = 2.4;
+    // The date back's lamp, as the three layers see it: the amber `{1, 1, 0}`
+    // of the physical back is the default, `{1, 1, 1}` a white lamp. Same
+    // meaning as the engine's `DateImprintParams::ink`, and normalised the same
+    // way inside `light_weights`, so the `ev` slider stays the exposure.
+    double ink[3] = {1.0, 1.0, 0.0};
 };
 
 // --- what the engine keeps on `Pipeline` for this -----------------------------

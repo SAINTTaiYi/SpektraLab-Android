@@ -350,6 +350,8 @@ public class MainActivity extends Activity {
     };
     /** What the import put on the stage: the frame before any film. */
     private Bitmap beforeBitmap;
+    /** Why a RAW could not be opened at its own size for 「原图全尺寸」, if it could not. */
+    private volatile String rawOriginalRefused;
     private TextView statusText;
     /** **A way out that is on screen for the whole batch.** `showExportDialog`
      *  already offers 停止, but it is two taps deep and the sheet that holds it
@@ -766,6 +768,8 @@ public class MainActivity extends Activity {
     private String cameraFilter = "", sceneNorm = "power";
     private String edgeMode = "strip", edgeGate = "auto", edgeHoles = "white", edgeCarrier = "none";
     private String datePlacement = "frame", dateCorner = "br", dateStyle = "lcd";
+    /** The date back's lamp: amber | white | red | green (see DATE_INK_IDS). */
+    private String dateInk = "amber";
     private float dateInsetX = 3f, dateInsetY = 2.4f;
     private float edgeFNumber = 0f, dateSize = 1f, dateEv = 5.5f;
     // A drag on the canvas: where the finger started, and where the imprint's
@@ -1308,6 +1312,13 @@ public class MainActivity extends Activity {
     private static final String[] CORNER_IDS = {"br", "bl", "tr", "tl"};
     private static final String[] STYLE_IDS = {"lcd", "dots", "data"};
     private static final String[] STYLE_LABELS = {"LCD 七段", "点阵 dots", "拍摄数据 data"};
+    // The date back's lamp, as the three layers see it. Amber is the physical
+    // back (a tungsten lamp behind an orange filter) and is what every frame
+    // rendered before the colour existed; white is a plain lamp. `max` of each
+    // triplet is 1 so the 日期亮度 slider stays the exposure and the hue alone
+    // moves with the choice.
+    private static final String[] DATE_INK_IDS = {"amber", "white", "red", "green"};
+    private static final String[] DATE_INK_LABELS = {"琥珀", "白", "红", "绿"};
     private static final String[] CORNER_LABELS = {"右下", "左下", "右上", "左上"};
     private static final String[] PF_IDS = {
             "none", "film", "film-positive", "slide-mount",
@@ -2595,6 +2606,8 @@ public class MainActivity extends Activity {
         String cameraFilter = "", sceneNorm = "power";
         String edgeMode = "strip", edgeGate = "auto", edgeHoles = "white", edgeCarrier = "none";
         String datePlacement = "frame", dateCorner = "br", dateStyle = "lcd";
+        /** The date back's lamp, so a saved look keeps the colour it was made in. */
+        String dateInk = "amber";
         /** mm from the gate's edge to the text, frame placement only. */
         float dateInsetX = 3f, dateInsetY = 2.4f;
         float edgeFNumber = 0f, dateSize = 1f, dateEv = 5.5f;
@@ -2883,6 +2896,7 @@ public class MainActivity extends Activity {
             o.put("dplace", l.datePlacement == null ? "frame" : l.datePlacement);
             o.put("dcorn", l.dateCorner == null ? "br" : l.dateCorner);
             o.put("dstyle", l.dateStyle == null ? "lcd" : l.dateStyle);
+            o.put("dink", l.dateInk == null ? "amber" : l.dateInk);
             putNum(o, "dinsx", l.dateInsetX);
             putNum(o, "dinsy", l.dateInsetY);
             o.put("etext", l.edgeTextOn);
@@ -3155,6 +3169,7 @@ public class MainActivity extends Activity {
         l.datePlacement = o.optString("dplace", "frame");
         l.dateCorner = o.optString("dcorn", "br");
         l.dateStyle = o.optString("dstyle", "lcd");
+        l.dateInk = o.optString("dink", "amber");
         l.dateInsetX = (float) o.optDouble("dinsx", 3.0);
         l.dateInsetY = (float) o.optDouble("dinsy", 2.4);
         l.edgeTextOn = o.optBoolean("etext", true);
@@ -3505,6 +3520,11 @@ public class MainActivity extends Activity {
             // every return from another app re-asked "this is 50 MP, shrink it?"
             importBudgetAccepted = true;
             suppressBudgetDialog = true;
+            // **Frames that did not come back do not need their originals.**
+            // Delayed so the frame being restored has touched its own copy and
+            // any in-flight import has finished writing.
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .postDelayed(() -> sweepImportCache("session restored"), 4000L);
             // **Nothing is decoded while the app is on the desk.** The frame is
             // opened when 去冲印 is pressed -- which also means a cold start no
             // longer spends two seconds developing a photograph nobody asked to
@@ -4238,6 +4258,19 @@ public class MainActivity extends Activity {
     private static final long RELEASE_REFINE_MS = 90;
     /** Live scratch bitmaps kept per size: one rendering, one on screen, one spare. */
     private static final int LIVE_BITMAP_SLOTS = 3;
+    /**
+     * Live-pool bitmaps that have left the pool but may still be on the canvas.
+     *
+     * <p>**Nothing the view might be drawing is ever freed on the spot.** A tier
+     * change (a 0.55 drag frame becoming a 1.00 refine) used to run
+     * `flushLiveBitmaps` on the render thread and recycle every busy slot --
+     * including the one `compare` had been handed a moment earlier. The next
+     * `onDraw` threw `Canvas: trying to use a recycled bitmap` and the process
+     * died (SL-261214-8D75 / -2720, Adreno 750). A retired block is parked here
+     * and freed by {@link #sweepLiveOrphans()} once no view points at it, on the
+     * UI thread only.
+     */
+    private final java.util.ArrayList<Bitmap> liveOrphans = new java.util.ArrayList<>();
     /**
      * 手指还在动的时候那一帧的长边。
      *
@@ -15544,9 +15577,16 @@ public class MainActivity extends Activity {
     private final java.util.HashMap<String, android.net.Uri> exportOfSource =
             new java.util.HashMap<>();
 
+    /** Print name -> the two ids its own EXIF carries; empty until a scan finds them. */
+    private final java.util.HashMap<String, String[]> exportStamps = new java.util.HashMap<>();
+    /** Names already looked at once, so a refresh does not re-open the same files. */
+    private final java.util.HashSet<String> exportStampsChecked = new java.util.HashSet<>();
+    private boolean stampScanRunning;
+
     private java.util.List<Library.Item> scanExports() {
         exportOfSource.clear();
         final java.util.List<Library.Item> out = new java.util.ArrayList<>();
+        final java.util.ArrayList<java.io.File> missing = new java.util.ArrayList<>();
         try {
             final java.io.File dir = new java.io.File(
                     android.os.Environment.getExternalStoragePublicDirectory(
@@ -15574,6 +15614,21 @@ public class MainActivity extends Activity {
                     if (!src.isEmpty() && !exportOfSource.containsKey(src)) {
                         exportOfSource.put(src, android.net.Uri.fromFile(f));
                     }
+                } else {
+                    // **No record: ask the print.** An uninstall takes
+                    // `ui/exp_<name>` with it, and every export came back 未标注
+                    // (2026-12-14). `exportApp1` has stamped the film and the
+                    // paper into the file since 1.7.8fs, so the ids are read
+                    // back from there -- off this thread, because sixty files
+                    // are sixty reads.
+                    final String[] stamp = exportStamps.get(f.getName());
+                    if (stamp != null) {
+                        filmId = stamp[0];
+                        printId = stamp[1];
+                        film = prettyStock(filmId);
+                    } else if (!exportStampsChecked.contains(f.getName())) {
+                        missing.add(f);
+                    }
                 }
                 final android.net.Uri u = android.net.Uri.fromFile(f);
                 out.add(new Library.Item(u, f.getName(), film, filmId, printId, "export",
@@ -15583,7 +15638,51 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             DebugSink.text("library", "exports: " + t);
         }
+        if (!missing.isEmpty()) scanExportStamps(missing);
         return out;
+    }
+
+    /**
+     * Read `<code>SPK1|film|print</code> out of each print that has no record.
+     *
+     * <p>On a thread of its own: an `ExifInterface` per file is one file read
+     * per file, and doing sixty of them inside `onResume` is a visible stall.
+     * The album shows 未标注 for that moment and refreshes once when the
+     * answers are in; the ids are also written back as `ui/exp_<name>` in the
+     * same shape `recordExport` uses, so the next scan never opens them again.
+     */
+    private void scanExportStamps(final java.util.List<java.io.File> files) {
+        if (stampScanRunning || files.isEmpty()) return;
+        stampScanRunning = true;
+        final java.util.ArrayList<java.io.File> work = new java.util.ArrayList<>(files);
+        new Thread(() -> {
+            final java.util.HashMap<String, String[]> found = new java.util.HashMap<>();
+            final android.content.SharedPreferences.Editor ed =
+                    getSharedPreferences("ui", MODE_PRIVATE).edit();
+            for (java.io.File f : work) {
+                try {
+                    final android.media.ExifInterface ex =
+                            new android.media.ExifInterface(f.getAbsolutePath());
+                    final String[] ids = app.spektralab.engine.JpegExif.parseRecipe(
+                            ex.getAttribute(android.media.ExifInterface.TAG_IMAGE_DESCRIPTION));
+                    if (ids == null) continue;
+                    found.put(f.getName(), ids);
+                    // film | paper | lens | focal | fnum | shutter | iso | filmId | printId | source
+                    ed.putString("exp_" + f.getName(), prettyStock(ids[0])
+                            + "|||||||" + ids[0] + "|" + ids[1] + "|");
+                } catch (Throwable t) {
+                    DebugSink.text("library", "stamp " + f.getName() + ": " + t);
+                }
+            }
+            if (!found.isEmpty()) ed.apply();
+            uiHandler.post(() -> {
+                stampScanRunning = false;
+                for (java.io.File f : work) exportStampsChecked.add(f.getName());
+                if (found.isEmpty()) return;
+                exportStamps.putAll(found);
+                if (libraryShown) refreshLibrary();
+            });
+        }, "export-stamps").start();
     }
 
     private void refreshLibrary() {
@@ -17736,7 +17835,7 @@ public class MainActivity extends Activity {
         hlp.leftMargin = dp(14);
         hlp.topMargin = dp(62);
         stage.addView(histogram, hlp);
-        histogram.setVisibility(histogramOn ? View.VISIBLE : View.GONE);
+        applyHistogramVisibility();
         // **Mirror of the histogram, on the right.** The pill says the frame has
         // a clip and is the only control the feature needs: tap it (or rest a
         // finger on the picture) and the clip plays, developed.
@@ -18351,6 +18450,7 @@ public class MainActivity extends Activity {
         look.datePlacement = datePlacement;
         look.dateCorner = dateCorner;
         look.dateStyle = dateStyle;
+        look.dateInk = dateInk;
         look.dateInsetX = dateInsetX;
         look.dateInsetY = dateInsetY;
         look.edgeTextOn = edgeTextOn;
@@ -18648,6 +18748,7 @@ public class MainActivity extends Activity {
         datePlacement = look.datePlacement == null ? "frame" : look.datePlacement;
         dateCorner = look.dateCorner == null ? "br" : look.dateCorner;
         dateStyle = look.dateStyle == null ? "lcd" : look.dateStyle;
+        dateInk = look.dateInk == null ? "amber" : look.dateInk;
         dateInsetX = look.dateInsetX;
         dateInsetY = look.dateInsetY;
         edgeTextOn = look.edgeTextOn;
@@ -18894,6 +18995,7 @@ public class MainActivity extends Activity {
         look.datePlacement = "frame";
         look.dateCorner = "br";
         look.dateStyle = "lcd";
+        look.dateInk = "amber";
         look.dateInsetX = 3f;
         look.dateInsetY = 2.4f;
         look.edgeTextOn = true;
@@ -20459,6 +20561,10 @@ public class MainActivity extends Activity {
         saveSessionState();
         try { DebugSink.text("frame-strip", "removed " + index + ", now " + frames.size()); }
         catch (Throwable ignored) { }
+        // **The copy goes with the chip.** It was made so this frame could
+        // reopen without a picker grant; with no frame there is nothing left to
+        // reopen, and a full-size photograph is 20-100 MB.
+        sweepImportCache("frame removed");
     }
 
     /** Re-open a frame from the strip. Same entry point the picker uses, so a
@@ -23931,6 +24037,21 @@ public class MainActivity extends Activity {
     private HistogramView histogram = null;
     /** A display preference, not a look: it is stored beside the theme. */
     private boolean histogramOn = true;
+    /** A rebate page is in front: the plate steps off the picture's corner. */
+    private boolean histogramEdgeHidden;
+
+    /**
+     * **One switch, two reasons to be off.** `histogramOn` is the user's
+     * preference (光学 → 亮度); `histogramEdgeHidden` is the rebate page
+     * borrowing the corner where the strip's marks and the date live.
+     * Every caller -- the toggle, boot, a page opening or closing -- comes
+     * through here, so the two can never disagree about who hid it.
+     */
+    private void applyHistogramVisibility() {
+        if (histogram == null) return;
+        histogram.setVisibility(histogramOn && !histogramEdgeHidden
+                ? View.VISIBLE : View.GONE);
+    }
     /** Live frames between histogram refreshes (see `drawLivePreview`). */
     private int liveHistCounter;
     /** Which 光学 sub-page is showing; 重置 acts on this one only. */
@@ -30552,7 +30673,15 @@ public class MainActivity extends Activity {
         edgeFotuNote = label("fotufilm：135 / 120 的十个片门走的是同一个片边 —— 雾、漏光、齿孔、厂标、DX、日期都生效，和画面一起过颗粒与相纸；Super 35 / 16mm / Super 8 / 4×5 / Instax 那七个是印刷画框，另一套。", 7.5f, UI_MUTED, tfHan);
         edgeFotuNote.setPadding(dp(2), 0, dp(2), dp(6));
         edgeFotuNote.setVisibility(View.GONE);
-        edgePage.addView(edgeFotuNote, new LinearLayout.LayoutParams(-1, -2));
+        // **One scroll, not two.** The page used to be 「header + 52 dp switch
+        // + 46 dp gate row + a 240 dp box that scrolls」, and `enterPanel`
+        // capped the *page* at 400 dp on top of that: the box asked for more
+        // than the page had left, so its lower rows sat under the tab bar --
+        // and the canvas gave 400 dp to a page whose rows fit in 260. The
+        // body is the box now (220 dp), the note moved to its foot where
+        // reference text belongs, and the page arrives ~260 dp tall.
+        LinearLayout edgeBody = new LinearLayout(this);
+        edgeBody.setOrientation(LinearLayout.VERTICAL);
         overscanMark = new Square(this, UI_BLUE, uiToggleOff());
         overscanRow = toggleRow("开启片边", overscanMark, () -> overscanOn, on -> {
             if (on && edgeIds.isEmpty()) {
@@ -30592,7 +30721,7 @@ public class MainActivity extends Activity {
                     + " film=" + filmStock + " gauge=" + overscanFormat);
             onEdgeChanged();
         });
-        edgePage.addView(overscanRow, new LinearLayout.LayoutParams(-1, dp(52)));
+        edgeBody.addView(overscanRow, new LinearLayout.LayoutParams(-1, dp(52)));
         // **The field, not a local that shadows it.** `refreshEdgeGroups` dims
         // `edgeInner`, and a local here left the field null -- so every switch
         // it was meant to grey stayed lit and enabled, which is the opposite of
@@ -30628,7 +30757,7 @@ public class MainActivity extends Activity {
             turnBy(1);
             showInAppToast("已转 90° · 片边方向跟着画面");
         });
-        edgePage.addView(gateRow, new LinearLayout.LayoutParams(-1, dp(46)));
+        edgeBody.addView(gateRow, new LinearLayout.LayoutParams(-1, dp(46)));
 
         // **半格对：一条片上两格。** 引擎的 `overscan_pair` 只认 `135_half`
         // 的片门，而且要求画面正好是 37:24（两格 18 mm 夹着 19 mm 走片），
@@ -30651,7 +30780,7 @@ public class MainActivity extends Activity {
             applyGate(overscanFormat);
             refreshPairRows();
         });
-        edgePage.addView(pairRow, new LinearLayout.LayoutParams(-1, dp(52)));
+        edgeBody.addView(pairRow, new LinearLayout.LayoutParams(-1, dp(52)));
 
         edgeTextMark = new Square(this, UI_BLUE, uiToggleOff());
         edgeInner.addView(toggleRow("片边文字（厂标 / 张数）", edgeTextMark, () -> edgeTextOn, on -> {
@@ -30760,7 +30889,12 @@ public class MainActivity extends Activity {
         // **240, not 340.** 片门格式 and 片边方向 moved out of the scroll and
         // into the page, so the block keeps its old total height instead of
         // pushing the tab bar off the bottom of a 640 dp screen.
-        edgePage.addView(cappedScroll(edgeInner, 240), new LinearLayout.LayoutParams(-1, -2));
+        // **The note is read once and lives at the foot.** It explains which
+        // gates draw a strip and which are print frames; that is reference,
+        // not the first thing to read every time the page opens.
+        edgeBody.addView(edgeInner, new LinearLayout.LayoutParams(-1, -2));
+        edgeBody.addView(edgeFotuNote, new LinearLayout.LayoutParams(-1, -2));
+        edgePage.addView(cappedScroll(edgeBody, 220), new LinearLayout.LayoutParams(-1, -2));
         edgeRoot.addView(edgePage, new LinearLayout.LayoutParams(-1, -2));
 
         datePage = new LinearLayout(this);
@@ -30836,6 +30970,23 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams dateGrid2Lp = new LinearLayout.LayoutParams(-1, dp(46));
         dateGrid2Lp.topMargin = dp(6);
         dateInner.addView(dateGrid2, dateGrid2Lp);
+
+        // A third row rather than a fourth column: `dateGrid2` already holds
+        // three controls, and a quarter-width cell truncates "LCD 七段".
+        LinearLayout dateGrid3 = new LinearLayout(this);
+        dateGrid3.setOrientation(LinearLayout.HORIZONTAL);
+        choiceCell(dateGrid3, "日期颜色", labelOf(DATE_INK_LABELS, DATE_INK_IDS, dateInk), tv ->
+                showChoiceMapping("日期背的灯光颜色", DATE_INK_LABELS, DATE_INK_IDS, dateInk, id -> {
+                    dateInk = id;
+                    tv.setText(labelOf(DATE_INK_LABELS, DATE_INK_IDS, id));
+                    redraw.accept(null);
+                }));
+        // Two spacers keep the cell the width of the row above.
+        dateGrid3.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        dateGrid3.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        LinearLayout.LayoutParams dateGrid3Lp = new LinearLayout.LayoutParams(-1, dp(46));
+        dateGrid3Lp.topMargin = dp(6);
+        dateInner.addView(dateGrid3, dateGrid3Lp);
 
         TextView dateTip = label(
                 "日期位置：画面内时可选中角位，也可以直接在画布上拖；片边模式的位置由片边条决定，用上面两个内边距微调",
@@ -31022,6 +31173,15 @@ public class MainActivity extends Activity {
     private void openEdgePage(int which) {
         final int was = edgePageIndex;
         edgePageIndex = which;
+        // **片边设置 takes the picture's corner and the whole sheet.** The
+        // histogram plate sits exactly over the strip's marks and the date,
+        // and at rest the picture is allowed to run under the panel -- which
+        // is the outer millimetres a rebate page exists to show. The plate
+        // steps aside and `CompareView` fits the canvas whole while a rebate
+        // page is in front.
+        histogramEdgeHidden = which >= 0;
+        applyHistogramVisibility();
+        if (compare != null) compare.setReviewInset(which >= 0);
         if (edgeRoot != null) {
             final int shown = which + 1;
             // **The page being left, read before it goes.** `hideAtOnce` takes it
@@ -33804,6 +33964,7 @@ public class MainActivity extends Activity {
         datePlacement = "frame";
         dateCorner = "br";
         dateStyle = "lcd";
+        dateInk = "amber";
         dataText = "";
         dateTextB = "";
         dateText = null;
@@ -35091,6 +35252,21 @@ public class MainActivity extends Activity {
      * <p>被拒绝（`fit.valid == false`，例如回拉超过 `max_lift`）时什么都不发，
      * 沿用滑块的经验曲线 —— 一个被拒绝的解绝不能被提交。
      */
+    /**
+     * **The engine's one strict ordering, enforced on the wire.**
+     *
+     * <p>`spk_set_params` refuses a whole delta when the latitude is active and
+     * both rooms are positive but `shadow_knee >= highlight_knee`. The solve
+     * clamps itself, but a *manual* highlight knee can be dragged at or below
+     * the fitted shadow knee afterwards -- SL-261214-6B2F: 6144×6144, 1.7.8fl,
+     * 「渲染失败 · 未归类的错误」on a 6144 square. Two hundredths is under any
+     * visible step and is the gap the fit path already uses.
+     */
+    static float clampShadowKnee(boolean active, float hk, float hr, float sk, float sr) {
+        if (active && hr > 0f && sr > 0f && sk >= hk) return hk - 0.02f;
+        return sk;
+    }
+
     private boolean refreshSceneLatitudeFit(SpektraLabEngine.Session s) {
         if (s == null || !sceneLatitudeActive()) {
             slFitValid = false;
@@ -36975,6 +37151,7 @@ public class MainActivity extends Activity {
         dest.datePlacement = frame.datePlacement;
         dest.dateCorner = frame.dateCorner;
         dest.dateStyle = frame.dateStyle;
+        dest.dateInk = frame.dateInk;
         dest.dateInsetX = frame.dateInsetX;
         dest.dateInsetY = frame.dateInsetY;
         dest.dateSize = frame.dateSize;
@@ -37151,6 +37328,15 @@ public class MainActivity extends Activity {
         private static final float COMPOSE_INSET_Y_DP = 26f;
         private float cropInset = 0f;
         private android.animation.ValueAnimator insetAnim;
+        /**
+         * **Whole-sheet review (边框 pages).** 0 at rest; 1 pulls the
+         * canvas inside the band between the top bar and the panel, a little
+         * smaller than fit, so the strip, its lettering and the date are all
+         * on screen instead of running under the panel.
+         */
+        private float reviewInset = 0f;
+        private android.animation.ValueAnimator reviewAnim;
+        private static final float REVIEW_INSET_DP = 12f;
         /** The box the picture is fitted into, recomputed every frame. */
         private float fitL, fitR, fitT, fitB, fitW, fitH;
 
@@ -37562,7 +37748,63 @@ public class MainActivity extends Activity {
             mixAlpha = 0;
             invalidate();
         }
-        boolean hasMix() { return mixBase != null && mixOver != null; }
+        boolean hasMix() { return usable(mixBase) && usable(mixOver); }
+
+        /**
+         * A bitmap that can actually be drawn: present, alive, non-empty.
+         *
+         * <p>`Bitmap.getWidth()` no longer throws on a recycled bitmap, so
+         * `getWidth() == 0` -- the only test `drawFit` used to make -- passed on
+         * a dead one and the next `drawBitmap` threw
+         * `Canvas: trying to use a recycled bitmap`, which is a process kill.
+         * A frame that is gone is a frame not drawn.
+         */
+        private static boolean usable(Bitmap b) {
+            return b != null && !b.isRecycled() && b.getWidth() > 0 && b.getHeight() > 0;
+        }
+
+        /**
+         * Whether the canvas still points at this bitmap.
+         *
+         * <p>Asked by `MainActivity.canvasHolds` before a retired live frame is
+         * freed: the pool may let go of a block the screen is drawing, and that
+         * is the whole of SL-261214-8D75.
+         */
+        boolean holds(Bitmap b) {
+            return b != null && (b == after || b == sdrAfter || b == before
+                    || b == mixBase || b == mixOver || b == fadeFrom);
+        }
+
+        private long deadDrawAt;
+        /** The last skip, kept even if neither sink accepts it. */
+        private String lastDeadDraw;
+
+        /** A skipped frame is never silent: one line a second, on disk. */
+        private void noteDeadDraw(Bitmap b) {
+            final long now = android.os.SystemClock.uptimeMillis();
+            if (now - deadDrawAt < 1000L) return;
+            deadDrawAt = now;
+            final String why = (b == null ? "null" : "recycled")
+                    + " after=" + shape(after) + " before=" + shape(before)
+                    + " mix=" + shape(mixBase) + "/" + shape(mixOver)
+                    + " fade=" + shape(fadeFrom);
+            lastDeadDraw = why;
+            try {
+                DebugSink.text("canvas-dead", why);
+            } catch (RuntimeException sunk) {
+                lastDeadDraw = why + " / sink " + sunk;
+            }
+            try {
+                CrashTrail.markNow(getContext(), "canvas: " + why);
+            } catch (RuntimeException sunk) {
+                lastDeadDraw = why + " / trail " + sunk;
+            }
+        }
+
+        private static String shape(Bitmap b) {
+            if (b == null) return "-";
+            return b.isRecycled() ? "dead" : b.getWidth() + "x" + b.getHeight();
+        }
 
         void setStandIn(boolean on) {
             if (standIn == on) return;
@@ -37670,8 +37912,9 @@ public class MainActivity extends Activity {
             // While the strength dial is off 100, the picture on screen is the
             // developed frame with 「原图」 alpha-composited over it; the frame
             // underneath is still the developed one for every other purpose.
-            final Bitmap base = hasMix() ? mixBase : (after != null ? after : before);
-            if (base == null) return;
+            final Bitmap base = usable(mixBase) ? mixBase
+                    : (usable(after) ? after : (usable(before) ? before : null));
+            if (base == null) { noteDeadDraw(null); return; }
             drawFit(canvas, base);
             // **The finished print carries the bug; the source and a held
             // comparison do not.** In a split the stamp is drawn on the print
@@ -37690,11 +37933,11 @@ public class MainActivity extends Activity {
             }
             drawGrid(canvas);
             drawNeutralTarget(canvas);
-            if (before == null) {
+            if (!usable(before)) {
                 if (rotateMode) drawCropFrame(canvas);
                 return;
             }
-            if (after == null || standIn) {
+            if (!usable(after) || standIn) {
                 // 原图: the untouched decode. Say which side of the darkroom
                 // this is -- the shelf card behind the panel already reads
                 // 原图, and a frame that has never been developed looks like a
@@ -37898,7 +38141,8 @@ public class MainActivity extends Activity {
 
         private void drawFit(android.graphics.Canvas canvas, Bitmap bmp) {
             final float vw = getWidth(), vh = getHeight();
-            if (vw <= 0 || vh <= 0 || bmp.getWidth() == 0) return;
+            if (vw <= 0 || vh <= 0) return;
+            if (!usable(bmp)) { noteDeadDraw(bmp); return; }
             // **Fit, never cover, at rest.** 「不要裁切」: the picture fills the
             // canvas by its *width* and is allowed to run past the panel's top
             // edge; a cover scale would crop the frame, and a crop that changes
@@ -37907,7 +38151,8 @@ public class MainActivity extends Activity {
             // screen at all.
             computeFit(vw, vh);
             final float fill = Math.min(fitW / bmp.getWidth(), fitH / bmp.getHeight());
-            final float scale = fill * zoom * (rotateMode ? ROTATE_SHRINK : 1f);
+            final float scale = fill * zoom * (rotateMode ? ROTATE_SHRINK : 1f)
+                    * (1f - 0.04f * reviewInset);
             final float w = bmp.getWidth() * scale, h = bmp.getHeight() * scale;
             final float left = (fitL + fitR) / 2f - w / 2f + panX;
             final float top = pictureTop(h) + panY;
@@ -37925,7 +38170,7 @@ public class MainActivity extends Activity {
                 // 胶片强度: the same rectangle, one alpha-composited pass. Only
                 // when this frame *is* the base -- a held 原图 or a live frame
                 // must never receive it.
-                if (mixOver != null && mixBase == bmp) {
+                if (usable(mixOver) && mixBase == bmp) {
                     final int was = paint.getAlpha();
                     paint.setAlpha(mixAlpha);
                     canvas.drawBitmap(mixOver, null, dst, paint);
@@ -37974,7 +38219,7 @@ public class MainActivity extends Activity {
          */
         private void drawCoverInto(android.graphics.Canvas canvas, Bitmap bmp,
                                    android.graphics.RectF frame) {
-            if (bmp == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) return;
+            if (!usable(bmp)) return;
             if (frame == null || frame.width() <= 1f || frame.height() <= 1f) return;
             // **A *window*, not a different picture.** Up to a quarter either
             // way is a crop, a gate or a 4:5 frame, and cover is the same
@@ -38065,19 +38310,28 @@ public class MainActivity extends Activity {
          * is inside the reachable part of the glass.
          */
         private void computeFit(float vw, float vh) {
-            final float ix = cropInset * density * COMPOSE_INSET_X_DP;
-            final float iy = cropInset * density * COMPOSE_INSET_Y_DP;
-            // While composing the band starts under the top bar: its safe
-            // margin is measured from the first visible row, not from y = 0.
-            final float a = anchorTop
-                    + cropInset * Math.max(0, safeTopPx - anchorTop);
+            // **Two focuses, one geometry.** 构图 pulls the picture in so the
+            // crop frame's four corners are reachable; a rebate page pulls it
+            // in so the *whole sheet* -- the strip, its lettering and the date
+            // -- is on screen. They are never both in front, but a fast tab
+            // switch can leave both animating, so the stronger one wins that
+            // frame.
+            final boolean review = reviewInset > cropInset;
+            final float focus = review ? reviewInset : cropInset;
+            final float ix = focus * density
+                    * (review ? REVIEW_INSET_DP : COMPOSE_INSET_X_DP);
+            final float iy = focus * density
+                    * (review ? REVIEW_INSET_DP : COMPOSE_INSET_Y_DP);
+            // The band starts under the top bar: its safe margin is measured
+            // from the first visible row, not from y = 0.
+            final float a = anchorTop + focus * Math.max(0, safeTopPx - anchorTop);
             final float b = anchorBottom > a ? Math.min(anchorBottom, vh) : vh;
             fitL = ix;
             fitR = Math.max(fitL + 1f, vw - ix);
             fitT = a + iy;
             fitB = Math.max(fitT + 1f, b - iy);
             fitW = fitR - fitL;
-            fitH = Math.max(1f, vh + cropInset * ((b - a) - vh) - 2f * iy);
+            fitH = Math.max(1f, vh + focus * ((b - a) - vh) - 2f * iy);
         }
 
         /** In / out of the composition's safe margin, 280 ms, no overshoot. */
@@ -38114,6 +38368,45 @@ public class MainActivity extends Activity {
             a.start();
         }
 
+        /** In / out of the whole-sheet review, 260 ms, no overshoot. */
+        void setReviewInset(boolean on) {
+            final float to = on ? 1f : 0f;
+            // **A pinch from another page is not a view of the strip.** Coming
+            // in, the frame is put back to fit -- otherwise a 2x zoom taken to
+            // read a corner hides three sides of the rebate the page opened to
+            // show.
+            if (on) { zoom = 1f; panX = 0f; panY = 0f; }
+            final android.animation.ValueAnimator running = reviewAnim;
+            reviewAnim = null;
+            if (running != null) running.cancel();
+            if (Math.abs(reviewInset - to) < 0.001f) {
+                reviewInset = to;
+                clampPan();
+                invalidate();
+                return;
+            }
+            final float from = reviewInset;
+            final android.animation.ValueAnimator a =
+                    android.animation.ValueAnimator.ofFloat(from, to);
+            a.setDuration(260L);
+            a.setInterpolator(xfEase());
+            a.addUpdateListener(v -> {
+                reviewInset = (float) v.getAnimatedValue();
+                clampPan();
+                invalidate();
+            });
+            a.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator v) {
+                    if (reviewAnim == v) reviewAnim = null;
+                    reviewInset = to;
+                    clampPan();
+                    invalidate();
+                }
+            });
+            reviewAnim = a;
+            a.start();
+        }
+
         private float coverScale(float w, float h, float deg) {
             if (w <= 0f || h <= 0f) return 1f;
             final double a = Math.toRadians(deg);
@@ -38128,7 +38421,8 @@ public class MainActivity extends Activity {
             final float vw = getWidth(), vh = getHeight();
             if (vw <= 0 || vh <= 0) return;
             computeFit(vw, vh);
-            final float scale = Math.min(fitW / base.getWidth(), fitH / base.getHeight()) * zoom;
+            final float scale = Math.min(fitW / base.getWidth(), fitH / base.getHeight())
+                    * zoom * (1f - 0.04f * reviewInset);
             final float w = base.getWidth() * scale, h = base.getHeight() * scale;
             final float maxX = Math.max(0f, (w - fitW) / 2f);
             final float maxY = Math.max(0f, (h - fitH) / 2f);
@@ -39079,6 +39373,10 @@ public class MainActivity extends Activity {
 
     private final class SettingsHost implements SettingsV3.Host {
 
+        @Override public void clearImportCache(boolean everything) {
+            MainActivity.this.clearImportCache(everything);
+        }
+
         @Override public SettingsV3.Snapshot snap() {
             final SettingsV3.Snapshot s = new SettingsV3.Snapshot();
             final android.content.SharedPreferences ui = getSharedPreferences("ui", MODE_PRIVATE);
@@ -39102,6 +39400,14 @@ public class MainActivity extends Activity {
             s.dialSound = getSharedPreferences("ui", MODE_PRIVATE).getBoolean("dial_sound", true);
 
             final int presets = presetList().length();
+            final ImportCache.Usage cache = importCacheUsage();
+            s.importCacheValue = ImportCache.human(cache.bytes)
+                    + " \u00b7 " + Lang.f("%d 份", cache.files);
+            s.importCacheSub = cache.orphans > 0
+                    ? Lang.f("%s 已经没人用了", ImportCache.human(cache.orphanBytes))
+                    : Lang.t("照片栏里的原文件副本");
+            s.importCacheOrphan = ImportCache.human(cache.orphanBytes);
+
             s.presetValue = Lang.f("%d 组", presets);
             s.presetSub = presets == 0 ? Lang.t("还没有")
                     : Lang.f("已收录 %d 组本地预设", presets);
@@ -39180,7 +39486,7 @@ public class MainActivity extends Activity {
                 case "histogram":
                     histogramOn = on;
                     ui.edit().putBoolean("histogram", on).apply();
-                    if (histogram != null) histogram.setVisibility(on ? View.VISIBLE : View.GONE);
+                    applyHistogramVisibility();
                     break;
                 case "rawLift":
                     rawAutoBright = on;
@@ -39786,6 +40092,112 @@ public class MainActivity extends Activity {
             try { DebugSink.text("import", "copy failed: " + t); } catch (Throwable ignored) { }
             return null;
         }
+    }
+
+    /**
+     * The sources the strip still points at, split the way the cache is stored:
+     * `content://` URIs address a `by-uri-v1/<digest>` directory, everything
+     * else is an absolute path (a copy that is itself the frame's URI, or a
+     * live clip).
+     *
+     * <p>Read on the UI thread -- `frames` belongs to it -- and handed to the
+     * sweep as plain sets, so the worker never touches the list.
+     */
+    private java.util.Set<String> importKeepUris() {
+        final java.util.Set<String> keep = new java.util.HashSet<>();
+        for (Frame f : frames) {
+            if (f == null || f.uri == null) continue;
+            if ("content".equals(f.uri.getScheme())) keep.add(f.uri.toString());
+        }
+        if (sourceUri != null && "content".equals(sourceUri.getScheme()))
+            keep.add(sourceUri.toString());
+        return keep;
+    }
+
+    private java.util.Set<String> importKeepPaths() {
+        final java.util.Set<String> keep = new java.util.HashSet<>();
+        for (Frame f : frames) {
+            if (f == null) continue;
+            if (f.uri != null && "file".equals(f.uri.getScheme())) {
+                final String p = f.uri.getPath();
+                if (p != null) keep.add(p);
+            }
+            if (f.liveClip != null) keep.add(f.liveClip);
+        }
+        if (sourceUri != null && "file".equals(sourceUri.getScheme())) {
+            final String p = sourceUri.getPath();
+            if (p != null) keep.add(p);
+        }
+        if (rawFilePath != null) keep.add(rawFilePath);
+        return keep;
+    }
+
+    /**
+     * Drops the copies no frame points at, and reports what it freed.
+     *
+     * <p>Everything the app imports is copied in full (a picker grant can die
+     * with the process), and until 1.7.8fq nothing ever removed one: deleting a
+     * chip only left the array, so the phone kept a private copy of every
+     * photograph it had ever opened. One user found 7 GB of them.
+     */
+    private void sweepImportCache(String why) {
+        final java.util.Set<String> uris = importKeepUris();
+        final java.util.Set<String> paths = importKeepPaths();
+        final java.io.File root = ImportCache.root(this);
+        new Thread(() -> {
+            final ImportCache.Swept freed = ImportCache.sweep(root, uris, paths,
+                    ImportCache.BUDGET_BYTES, false);
+            if (freed.bytes > 0 || freed.files > 0) {
+                DebugSink.text("import-cache", why + ": freed "
+                        + ImportCache.human(freed.bytes) + " in " + freed.files + " file(s)");
+            }
+        }, "import-cache").start();
+    }
+
+    /**
+     * What the settings row shows: how much the copies occupy and how much of
+     * that nothing points at.
+     */
+    private ImportCache.Usage importCacheUsage() {
+        return ImportCache.measure(ImportCache.root(this), importKeepUris(), importKeepPaths());
+    }
+
+    /**
+     * The deliberate clear. {@code everything} also drops the copies frames are
+     * using -- those frames then need the original file to reopen, and the
+     * sheet says so before calling this. The frame on the canvas keeps its own
+     * copy either way, so the picture that is open does not disappear.
+     */
+    private void clearImportCache(boolean everything) {
+        final java.util.Set<String> uris = importKeepUris();
+        final java.util.Set<String> paths = importKeepPaths();
+        if (everything) {
+            uris.clear();
+            paths.clear();
+            if (sourceUri != null) {
+                if ("content".equals(sourceUri.getScheme())) uris.add(sourceUri.toString());
+                else if ("file".equals(sourceUri.getScheme()) && sourceUri.getPath() != null)
+                    paths.add(sourceUri.getPath());
+            }
+            if (rawFilePath != null) paths.add(rawFilePath);
+            if (currentFrame >= 0 && currentFrame < frames.size()
+                    && frames.get(currentFrame).liveClip != null)
+                paths.add(frames.get(currentFrame).liveClip);
+        }
+        final java.io.File root = ImportCache.root(this);
+        new Thread(() -> {
+            // `force`: a deliberate clear deletes even a copy from a minute ago.
+            final ImportCache.Swept freed = ImportCache.sweep(root, uris, paths, -1, true);
+            DebugSink.text("import-cache", "cleared" + (everything ? " (all)" : " (unused)")
+                    + ": freed " + ImportCache.human(freed.bytes)
+                    + " in " + freed.files + " file(s)");
+            runOnUiThread(() -> {
+                final ImportCache.Usage after = importCacheUsage();
+                showInAppToast(Lang.f("已清理 %s · 现在占用 %s",
+                        ImportCache.human(freed.bytes), ImportCache.human(after.bytes)));
+                if (settingsOpen && settingsV3 != null) settingsV3.refresh();
+            });
+        }, "import-cache").start();
     }
 
     /**
@@ -40956,6 +41368,19 @@ public class MainActivity extends Activity {
     }
 
     private Bitmap exportSourceBitmap(SpektraLabEngine.Session source, double ev) {
+        return exportSourceBitmap(source, ev, "live");
+    }
+
+    /**
+     * The same frame at a named tier.
+     *
+     * <p>`tier` is the engine's own word: `live` is what the canvas shows (2048
+     * px on the long edge), `full` is the source at the size the session was
+     * opened at -- the file's own pixels when the session has no cap. The
+     * 全尺寸 export of an undeveloped frame needs `full`; the canvas needs
+     * `live`, and that is what every other caller keeps.
+     */
+    private Bitmap exportSourceBitmap(SpektraLabEngine.Session source, double ev, String tier) {
         Bitmap bitmap = null;
         // **`g_result` is one process-wide buffer, shared by every entry point
         // that fills it and every one that copies out of it.**
@@ -40981,7 +41406,7 @@ public class MainActivity extends Activity {
             // produced turned the picture into a white sheet: logged as
             // `raw-view export 2048x1363 ev=10.2 mean=254/254/253`, and reported
             // as "导入照片后整张照片爆掉".
-            final int[] d = source.exportSource("live");
+            final int[] d = source.exportSource(tier);
             if (d != null && d[0] > 0 && d[1] > 0) {
                 // The phone's curve wins over the auto-level switch: it is the
                 // vendor's own statement, and it already carries the contrast
@@ -41678,8 +42103,12 @@ public class MainActivity extends Activity {
                 DebugSink.text("import", "provider did not supply source length: " + e.getClass().getSimpleName());
             }
             final java.io.File root = new java.io.File(getFilesDir(), "import");
-            return SourceFiles.cached(root, uri.toString(), fileName, expected,
-                    () -> getContentResolver().openInputStream(uri)).getAbsolutePath();
+            final java.io.File copy = SourceFiles.cached(root, uri.toString(), fileName, expected,
+                    () -> getContentResolver().openInputStream(uri));
+            // The cache's clock is "when this copy was last opened", not when
+            // it was made: that is what makes the sweep's order meaningful.
+            ImportCache.touch(copy);
+            return copy.getAbsolutePath();
         } catch (Exception e) {
             DebugSink.text("import", "source copy failed: " + e);
             return null;
@@ -42509,15 +42938,21 @@ public class MainActivity extends Activity {
         // a time -- the medium lives on the film as much as on the paper -- so a
         // shelf card printed with another stock keeps the slider's curve.
         final boolean slFit = slFitValid && slFitStock != null && slFitStock.equals(stock);
-        kv.put("scene_latitude_active", b(slFit ? slFitActive : sceneLatitudeActive()));
+        final boolean slActive = slFit ? slFitActive : sceneLatitudeActive();
+        kv.put("scene_latitude_active", b(slActive));
         kv.put("scene_latitude_norm", q(sceneNorm));
         // **The manual curve outranks the solve.** Everything else the fit
         // returns is still used -- the shadow side in particular -- but the
         // three numbers the user is holding go out as they are.
         final boolean hlMan = hlManual && hlRoom > 0.01f;
-        kv.put("scene_latitude_highlight_knee", f("%.2f", hlMan ? hlKnee : (slFit ? (float) slFitHk : wireHighlightKnee())));
-        kv.put("scene_latitude_highlight_room", f("%.2f", hlMan ? hlRoom : (slFit ? (float) slFitHr : wireHighlightRoom())));
-        kv.put("scene_latitude_shadow_knee", f("%.2f", slFit ? (float) slFitSk : wireShadowKnee()));
+        final float wireHk = hlMan ? hlKnee : (slFit ? (float) slFitHk : wireHighlightKnee());
+        final float wireHr = hlMan ? hlRoom : (slFit ? (float) slFitHr : wireHighlightRoom());
+        final float wireSk = clampShadowKnee(slActive, wireHk, wireHr,
+                slFit ? (float) slFitSk : wireShadowKnee(),
+                slFit ? (float) slFitSr : wireShadowRoom());
+        kv.put("scene_latitude_highlight_knee", f("%.2f", wireHk));
+        kv.put("scene_latitude_highlight_room", f("%.2f", wireHr));
+        kv.put("scene_latitude_shadow_knee", f("%.2f", wireSk));
         kv.put("scene_latitude_shadow_room", f("%.2f", slFit ? (float) slFitSr : wireShadowRoom()));
         kv.put("scene_latitude_rolloff", f("%.2f", hlMan ? hlRolloff : shadowRolloff));
         kv.put("scene_latitude_max_lift", f("%.2f", maxLift));
@@ -42624,6 +43059,13 @@ public class MainActivity extends Activity {
         kv.put("date_imprint_inset_y", f("%.2f", dateInsetY));
         kv.put("date_imprint_size", f("%.2f", dateSize));
         kv.put("date_imprint_ev", f("%.1f", dateEv));
+        // The lamp's colour. Three numbers, not a name: the engine weights each
+        // of the film's layers by its own sensitivity, so a preset is a triplet
+        // the app owns and the engine only multiplies.
+        final float[] inkRGB = dateInkRGB();
+        kv.put("date_imprint_ink_r", f("%.3f", inkRGB[0]));
+        kv.put("date_imprint_ink_g", f("%.3f", inkRGB[1]));
+        kv.put("date_imprint_ink_b", f("%.3f", inkRGB[2]));
         // The user's own offset only. The meter's stops travel through the pin
         // (`pinAutoExposureEv`), which lands in the same node the canvas used.
         kv.put("exposure_compensation_ev", f("%.2f", cameraEv));
@@ -43262,6 +43704,10 @@ public class MainActivity extends Activity {
             lastRenderedBitmap = shown;
             compare.setAfter(shown);
             if (fadeIn) compare.crossFade(wasShown, 60);
+            // The frame that just left the screen may be freed now -- after the
+            // fade was asked for, so the 60 ms cross-fade keeps its `fadeFrom`.
+            sweepLiveOrphans();
+            if (fadeIn) uiHandler.postDelayed(this::sweepLiveOrphans, 120);
             setStage(1, null);
             // Only a frame that is actually shown updates the bins; a dropped
             // one describes a picture the canvas never had.
@@ -43478,13 +43924,51 @@ public class MainActivity extends Activity {
     }
 
     private void flushLiveBitmaps() {
-        for (Bitmap b : liveBitmapBusy) if (!b.isRecycled()) b.recycle();
-        for (Bitmap b : liveFramedBusy) if (!b.isRecycled()) b.recycle();
+        for (Bitmap b : liveBitmapBusy) retireLive(b);
+        for (Bitmap b : liveFramedBusy) retireLive(b);
+        for (Bitmap b : liveBitmapFree) retireLive(b);
+        for (Bitmap b : liveFramedFree) retireLive(b);
         liveBitmapBusy.clear();
         liveFramedBusy.clear();
         liveBitmapFree.clear();
         liveFramedFree.clear();
         liveBitmapW = liveBitmapH = liveFramedW = liveFramedH = 0;
+    }
+
+    /**
+     * Take a bitmap out of the live pool **without** freeing it.
+     *
+     * <p>Whether a block may die is the canvas' answer, not the pool's, and only
+     * the UI thread may ask: `recycle()` on a bitmap that is still on screen is
+     * a `RuntimeException` inside `onDraw`, which is a process kill, not a
+     * dropped frame.
+     */
+    private void retireLive(Bitmap b) {
+        if (b == null || b.isRecycled()) return;
+        if (!liveOrphans.contains(b)) liveOrphans.add(b);
+        uiHandler.post(this::sweepLiveOrphans);
+    }
+
+    /** Free retired frames nobody is drawing. **UI thread only.** */
+    private void sweepLiveOrphans() {
+        if (liveOrphans.isEmpty()) return;
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            uiHandler.post(this::sweepLiveOrphans);
+            return;
+        }
+        for (int i = liveOrphans.size() - 1; i >= 0; --i) {
+            final Bitmap b = liveOrphans.get(i);
+            if (canvasHolds(b)) continue;
+            liveOrphans.remove(i);
+            if (!b.isRecycled()) b.recycle();
+        }
+    }
+
+    /** Does anything still on screen point at this block? */
+    private boolean canvasHolds(Bitmap b) {
+        if (b == null) return false;
+        if (b == lastRenderedBitmap || b == beforeBitmap || b == lastFotuPlain) return true;
+        return compare != null && compare.holds(b);
     }
 
     /**
@@ -43512,7 +43996,7 @@ public class MainActivity extends Activity {
             liveBitmapFree.addLast(old);
             // Two spares is one more than any frame can have in flight; past
             // that the memory is worth more than the reuse.
-            while (liveBitmapFree.size() > 2) liveBitmapFree.removeFirst().recycle();
+            while (liveBitmapFree.size() > 2) retireLive(liveBitmapFree.removeFirst());
         }
         return b;
     }
@@ -43520,7 +44004,8 @@ public class MainActivity extends Activity {
     /** The same rotation for the print-frame composite, which is another size. */
     private Bitmap reuseLiveFramed(int w, int h) {
         if (w != liveFramedW || h != liveFramedH) {
-            for (Bitmap b : liveFramedBusy) if (!b.isRecycled()) b.recycle();
+            for (Bitmap b : liveFramedBusy) retireLive(b);
+            for (Bitmap b : liveFramedFree) retireLive(b);
             liveFramedBusy.clear();
             liveFramedFree.clear();
             liveFramedW = w;
@@ -43534,7 +44019,7 @@ public class MainActivity extends Activity {
             final Bitmap old = liveFramedBusy.remove(0);
             if (old == b || old.isRecycled()) continue;
             liveFramedFree.addLast(old);
-            while (liveFramedFree.size() > 2) liveFramedFree.removeFirst().recycle();
+            while (liveFramedFree.size() > 2) retireLive(liveFramedFree.removeFirst());
         }
         return b;
     }
@@ -44932,6 +45417,31 @@ public class MainActivity extends Activity {
      * nothing on the wire at all -- the switch read 开 and no date reached the
      * host.
      */
+    /**
+     * The date back's lamp as three layer transmissions, the same shape the
+     * engine's {@code DateImprintParams::ink} takes.
+     *
+     * <p>{@code amber} is the physical back -- a tungsten lamp behind an orange
+     * filter -- and is bit-exact with what the engine drew before the colour
+     * existed. Each triplet's largest entry is 1, so the 日期亮度 slider stays
+     * the exposure and only the hue moves. Blue is deliberately absent: the
+     * yellow filter layer sits between the base and the blue-sensitive layer
+     * (RFC-031 §3.2), so a blue date back cannot exist.
+     */
+    private float[] dateInkRGB() {
+        switch (dateInk == null ? "amber" : dateInk) {
+            case "white": return new float[]{1f, 1f, 1f};
+            case "red":   return new float[]{1f, 0.10f, 0f};
+            // Measured on a 18 % grey frame (the date is the only coloured
+            // thing on it): ink 0.02/1/0.03 prints as 110/205/111, a green
+            // with its red and blue equally low. The blue-filter layer's
+            // transmission is the one the paper cannot push either way, which
+            // is why the green needs both outer layers near zero.
+            case "green": return new float[]{0.02f, 1f, 0.03f};
+            default:      return new float[]{1f, 1f, 0f};
+        }
+    }
+
     private void appendDateSlots(StringBuilder b) {
         if (!dateOn) return;
         final String dt = imprintDate();
@@ -44948,6 +45458,11 @@ public class MainActivity extends Activity {
         // `date_imprint_ev`; the host kept 3.5 and ignored the slider, which
         // made the same date two stops dimmer on a fotufilm frame.
         b.append(";rev:").append(f("%.2f", dateEv));
+        // The same lamp on the second engine, as three layer transmissions.
+        final float[] inkRGB = dateInkRGB();
+        b.append(";rdateink:").append(f("%.3f", inkRGB[0]))
+         .append(',').append(f("%.3f", inkRGB[1]))
+         .append(',').append(f("%.3f", inkRGB[2]));
     }
 
     /** Blocking: decode, develop, write a JPEG. Call on a worker thread. */
@@ -47804,6 +48319,42 @@ public class MainActivity extends Activity {
                 int[] pixels = renderPixels(w * h);
                 CrashTrail.markNow(MainActivity.this, "render:copy");
                 int copied = session.copyArgbRange(pixels, 0, h);
+                if (copied == 0) {
+                    // **`0` is the copy API's "abandoned", not a failed render.**
+                    // `nativeCopyArgbRange` answers 0 when a newer frame moved
+                    // the live generation during this one's view-layer pass.
+                    // On 2026-12-14 that became E-9000 「渲染失败 · 未归类的错误」
+                    // 16 times in one day (13 devices, all 1.7.8fl): a dialog for
+                    // a frame the app had already superseded, most often because
+                    // a gesture, an export or 切后台 landed inside the 8-30 ms
+                    // copy. The result buffer is still this render's -- every
+                    // other render needs `renderMutex`, which this block holds --
+                    // so one retry copies it; if it is still stale, whoever
+                    // superseded this frame owns the canvas.
+                    CrashTrail.markNow(this, "render:copy abandoned " + w + "x" + h);
+                    try {
+                        final int[] now = session.resultSize();
+                        if (now != null && now.length >= 2 && now[0] == w && now[1] == h
+                                && (now.length < 3 || now[2] == 0)) {
+                            copied = session.copyArgbRange(pixels, 0, h);
+                        }
+                    } catch (Throwable t) {
+                        DebugSink.text("render", "abandoned copy probe: " + t);
+                    }
+                    if (copied == 0) {
+                        try { session.renderEnd(); }
+                        catch (Throwable t) { DebugSink.text("render", "renderEnd after abandon: " + t); }
+                        runOnUiThread(() -> {
+                            rendering = false;
+                            pendingRender = false;
+                            if (progressBar != null) progressBar.setVisibility(View.GONE);
+                            hideBusy();
+                            finishTelemetry(true);
+                            statusText.setText("Rendering…");
+                        });
+                        return;
+                    }
+                }
                 if (copied != w * h) {
                     throw new RuntimeException("pixel copy incomplete " + copied + "/" + (w * h));
                 }
@@ -50801,23 +51352,36 @@ public class MainActivity extends Activity {
      * paper are filled in and everything else stays the frame's. A `lut:` stock
      * is not a film and is treated the same way.
      */
+    /**
+     * **One roll, one recipe -- the canvas'.**
+     *
+     * <p>The sheet is opened over the canvas, and its rows are the canvas'
+     * format and size; a batch is 「把这一卷冲出来」. It used to develop every
+     * chip with that chip's *own* stored look, and a RAW frame carries the
+     * import default 保护高光 in its look until someone touches it -- so the
+     * canvas sat on 平均, the tap on 批量导出 developed the rest at 保护高光,
+     * and one tap produced two different exposures (the meter chip visibly
+     * flipped while the queue walked the strip).
+     *
+     * <p>What stays the frame's own is the composition: crop, turn, straighten,
+     * flips, the gate, the rebate and its fog/leaks/number, the date, the card
+     * template, the film format. Those describe *the picture*, not the recipe
+     * -- the same split 「预设」 makes, through the same {@code keepFraming}.
+     *
+     * <p>With no film on the canvas there is nothing to develop with, so the
+     * frame's own look is the only answer; {@code startBatchExport} then skips
+     * what has none.
+     */
     private Look lookForBatch(Frame f, Look home) {
         final Look own = f == null ? null : f.look;
-        final boolean ownFilm = own != null && own.filmStock != null
-                && !own.filmStock.isEmpty() && !own.filmStock.startsWith("lut:");
-        if (ownFilm) return own;
-        if (home == null || home.filmStock == null || home.filmStock.isEmpty()
-                || home.filmStock.startsWith("lut:")) return own;
-        final Look patched = copyLook(own != null ? own : home);
-        if (patched == null) return own;
-        patched.filmStock = home.filmStock;
-        // **The paper is part of the pair.** A frame that never had a film was
-        // never developed, so its paper is only the constructor's default; the
-        // canvas' film comes with the canvas' paper, the same way「预设」brings
-        // both.
-        if (home.printStock != null && !home.printStock.isEmpty()) {
-            patched.printStock = home.printStock;
+        final Look recipe = home != null ? home : captureLook();
+        if (recipe == null || recipe.filmStock == null || recipe.filmStock.isEmpty()
+                || recipe.filmStock.startsWith("lut:")) {
+            return own;
         }
+        final Look patched = copyLook(recipe);
+        if (patched == null) return own;
+        keepFraming(patched, own != null ? own : recipe);
         return patched;
     }
 
@@ -51304,13 +51868,15 @@ public class MainActivity extends Activity {
         // nothing to dismiss and nothing to re-open. The window itself stays
         // dismissible: the queue is a thread, and the status bar carries it.
         saveLookIntoFrames();
-        // **Every frame needs a film, and the one on the canvas supplies it.**
+        // **Every frame develops with the canvas' recipe; its own framing stays.**
         // A photograph imported before any film was chosen carries a look with
         // no `filmStock`, and the batch used to fail those one at a time with
         // 「没有选胶片」 -- six to thirty rows of it in a single run
-        // (SL-261212-539C / 6AC5 / 885A). The film the sheet is showing is the
-        // one to develop with; the frame's own framing (crop, turn, 片边, 日期)
-        // is kept.
+        // (SL-261212-539C / 6AC5 / 885A). Then it developed each chip with that
+        // chip's own look, so a RAW frame's seeded 保护高光 overrode the 平均 on
+        // the canvas. `lookForBatch` now hands every pick the canvas' film,
+        // paper, meter, grain and print, wearing that pick's own crop, turn,
+        // 片边 and 日期 (see its comment for the split).
         final Look home = (canvasFrame != null && canvasFrame.look != null)
                 ? canvasFrame.look : captureLook();
         final java.util.ArrayList<BatchPhoto> plan = new java.util.ArrayList<>();
@@ -51556,6 +52122,65 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * A RAW's own pixels, at the file's size, as the canvas shows it.
+     *
+     * <p>`beforeBitmap` is the canvas' source frame, and the canvas is the live
+     * tier -- 2048 px on its long edge. Exporting 「原图全尺寸」 off it handed
+     * back that preview. The file's size needs a session opened with no cap:
+     * `openRawSession(..., 0, 0)` decodes and opens at the file's own
+     * dimensions, and `exportSource("full")` returns that whole frame with the
+     * same display rule the canvas uses (its tone curve, its EV, its white
+     * balance via `wbUserMul`).
+     *
+     * <p>Null when this device cannot hold the frame at its own size -- a
+     * 100 MP negative is 1.2 GB of floats before the working set. The caller
+     * falls back to the canvas frame and says so in the toast; it never
+     * silently writes a smaller picture while the sheet says 全尺寸.
+     */
+    private Bitmap rawOriginalAtFileSize() {
+        final String path = rawFilePath;
+        if (path == null) return null;
+        SpektraLabEngine.Session fresh = null;
+        try {
+            // The session only has to decode: no film is asked for, and the
+            // paper is the one the frame came in with (`spk_open` needs a
+            // profile name even when nothing is printed).
+            final String params = String.format(java.util.Locale.US,
+                    "{\"print_stock\":\"%s\",\"input_color_space\":\"ProPhoto RGB\","
+                            + "\"input_cctf_decoding\":false,\"output_color_space\":\"sRGB\","
+                            + "\"preview_long_edge\":2048}",
+                    spkPaperForEngine(printStock));
+            final float[] mul = wbUserMul;
+            CrashTrail.markNow(this, "export:raw file-size session");
+            fresh = mul != null
+                    ? engine.openRawSessionTuned(path, params, 0, 0, mul)
+                    : engine.openRawSession(path, params, 0, 0);
+            if (fresh == null) return null;
+            final int[] d = fresh.getDimensions();
+            final String shape = (d == null || d.length < 2) ? "?" : d[0] + "x" + d[1];
+            DebugSink.text("export-original", "raw file-size session " + shape);
+            final Bitmap b = exportSourceBitmap(fresh, 0.0, "full");
+            DebugSink.text("export-original", "raw file-size bitmap "
+                    + (b == null ? "none" : b.getWidth() + "x" + b.getHeight()));
+            return b;
+        } catch (Throwable t) {
+            // Allocation, texture ceiling, a decoder that cannot read this file
+            // at its own size: all of them mean the same thing to the user, and
+            // the reason belongs in the ring rather than in a silent 缩图. The
+            // caller writes the canvas frame instead and says which one it was.
+            rawOriginalRefused = describe(t);
+            DebugSink.text("export-original", "raw file-size refused: " + rawOriginalRefused);
+            return null;
+        } finally {
+            if (fresh != null) {
+                try { fresh.close(); } catch (Throwable closeError) {
+                    DebugSink.text("export-original", "raw file-size close: " + closeError);
+                }
+            }
+        }
+    }
+
     private void exportImage() {
         beginExport(new String[]{"spk", "jpeg", "preview"});
     }
@@ -51711,19 +52336,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void annotateJpegExport(java.io.File file, CaptureExif capture, GpsExif.Fix gps,
-                                           boolean srgb) throws java.io.IOException {
+    /**
+     * **The recipe rides on the print, not only on a preference.**
+     *
+     * <p>`02 按胶卷分类` reads each export's film from `ui/exp_<name>`; an
+     * uninstall takes that with it and every print came back 未标注
+     * (2026-12-14). 「卸载重装之后，这个按胶卷分类就不起作用了」 -- the film was
+     * never in the file. It is now: `SPK1|<filmId>|<printId>` in IFD0's
+     * ImageDescription, read back by `scanExports` when the record is gone.
+     */
+    private byte[] exportApp1(CaptureExif capture, GpsExif.Fix gps, int w, int h, boolean srgb) {
+        return JpegExif.withRecipe(JpegExif.captureApp1(capture, gps, w, h, srgb),
+                filmStock, printStock);
+    }
+
+    private void annotateJpegExport(java.io.File file, CaptureExif capture, GpsExif.Fix gps,
+                                    boolean srgb) throws java.io.IOException {
         final int[] size = JpegExif.sizeOf(file);
         if (size == null || size[0] < 1 || size[1] < 1
-                || !JpegExif.inject(file, JpegExif.captureApp1(capture, gps, size[0], size[1], srgb))) {
+                || !JpegExif.inject(file, exportApp1(capture, gps, size[0], size[1], srgb))) {
             throw new java.io.IOException("JPEG EXIF write failed");
         }
     }
 
-    private static boolean writeCapturedBitmap(Bitmap bitmap, java.io.File file, CaptureExif capture,
-                                                GpsExif.Fix gps) throws java.io.IOException {
+    private boolean writeCapturedBitmap(Bitmap bitmap, java.io.File file, CaptureExif capture,
+                                        GpsExif.Fix gps) throws java.io.IOException {
         try {
-            SpektraLabEngine.setExportCapture(JpegExif.captureApp1(capture, gps, 1, 1, true));
+            SpektraLabEngine.setExportCapture(exportApp1(capture, gps, 1, 1, true));
             try {
                 if (SpektraLabEngine.writeBitmapJpeg(bitmap, file.getAbsolutePath(), SPK_JPEG_Q)) return true;
             } finally {
@@ -52160,6 +52799,9 @@ public class MainActivity extends Activity {
         final Uri captureUri = sourceUri;
         final GpsExif.Fix captureGps = currentGps();
         final boolean rawSource = rawFilePath != null;
+        // Set when the RAW could not be opened at its own size and the canvas
+        // frame is what got written; the note under the toast says so.
+        final boolean[] rawWorking = {false};
         final String path = rawSource ? rawFilePath
                 : (sourceUri != null ? getFilePathFromUri(sourceUri) : null);
         if (path == null || !new java.io.File(path).isFile()) {
@@ -52192,11 +52834,24 @@ public class MainActivity extends Activity {
                         // to be the only one that did, which is why the print
                         // export wrote portrait frames on their side.
                         bmp = decodeForExport(path, Math.max(4_000_000L, maxImportPixels()));
-                    } else if (beforeBitmap != null) {
-                        // A raw's 原图 *is* the engine's source frame, and that
-                        // only exists at working size -- there is no larger copy
-                        // to reach for and inventing one would not be this file.
-                        bmp = beforeBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                    } else {
+                        // **The file's own size, not the canvas' preview.** A
+                        // RAW's 原图 used to be `beforeBitmap` and nothing else,
+                        // and that is the *live* tier: 2048 px on the long edge.
+                        // 「原图全尺寸」 off it wrote that preview -- 2.8 MP out
+                        // of a 12 MP phone, reported as "导出全尺寸却得到画布预览
+                        // 尺寸". The file's size needs the file's own session;
+                        // `rawOriginalAtFileSize` opens one at no cap and asks
+                        // for the `full` tier.
+                        bmp = rawOriginalAtFileSize();
+                        if (bmp == null && beforeBitmap != null) {
+                            // This device could not hold the frame at its own
+                            // size. The canvas frame is the honest second
+                            // answer, and `rawWorking` makes the toast say which
+                            // one was written instead of calling it 全尺寸.
+                            rawWorking[0] = true;
+                            bmp = beforeBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                        }
                     }
                 } catch (Throwable t) {
                     bmp = null;
@@ -52225,7 +52880,7 @@ public class MainActivity extends Activity {
                 final long bytes = tmp.length();
                 final long secs = Math.max(1, (nowMs() - t0) / 1000);
                 final String sizeLabel = String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0);
-                final String rawNote = rawSource ? " · RAW 工作尺寸" : "";
+                final String rawNote = (rawSource && rawWorking[0]) ? " · RAW 工作尺寸" : "";
                 batchWritten(onDone, outUri);
                 runOnUiThread(() -> {
                     lastExportUri = outUri;
@@ -53373,7 +54028,7 @@ public class MainActivity extends Activity {
                             Thread wtick = startTick("export", exportSession);
                             try {
                                 if (capture != null && !dng && !tiff && !tiffLinear) {
-                                    SpektraLabEngine.setExportCapture(JpegExif.captureApp1(capture, captureGps, 1, 1, true));
+                                    SpektraLabEngine.setExportCapture(exportApp1(capture, captureGps, 1, 1, true));
                                 }
                                 info = dng
                                         ? exportSession.exportDng(tmp.getAbsolutePath(), tier)

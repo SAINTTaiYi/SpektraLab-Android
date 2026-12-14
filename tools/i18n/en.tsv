@@ -2132,3 +2132,19 @@ SHA-256 一致	SHA-256 verified
 作者对比图	Author's pair
 滑杆声音	Slider sound
 拖滑杆、拨盘时的咔哒声	The detent click while dragging a slider or dial
+日期颜色	Date colour
+日期背的灯光颜色	The date back's lamp colour
+琥珀	Amber
+白	White
+导入缓存	Import cache
+导入缓存 · IMPORT CACHE	Import cache · IMPORT CACHE
+导入时会把原文件整份复制到应用目录，这样相册收回权限之后这张照片还能打开。删除照片栏里的照片会连带删掉它那一份；下面的按钮清的是剩下的。	Every import is copied into the app's own storage so the picture still opens after the gallery revokes its permission. Deleting a photograph in the strip takes its copy with it; the rows below clear what is left.
+清理未使用的副本	Clear unused copies
+删掉照片之后留下的那些，清掉不影响照片栏	Left behind by deleted photographs; the strip is untouched
+清理全部导入副本	Clear every imported copy
+照片栏里的照片之后要原文件才能重新打开	Photographs in the strip will need their original file to reopen
+照片栏里的原文件副本	Originals copied for the strip
+%s 已经没人用了	%s no longer used
+%d 份	%d files
+已清理 %s · 现在占用 %s	Freed %s · now using %s
+批量按画布上的胶片与参数冲洗；每张保留自己的裁切、片边与日期	A batch develops with the canvas' film and settings; each frame keeps its own crop and rebate

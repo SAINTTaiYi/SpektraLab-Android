@@ -738,7 +738,14 @@ bool layout(Ctx& ctx, uint32_t frame_w, uint32_t frame_h, OverscanLayout& OL,
 
     // --- light colours, through this film's own sensitivity ----------------
     const std::string& ref = ctx.reference_illuminant;
-    const double rear[3] = {1.0, 1.0, 0.0}, front[3] = {1.0, 1.0, 1.0};
+    const double front[3] = {1.0, 1.0, 1.0};
+    // The date back's lamp, as the three layers see it (`Ctx::di.ink`, filled
+    // from the host's `--rdateink`). Default `{1, 1, 0}` is the amber of the
+    // physical back and renders exactly as before; an all-zero triplet is a
+    // caller bug and would erase the date, so it falls back to that default.
+    const double* ink = ctx.di.ink;
+    const double kRearDefault[3] = {1.0, 1.0, 0.0};
+    const double* rear = (ink[0] + ink[1] + ink[2]) > 1e-6 ? ink : kRearDefault;
     const double* edge_t = edge_look_for(ctx.stock).layer;   // the maker's edge printer
     light_weights(ctx, 2800.0, false, front, L.fog_rgb);
     light_weights(ctx, 2700.0, true, rear, L.date_rgb);
@@ -2460,16 +2467,32 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
             const double sf = s0 + x, tf = base - y;
             if (!turned) { ss = sf; tt = tf; }
             else {
-                // Same quarter turn as the first engine's `overscan`: on a
-                // vertical layout the date is upright on the canvas, so its
-                // x travels along `across` and its y along the film.
-                // Which gate end faces the canvas's right edge: the 120 frames
-                // run the film the other way round from 135 (see the first
-                // engine's overscan).
-                const bool is_120 = L.format.rfind("120_", 0) == 0;
-                const double t_edge = is_120 ? (gt + gh) : gt;
-                ss = (gs + gw) - ((bottom ? d.inset_y : -d.inset_y) + h) + y;
-                tt = t_edge - (right ? d.inset_x : -d.inset_x) - x;
+                // **The face is upright, not mirrored.** On a vertical layout
+                // the canvas's x is the film's across axis and its y the along
+                // axis, so the face's own x has to run right (t falling) and
+                // its own y up (s falling). The old branch added `y` to `s`,
+                // which mirrors the face: measured 2026-12-14 on a portrait
+                // 120_6x9 rebate every glyph correlated 0.93-0.98 with the
+                // *flipped* landscape face and 0.32-0.47 with the upright one
+                // -- "SL-261214-165B，这个日期水印是不是反了". It also anchored
+                // both top and bottom corners at the film's far end, and keyed
+                // the across edge on `is_120`, so `br` landed bottom-*left*
+                // and `tr` / `tl` fell off the frame's bottom edge.
+                //
+                // Larger `t` is the canvas's left and larger `s` its bottom
+                // (the quarter turn above), so the gate's own ends name the
+                // insets exactly as the horizontal branch does: `inset_x`
+                // from the picture's left / right, `inset_y` from its
+                // top / bottom.
+                double s_base = bottom ? (gs + gw) - d.inset_y : gs + d.inset_y + h;
+                const double s_lo = gs + h + 0.1, s_hi = std::max(s_lo, gs + gw - 0.1);
+                s_base = std::clamp(s_base, s_lo, s_hi);
+                double t_start = right ? gt + d.inset_x + w : gt + gh - d.inset_x;
+                const double t_wide = gt + w + 0.1, t_edge = std::max(gt + 0.1, gt + gh - 0.1);
+                t_start = t_wide <= t_edge ? std::clamp(t_start, t_wide, t_edge)
+                                           : std::clamp(t_start, gt + 0.1, t_edge);
+                ss = s_base - y;
+                tt = t_start - x;
             }
         });
     }

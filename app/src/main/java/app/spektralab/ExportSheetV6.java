@@ -1023,9 +1023,10 @@ final class ExportSheetV6 extends FrameLayout {
 
         scopeSingle.setState(!batch, false, animate);
         scopeBatch.setState(batch, total <= 1, animate);
-        // **Batch has no one look to capture.** Every frame exports its own;
-        // this button says 「存到我的」 about the canvas, and the canvas is not
-        // the subject of a batch.
+        // **A batch develops with the canvas' recipe**, but the button says
+        // 「存到我的」 about a *preset*, and a preset is a look someone keeps
+        // -- the batch's chips each keep their own crop and rebate, so what the
+        // button would store is not what the queue writes. Still hidden.
         if (presetRow != null) presetRow.setVisibility(batch ? GONE : VISIBLE);
         scopeBatch.setTitleText(batch
                 ? Lang.f("批量导出 · %1$d / %2$d 张", sel, total)
@@ -1034,7 +1035,14 @@ final class ExportSheetV6 extends FrameLayout {
         for (CellView c : fmtCells) c.setState(c.id.equals(format), !fmtOk(c.id), animate);
         for (CellView c : tierCells) c.setState(c.id.equals(tier), !tierOk(c.id), animate);
 
-        noteText.setText(A.runs(host.isFotu()
+        // **A batch develops with the canvas' recipe**, not with each chip's
+        // stored look (see `MainActivity.lookForBatch`). The strip can hold
+        // photographs stored with another film or meter, and this row is the
+        // one place the rule is visible before the queue starts -- the meter
+        // chip used to flip mid-run, which read as 「测光自己变了」.
+        noteText.setText(A.runs(batch
+                ? Lang.t("批量按画布上的胶片与参数冲洗；每张保留自己的裁切、片边与日期")
+                : host.isFotu()
                 ? "fotufilm 引擎 · 仅按原图尺寸出片，不提供 3400 / 实时档"
                 : "spektrafilm 引擎 · 支持全尺寸与分级采样出片", A.mono));
 

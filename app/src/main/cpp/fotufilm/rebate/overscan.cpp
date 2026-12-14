@@ -809,7 +809,13 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
 
     // --- light colours, through this film's own sensitivity ----------------
     const std::string& ref = params_.film.info.reference_illuminant;
-    const double rear[3] = {1.0, 1.0, 0.0}, front[3] = {1.0, 1.0, 1.0};
+    const double front[3] = {1.0, 1.0, 1.0};
+    // The date back's lamp, as the three layers see it. `ink` defaults to the
+    // amber `{1, 1, 0}` of the physical back; an all-zero triplet is a caller
+    // bug and would erase the date, so it falls back to that default.
+    const double* ink = params_.film_render.date_imprint.ink;
+    const double kRearDefault[3] = {1.0, 1.0, 0.0};
+    const double* rear = (ink[0] + ink[1] + ink[2]) > 1e-6 ? ink : kRearDefault;
     const double* edge_t = edge_look_for(params_.film.info.stock).layer;   // the maker's edge printer
     light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 2800.0, false, front, L.fog_rgb);
     light_weights(*colour_, *blob_, film_sensitivity_edge_, ref, 2700.0, true, rear, L.date_rgb);
@@ -2726,7 +2732,9 @@ bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
         L.A[0] = 1; L.A[1] = 0; L.A[2] = 0; L.A[3] = 1;
         L.cu = 0; L.cv = 0; L.cs = 0; L.ct = 0;
         {
-            const double rear[3] = {1.0, 1.0, 0.0};
+            const double* ink = params_.film_render.date_imprint.ink;
+            const double kRearDefault[3] = {1.0, 1.0, 0.0};
+            const double* rear = (ink[0] + ink[1] + ink[2]) > 1e-6 ? ink : kRearDefault;
             light_weights(*colour_, *blob_, film_sensitivity_edge_, params_.film.info.reference_illuminant,
                           2700.0, true, rear, L.date_rgb);
         }

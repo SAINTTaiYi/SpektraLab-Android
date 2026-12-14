@@ -778,6 +778,10 @@ static double g_rebate_inset_x = 3.0, g_rebate_inset_y = 2.4;   // mm from the g
 // taken `date_imprint_ev` from the app since the panel existed; this side kept
 // 3.5 and ignored the slider, so the same date read two stops dimmer here.
 static double g_rebate_date_ev = 3.5;
+// The date back's lamp as the three layers see it (see the engine's
+// `DateImprintParams::ink`). `{1, 1, 0}` is the physical amber back and is what
+// every frame rendered before this existed; `{1, 1, 1}` is a white lamp.
+static double g_rebate_date_ink[3] = {1.0, 1.0, 0.0};
 static std::string g_rebate_carrier = "none";   // past the film's long edges
 static std::string g_rebate_holes = "white";    // the scan's light, or a black backing
 
@@ -2642,6 +2646,14 @@ static int run(int argc, char **argv) {
         else if (flag == "--rinsx") g_rebate_inset_x = std::atof(next("--rinsx"));
         else if (flag == "--rinsy") g_rebate_inset_y = std::atof(next("--rinsy"));
         else if (flag == "--rdateev") g_rebate_date_ev = std::atof(next("--rdateev"));
+        else if (flag == "--rdateink") {
+            const std::string v = next("--rdateink");
+            double a = 1.0, g = 1.0, b = 0.0;
+            if (std::sscanf(v.c_str(), "%lf,%lf,%lf", &a, &g, &b) != 3) {
+                a = 1.0; g = 1.0; b = 0.0;   // a malformed triplet keeps the amber back
+            }
+            g_rebate_date_ink[0] = a; g_rebate_date_ink[1] = g; g_rebate_date_ink[2] = b;
+        }
         else if (flag == "--rfn") g_rebate_fnum = std::atof(next("--rfn"));
         else if (flag == "--rcar") g_rebate_carrier = next("--rcar");
         else if (flag == "--rholes") g_rebate_holes = next("--rholes");
@@ -3357,6 +3369,7 @@ static int run(int argc, char **argv) {
         ctx.di.inset_x = g_rebate_inset_x;
         ctx.di.inset_y = g_rebate_inset_y;
         ctx.di.exposure_ev = g_rebate_date_ev;
+        for (int k = 0; k < 3; ++k) ctx.di.ink[k] = g_rebate_date_ink[k];
         ctx.os.f_number = g_rebate_fnum;
         ctx.os.carrier = g_rebate_carrier;
         ctx.os.holes = g_rebate_holes;
@@ -3391,6 +3404,18 @@ static int run(int argc, char **argv) {
             L.gate_along = ctx.frame_w_mm;
             L.gate_across = ctx.frame_h_mm;
             L.film_w = ctx.frame_h_mm;
+            // **The lamp's colour on a bare frame.** This branch builds no
+            // layout, so `date_rgb` would otherwise stay at the struct's
+            // default -- and that default is exactly the amber `ink`, which is
+            // why a colour change looked dead on a frame with no 片边.
+            // Normalised by the brightest layer, the same rule `light_weights`
+            // applies, so `ev` stays the exposure.
+            {
+                const double* ink = ctx.di.ink;
+                double m = 0.0;
+                for (int c = 0; c < 3; ++c) m = std::max(m, ink[c]);
+                for (int c = 0; c < 3; ++c) L.date_rgb[c] = m > 0 ? ink[c] / m : 0.0;
+            }
         }
         std::vector<float> P;
         rebate::params_block(ctx, L, P);
@@ -3442,6 +3467,10 @@ static int run(int argc, char **argv) {
         // function of everything `masks()` reads, and a brightness slider that
         // changed nothing until the cache expired would read as dead.
         mix_num(ctx.di.exposure_ev);
+        // The lamp's colour is part of the picture for the same reason.
+        mix_num(ctx.di.ink[0]);
+        mix_num(ctx.di.ink[1]);
+        mix_num(ctx.di.ink[2]);
         mix_num(ctx.px_um);
         mix_num(ctx.frame_w_mm);
         mix_num(ctx.frame_h_mm);
@@ -5657,6 +5686,7 @@ static void reset_options() {
     g_rebate_inset_x = 3.0;
     g_rebate_inset_y = 2.4;
     g_rebate_date_ev = 3.5;
+    g_rebate_date_ink[0] = 1.0; g_rebate_date_ink[1] = 1.0; g_rebate_date_ink[2] = 0.0;
     g_rebate_carrier = "none";
     g_rebate_holes = "white";
     // **A develop starts with no print frame.** These were the only options
@@ -5811,6 +5841,7 @@ extern "C" int fh_process(const char *resources, const char *config_prefix, cons
                 else if (one.rfind("rinsx:", 0) == 0) { args.push_back("--rinsx"); args.push_back(one.substr(6)); }
                 else if (one.rfind("rinsy:", 0) == 0) { args.push_back("--rinsy"); args.push_back(one.substr(6)); }
                 else if (one.rfind("rev:", 0) == 0) { args.push_back("--rdateev"); args.push_back(one.substr(4)); }
+                else if (one.rfind("rdateink:", 0) == 0) { args.push_back("--rdateink"); args.push_back(one.substr(9)); }
                 else if (one.rfind("rfn:", 0) == 0) { args.push_back("--rfn"); args.push_back(one.substr(4)); }
                 else if (one.rfind("rcar:", 0) == 0) { args.push_back("--rcar"); args.push_back(one.substr(5)); }
                 else if (one.rfind("rholes:", 0) == 0) { args.push_back("--rholes"); args.push_back(one.substr(7)); }

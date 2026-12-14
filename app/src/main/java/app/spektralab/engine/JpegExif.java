@@ -497,6 +497,54 @@ public final class JpegExif {
         return out != null ? out : app1;
     }
 
+    /**
+     * **What the print was made of, written into the print.**
+     *
+     * <p>02 胶卷分类 used to read a record in SharedPreferences only, and an
+     * uninstall takes that with it: every export in `Pictures/SpektraLab` came
+     * back as 未标注 (2026-12-14, 卸载重装之后「按胶卷分类不起作用了」). The recipe
+     * belongs to the print, so it goes into the file: IFD0's ImageDescription
+     * carries one ASCII line, `SPK1|<filmId>|<printId>`.
+     *
+     * <p>**Not UserComment.** OPPO's live-photo readers own that one - their
+     * token is `ASCII\0\0\0oplus_8388608` ({@link #withUserComment}) - and a recipe
+     * that fights it would break either the clip or the label. ImageDescription
+     * is unclaimed, is what Lightroom and Finder show as the Description, and
+     * survives copying the file anywhere.
+     *
+     * <p>Returns {@code app1} unchanged when there is nothing to stamp or the
+     * segment cannot be taken apart.
+     */
+    public static byte[] withRecipe(byte[] app1, String filmId, String printId) {
+        final String label = recipeLabel(filmId, printId);
+        if (app1 == null || label == null) return app1;
+        final Ifds d = readApp1(app1);
+        if (d == null) return app1;
+        d.ifd0.removeIf(e -> e.tag == 0x010E);
+        d.ifd0.add(ascii(0x010E, label));
+        final byte[] out = fromIfds(d);
+        return out != null ? out : app1;
+    }
+
+    /** `SPK1|film|print`, or null when there is neither. Ids only: ASCII, exact. */
+    public static String recipeLabel(String filmId, String printId) {
+        final String f = filmId == null ? "" : filmId.trim();
+        final String p = printId == null ? "" : printId.trim();
+        if (f.isEmpty() && p.isEmpty()) return null;
+        return "SPK1|" + f + "|" + p;
+    }
+
+    /** The two ids out of {@link #recipeLabel}'s line; null when it is not one. */
+    public static String[] parseRecipe(String text) {
+        if (text == null) return null;
+        final String s = text.trim();
+        if (!s.startsWith("SPK1|")) return null;
+        final String[] parts = s.substring(5).split("\\|", -1);
+        if (parts.length < 2) return null;
+        if (parts[0].isEmpty() && parts[1].isEmpty()) return null;
+        return new String[]{parts[0], parts[1]};
+    }
+
     private static Entry shorts(int tag, int v) {
         return new Entry(tag, T_SHORT, new byte[]{(byte) (v & 0xFF), (byte) ((v >> 8) & 0xFF)});
     }

@@ -59,7 +59,8 @@ final class SourceFiles {
         return n.isEmpty() || n.equals(".") || n.equals("..") || n.indexOf(0) >= 0 ? "photo" : n;
     }
 
-    private static String digest(String id) {
+    /** The directory name a source's copy lives under; {@link ImportCache} reads it too. */
+    static String digest(String id) {
         try {
             final byte[] d = MessageDigest.getInstance("SHA-256").digest(id.getBytes(StandardCharsets.UTF_8));
             final char[] h = "0123456789abcdef".toCharArray();
