@@ -51,27 +51,27 @@
 | raw.githubusercontent update.json | 1103 / 11 条 |
 | jsDelivr purge | finished |
 
-## 国内镜像（临时状态）
+## 国内镜像（Gitee，已完成）
 
-Gitee 私人令牌不在本机，`v1.7.8fv` 的资产还没上传。为了不发 404，本轮把站点 Worker
-改成按**已上传上限**判断：
+- Gitee Release **`v1.7.8fv`**（id `1453155`，tag `v1.7.8fv`），两个附件：
+  - `SpektraLab-1.7.8fv-arm64-v8a.apk` 31,308,897 B
+  - `patch_1093_to_1103.hdiff` 15,220,688 B
+- 匿名下载实测：APK 16.8 s（≈1.87 MB/s），补丁 9.8 s（≈1.55 MB/s），两者 sha256 与 GitHub 逐字节一致。
+- 站点 Worker 的镜像上限已改为 `GITEE_TO_CODE = 1103` 并部署（sha256 `eddb72577fe26e73321878491f6c4c9ca9041351e2313a95871369fded62c058`）。
 
-```js
-const GITEE_FROM_CODE = 1093;
-const GITEE_TO_CODE = 1095;   // 升到 1103 之后 CN 才回 Gitee
-```
+CN 现在的路径：
 
-- CN `/download`：`vc > 1095` → `gh-proxy.com/.../releases/download/v1.7.8fv/SpektraLab-arm64-v8a.apk`。
-- CN `/latest.json`：`mirror_url = https://update.workshop.skin/gh/apk`。
-- CN `/api/update/latest`：`full.url = /gh/apk`，`patch = null`（GitHub 补丁在国内不可达）。
-- `/api` 缓存键加入 `GITEE_TO_CODE`，升上限后不会继续发旧答案。
-- 已部署 worker sha256 `869e34b1a0c9af2158736a111547e6a6a6a10ce5a706e96f9bbcb8d71e3369df`；绑定 `ADMIN_TOKEN`（keep_bindings）/ `DB` / `SPEKTRALAB_KV` 已回读核对，`/api/health` 三项齐全。
+| 入口 | CN | 其它地区 |
+|---|---|---|
+| `/download` | 302 → `gitee.com/.../v1.7.8fv/SpektraLab-1.7.8fv-arm64-v8a.apk` | 302 → GitHub 固定名 |
+| `/latest.json` | `mirror_url` = 同一个 Gitee 直链 | 同（镜像链接） |
+| `/api/update/latest?vc=1093` | `full` = Gitee、`patch` = Gitee `.hdiff` | GitHub 全量 + GitHub 补丁 |
 
-拿到令牌后：把 APK 与 `patch_1093_to_1103.hdiff` 传到 Gitee release `v1.7.8fv`，把
-`GITEE_TO_CODE` 改成 1103 重新部署即可；CN 立刻回到 1.9 MB/s 且有补丁。
+`/api` 边缘缓存键含 `GITEE_TO_CODE`（`/__update/<vc>/<abi>/<cc>/<to>`），改上限不会再发旧答案。
+绑定 `ADMIN_TOKEN`（`keep_bindings:["secret_text"]`）/ `DB` / `SPEKTRALAB_KV` 已回读核对，`/api/health` 三项齐全。
+两条路径的判定用 node 单测（8 例）覆盖：CN 1103 → Gitee；CN 1093 → fl；US 1103 → GitHub；CN 1093 → Gitee 全量+补丁；US 1093 → GitHub 全量+补丁；CN 1092 → Gitee 全量、补丁 null；`/latest.json` 两档 mirror 正确。
 
 ## 未做
 
 - 未在真机安装（本机不能 `pm install`）；Activity/相册/通知/锁屏未验。
-- Gitee `v1.7.8fv` 资产（等令牌）。
 - 1092 → 1103 的补丁（1092 客户端走完整包）。
