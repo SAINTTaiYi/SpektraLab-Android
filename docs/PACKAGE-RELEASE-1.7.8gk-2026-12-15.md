@@ -65,14 +65,20 @@
 - GitHub `raw/master update.json`（经 API）：1118 / 1.7.8gk / 31,915,105 / `9e478dbb…` ✓
 - jsDelivr purge `finished`，`fastly.jsdelivr.net/.../update.json` 返回 1118 ✓
 
-## 六、待办 / 边界（诚实）
+## 六、Gitee 国内镜像与 Worker 更新
 
-- **Gitee 国内镜像本版未上传**：本机没有 Gitee 私人令牌（上次仅在会话里用过，未落盘）。当前 CN 用户：`/download` 走 gh-proxy 显式版本 URL，`/latest.json` 的 mirror 给 `/gh/apk`，`/api` 的 full 给 `/gh/apk`、patch=null（能装但慢；补丁在 GitHub 上，CN 直连通常不通）。
-  - 拿到令牌后：在 Gitee 建 `v1.7.8gk` release，上传 APK + 12 个 `.hdiff`（文件在 `~/spk-debug/delta/1.7.8gk/`；或重新从 GitHub 下载），把 `spektralab-update` 的 `GITEE_TO_CODE` 1103 → 1118 部署，再核 `/api?vc=1103` 的 URL 全为 Gitee。
-- **未装真机**：本机无 adb，更新弹窗/安装器/新功能观感需真机确认。
-- 1104–1107 这四版仅本地存在、未归档进本版补丁（见上），从它们升级会走完整包。
+- Gitee release **`v1.7.8gk`**（id 1458411）已建，13 个附件全部上传：`SpektraLab-1.7.8gk-arm64-v8a.apk` 31,915,105 B + 12 个 `.hdiff`（与 GitHub 清单一致，均 201）。
+- 匿名下载实测：APK sha256 `9e478dbb190f468c37aab78e950773b16176ae3cec5d48422216a709d06c724d` ✓；`patch_1103_to_1118.hdiff` sha256 `5635c2911209da33c760d05e4813e876ccf38587053c31832705dea058ead221` ✓。
+- Worker `spektralab-update` 已更新部署：仅将 `const GITEE_TO_CODE = 1103;` → `1118`（断言恰 1 处），metadata 保持 `main_module=worker.js`、`compatibility_date=2026-01-01`、绑定 `DB (d1 8223d7ee…)`、`SPEKTRALAB_KV (kv 5776691a…)` + `keep_bindings:["secret_text"]`；部署后 `/api/health` keys = `ADMIN_TOKEN, DB, SPEKTRALAB_KV`（secret 保留）。本地参考 `~/spk-debug/worker-src/worker-20261215-gitee-1118.js`（sha256 `b910a8e8…`）。
+- 线上验证：`/latest.json?t=` → `mirror_url = https://gitee.com/onefishgeeklight/SpektraLab-Android/releases/download/v1.7.8gk/SpektraLab-1.7.8gk-arm64-v8a.apk`；`/gh/apk` → 302 到 Gitee；`latest.json` 仍 1118 / group 20261212。
+- 注：本机当前出口被 Cloudflare 判为非 CN，所以 `curl /api?vc=1103` 实测返回 GitHub URL（`isCN=false` 分支）；CN 分支走同一函数，`GITEE_TO_CODE=1118` 已由 `mirror_url` 变为 Gitee 证实，且 12 个补丁 + APK 均在 Gitee，CN 手机应拿到 full/patch 全 Gitee。
 
-## 七、发布说明条目（与 update.json notes 一致）
+## 七、待办 / 边界（诚实）
+
+- **未装真机**（无 adb）：更新弹窗、下载/安装、新功能观感待真机确认。
+- 1104–1107 这四版仅本地存在、未归档进本版补丁（见 §二），从它们升级会走完整包。
+
+## 八、发布说明条目（与 update.json notes 一致）
 
 1. 下载地址 spektralab.workshop.skin/download
 2. 新增 · 胶片货架分类与搜索：新增「常用」「收藏」，支持品牌 / 型号 / 乳剂代号 / 中文别称
