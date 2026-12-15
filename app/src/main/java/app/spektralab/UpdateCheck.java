@@ -283,6 +283,7 @@ final class UpdateCheck {
         m.patchSha256 = a.patchSha256;
         m.patchSize = a.patchSize;
         m.patchFromCode = a.patchFromCode;
+        m.patchState = a.patchState;
         m.fullSize = a.fullSize > 0 ? a.fullSize : a.apkSize;
         m.meta = metaLine(a);
         m.headline = a.headline;
@@ -525,12 +526,14 @@ final class UpdateCheck {
         final String fullSha256, fullUrl, patchUrl, patchSha256, manualUrl;
         final long fullSize, patchSize;
         final int patchFromCode;
+        /** The Worker's reason when `patch` is null: not_archived / too_old / none. */
+        final String patchState;
 
         private Announcement(int code, String name, String url, String[] notes,
                              long apkSize, String updatedAt, String headline, String mirror,
                              String fullSha256, String fullUrl, long fullSize,
                              String patchUrl, String patchSha256, long patchSize, int patchFromCode,
-                             String manualUrl) {
+                             String patchState, String manualUrl) {
             this.versionCode = code;
             this.versionName = name;
             this.url = url;
@@ -546,6 +549,7 @@ final class UpdateCheck {
             this.patchSha256 = patchSha256;
             this.patchSize = patchSize;
             this.patchFromCode = patchFromCode;
+            this.patchState = patchState;
             this.manualUrl = manualUrl;
         }
 
@@ -610,10 +614,12 @@ final class UpdateCheck {
             final String updated = o.optString("updated_at", o.optString("buildDate", ""));
             final String headline = o.optString("headline", o.optString("summary", ""));
             final String mirror = o.optString("mirror_url", o.optString("url_mirror", ""));
+            final String patchState = o.optString("patchState", "");
             final String manual = o.optString("manualUrl",
                     o.optString("manual_url", "https://update.workshop.skin/download"));
             return new Announcement(code, name, url, notes, size, updated, headline, mirror,
-                    fullSha, fullUrl, size, patchUrl, patchSha, patchSize, patchFrom, manual);
+                    fullSha, fullUrl, size, patchUrl, patchSha, patchSize, patchFrom,
+                    patchState, manual);
         }
     }
 }

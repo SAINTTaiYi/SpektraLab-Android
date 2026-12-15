@@ -53,6 +53,16 @@ static void jxl_log(void*, jxl_severity sev, const char* msg)
   snprintf(g_jxl_message, sizeof(g_jxl_message), "%s", msg);
 }
 
+/// Leave a sentence behind for the engine's error text. LibRaw can only throw
+/// a numeric code, so the reason has to travel out of band.
+static void jxl_fail(const char* fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_jxl_message, sizeof(g_jxl_message), fmt, ap);
+  va_end(ap);
+}
+
 static unsigned jxl_scale_sample(unsigned u, unsigned target)
 {
   if (target == 0 || target == 65535u) return u;
@@ -90,7 +100,11 @@ void LibRaw::jxl_dng_load_raw()
   // LinearRaw (SamplesPerPixel 3) and CFA (1) are the shapes DNG 1.7 allows
   // for this compression.
   if (ifd->samples != 1 && ifd->samples != 3)
+  {
+    jxl_fail("this JPEG XL compression carries SamplesPerPixel=%u; only 1 (CFA)"
+             " and 3 (LinearRaw) are decoded here", unsigned(ifd->samples));
     throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
+  }
   if (libraw_internal_data.unpacker_data.tiff_samples != (unsigned)ifd->samples)
     throw LIBRAW_EXCEPTION_DECODE_RAW;            // a different IFD
   if (imgdata.idata.filters && ifd->samples > 1)
@@ -149,7 +163,15 @@ void LibRaw::jxl_dng_load_raw()
         info.bits_per_sample > 16 || info.width < 1 || info.height < 1 ||
         info.num_color_channels != int(cpp) || info.num_extra_channels != 0 ||
         info.num_frames != 1)
+    {
+      jxl_fail("this JPEG XL compression stream is not decodable here"
+               " (%dx%d, %d colour + %d extra channels, %d bits, %d exponent bits,"
+               " %d frames; the file says %u colours)",
+               info.width, info.height, info.num_color_channels,
+               info.num_extra_channels, info.bits_per_sample, info.exponent_bits,
+               info.num_frames, cpp);
       throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
+    }
 
     const INT64 pixBytes = INT64(info.width) * INT64(info.height) * INT64(cpp) * 2;
     if (pixBytes > cap) throw LIBRAW_EXCEPTION_TOOBIG;
@@ -221,6 +243,7 @@ if MARK not in body:
     edit(fp,
          '#include "../../internal/libraw_cxx_defs.h"\n',
          '#include "../../internal/libraw_cxx_defs.h"\n'
+         '#include <cstdarg>\n'
          '#include <cstdio>\n'
          '#include "jxl.h"\n')
     edit(fp,

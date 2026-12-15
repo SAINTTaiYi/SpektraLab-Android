@@ -4063,6 +4063,19 @@ public class MainActivity extends Activity {
     private String brandFilter = "all";
     private int formatIndex = 0;
     private final List<View> filmCards = new ArrayList<>();
+    /** 胶片带子上的搜索：一个归一化过的查询串，空 = 没在搜索。 */
+    private String filmQuery = "";
+    /** 这一趟真正拿去匹配的串（代号打错时换成相近的那个，见 `nearestFilmCode`）。 */
+    private String filmQueryUse = "";
+    /** 结果上面那句说明（零结果 / 按代号找 / 片库没有这支），空 = 不说。 */
+    private String filmSearchNote = "";
+    private android.widget.EditText filmSearchBox;
+    private TextView filmSearchCount;
+    private LinearLayout filmSearchRow;
+    /** 分类那条横滚；搜索时整条让位给 `filmSearchRow`（同高，不挤画布）。 */
+    private HorizontalScrollView brandScroll;
+    private Runnable filmSearchRunnable;
+    private boolean imeResizeInstalled;
     /** Real previews, per stock, from that stock's own render. A card never
      *  pretends to be a look the engine has not produced for this frame. */
     private final java.util.Map<String, Bitmap> filmThumbs =
@@ -4272,6 +4285,13 @@ public class MainActivity extends Activity {
      */
     private final java.util.ArrayList<Bitmap> liveOrphans = new java.util.ArrayList<>();
     /**
+     * Guards `liveOrphans` and the four live slot lists below. The live render
+     * thread calls `reuseLiveBitmap`/`flushLiveBitmaps`/`retireLive` while the
+     * UI thread calls `reuseLiveFramed` and `sweepLiveOrphans`; unsynchronised
+     * `ArrayList` mutation from both threads throws on either thread.
+     */
+    private final Object livePoolLock = new Object();
+    /**
      * 手指还在动的时候那一帧的长边。
      *
      * <p>**工作量就是像素数，所以这是整条实时预览最重要的一个数字。** 现场日志
@@ -4354,15 +4374,18 @@ public class MainActivity extends Activity {
      * (a Portra is both 彩色 and KODAK) and the counts do too: a tab counts the
      * cards the shelf would show under it, never the stocks.
      */
-    private static final String[] BRAND_IDS = {"all", "portrait", "color", "mono", "reversal", "cine",
+    private static final String[] BRAND_IDS = {"all", "common", "fav", "portrait", "color", "mono",
+            "reversal", "cine",
             "kodak", "fujifilm", "ilford", "cinestill", "other"};
-    private static final String[] BRAND_NAMES = {"全部", "人像", "彩色", "黑白", "反转", "电影",
+    private static final String[] BRAND_NAMES = {"全部", "常用", "收藏", "人像", "彩色",
+            "黑白", "反转", "电影",
             "KODAK", "FUJIFILM", "ILFORD", "CINESTILL", "其他"};
 
     /** A tab whose name is Chinese (the type tabs and `all`). */
     private static boolean cjkTab(String id) {
-        return "all".equals(id) || "color".equals(id) || "mono".equals(id)
-                || "reversal".equals(id) || "cine".equals(id) || "portrait".equals(id);
+        return "all".equals(id) || "common".equals(id) || "fav".equals(id)
+                || "color".equals(id) || "mono".equals(id) || "reversal".equals(id)
+                || "cine".equals(id) || "portrait".equals(id);
     }
 
     /**
@@ -4449,9 +4472,580 @@ public class MainActivity extends Activity {
             // 人像 is an extra lens on the shelf, not a partition: these cards
             // still answer to 「彩色」, and the four type tabs still sum to 全部.
             case "portrait": return isPortraitCard(cardId);
+            // **常用是一条按次数排的带子**（排序见 `rebuildFilmCards`）；收藏架
+            // 上放的是创意工坊的预设，不是胶片 —— 一张胶片卡都不在那里。
+            case "common":   return filmUseCount(cardId) > 0;
+            case "fav":      return false;
             default:         return filter.equals(brandOf(cardId));
         }
     }
+    // ------------------------------------------------- 货架：搜索 / 常用 / 收藏
+    //
+    // **搜索、常用、收藏都是这一条带子的状态，不是另外三个页面。** 记住的只有
+    // 三样：一个查询串、一张「用过多少次」的表（`ui/use:<卡片键>`），以及 ——
+    // 收藏架上放的不是胶片，是创意工坊里按过「□ 收藏」的预设（`Recipe.saved`）。
+
+    /** `recipe:` 前缀：收藏架那张卡的 tag，把预设和胶片分开。 */
+    private static final String RECIPE_CARD = "recipe:";
+
+    private static boolean isRecipeCardId(String id) {
+        return id != null && id.startsWith(RECIPE_CARD);
+    }
+
+    /**
+     * 片库里确实没有、但一定有人会来搜的那几支：{别名, 正式名}。
+     *
+     * <p>**说出来比搜不到好。** 蓝凤凰（Harman Phoenix 200 II）是 2025 年很红的
+     * 一支，片库里没有；一句「本机片库没有这支胶片」比一张空货架有用，也比拿
+     * 相近的胶片顶上去诚实。
+     *
+     * <p>**这张表只放真的没有的。** 红凤凰（Harman Phoenix 200）一直在片库里
+     * （`fotu:phoenix200`，上游原包的数据），它缺的是中文别名，不是胶片 —— 当初
+     * 把它放进来，搜索就理直气壮地说「本机片库没有这支」，比搜不到更糟。往这里
+     * 加一行之前，先去 `catalog.txt` 查一遍。
+     */
+    private static final String[][] FILM_ABSENT = {
+            {"蓝凤凰", "Harman Phoenix 200 II"},
+    };
+
+    /**
+     * 别称与乳剂代号：{别名, 目标}。目标按卡片的 id 前缀或品牌名匹配。
+     *
+     * <p>**只写确定的。** 每一行都是一个事实：柯达电影卷的 4 位乳剂编号
+     * （5203 = Vision3 50D、5207 = 250D、5213 = 200T、5219 = 500T、
+     * 5222 = Double-X），以及「炮塔」= Portra、「全能」= Ultramax。写错一行
+     * 比少写十行更糟 —— 说不准的时候要说「没有」，不能把别的胶片推给用户。
+     */
+    private static final String[][] FILM_ALIAS = {
+            {"5203", "kodak_vision3_50d"},
+            {"5207", "kodak_vision3_250d"},
+            {"5213", "kodak_vision3_200t"},
+            {"5219", "kodak_vision3_500t"},
+            {"5222", "kodak_double_x_5222"},
+            {"5263", "kodak_vision_500t_5263"},
+            {"炮塔", "kodak_portra_"},
+            {"全能", "kodak_ultramax_400"},
+            {"双x", "kodak_double_x_5222"},
+            {"xx", "kodak_double_x_5222"},
+            {"柯达", "kodak"},
+            {"富士", "fujifilm"},
+            {"伊尔福", "ilford"},
+            {"依尔福", "ilford"},
+            {"爱克发", "fotu:agfachrome"},
+            {"阿克发", "fotu:agfachrome"},
+            // **凤凰是红凤凰。** Harman Phoenix 200 是 35mm 的 C-41 彩负，片库里
+            // 就是上游那支 `phoenix200`（中文圈叫「红凤凰」）。目标是裸 id 加
+            // `fotu:` 前缀：这张卡只在一台引擎上有，卡片键带着前缀。
+            {"红凤凰", "fotu:phoenix200"},
+            {"凤凰", "fotu:phoenix200"},
+    };
+
+    /** 这一趟要装的一张卡；先收齐、排序、再装，所以记下来。 */
+    private static final class CardPlan {
+        final String id;
+        final String caption;
+        final int index;
+
+        CardPlan(String id, String caption, int index) {
+            this.id = id;
+            this.caption = caption;
+            this.index = index;
+        }
+    }
+
+    /** 查询串归一化：全角转半角、去掉空白与分隔符、小写。 */
+    private static String normFilmQuery(String raw) {
+        if (raw == null) return "";
+        final StringBuilder b = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); ++i) {
+            char c = raw.charAt(i);
+            if (c >= '\uFF01' && c <= '\uFF5E') c = (char) (c - 0xFEE0);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '-' || c == '_'
+                    || c == '/' || c == '.' || c == '·' || c == '　') continue;
+            b.append(c);
+        }
+        return b.toString().toLowerCase(java.util.Locale.US);
+    }
+
+    /**
+     * 4 位代号打错时的最近解：同一组数字换个位置（1259 ↔ 5219）。
+     *
+     * <p>**只在直中零结果时试一次**，而且货架上要说清楚是按哪个代号找的 ——
+     * 用户打的字和给出的答案不是同一个东西时，界面必须自己说出来。
+     */
+    private static String nearestFilmCode(String q) {
+        if (q == null || q.length() != 4) return null;
+        for (int i = 0; i < 4; ++i) {
+            if (q.charAt(i) < '0' || q.charAt(i) > '9') return null;
+        }
+        final char[] want = q.toCharArray();
+        java.util.Arrays.sort(want);
+        for (int i = 0; i < FILM_ALIAS.length; ++i) {
+            final String code = FILM_ALIAS[i][0];
+            if (code.length() != 4) continue;
+            final char[] have = code.toCharArray();
+            java.util.Arrays.sort(have);
+            if (java.util.Arrays.equals(want, have)) return code;
+        }
+        return null;
+    }
+
+    /** 片库里没有、但会有人来搜的那支的正式名；不是那几支就 null。 */
+    private static String absentFilmName(String q) {
+        // 一个字太宽（「蓝」不该说成 Phoenix）：这几个名字至少两个字才认。
+        if (q == null || q.length() < 2) return null;
+        for (int i = 0; i < FILM_ABSENT.length; ++i) {
+            final String alias = FILM_ABSENT[i][0];
+            if (alias.equals(q) || alias.startsWith(q) || q.startsWith(alias)) return FILM_ABSENT[i][1];
+        }
+        return null;
+    }
+
+    private boolean filmSearchActive() {
+        return filmQuery != null && !filmQuery.isEmpty();
+    }
+
+    /** 一张卡要不要出现在这一趟里：搜索优先，其次才是分类。 */
+    private boolean cardWanted(String cardId) {
+        if (filmSearchActive()) return filmSearchHits(cardId);
+        return matchesFilter(cardId, brandFilter);
+    }
+
+    /** 这张卡的型号名（第一引擎 `filmLabels`、第二引擎 `fotuNames`），用来搜。 */
+    private String cardNameFor(String cardId) {
+        if (cardId == null) return "";
+        if (cardId.startsWith(FotuFilm.PREFIX)) {
+            final String fid = FotuFilm.idOf(cardId);
+            final int k = fotuIds.indexOf(fid);
+            return k >= 0 && k < fotuNames.size() ? fotuNames.get(k) : fid;
+        }
+        final int i = filmIds.indexOf(cardId);
+        if (i >= 0 && i < filmLabels.size()) return filmLabels.get(i);
+        // 共有的片子以第一引擎的 id 出现在货架上；它也可能只在第二引擎的目录里。
+        final int k = fotuIds.indexOf(cardId);
+        return k >= 0 && k < fotuNames.size() ? fotuNames.get(k) : cardId;
+    }
+
+    /** 这张卡是哪个厂的（「富士」「柯达」这样的搜寻要它）。 */
+    private String brandWordFor(String cardId) {
+        if (cardId != null && cardId.startsWith(FotuFilm.PREFIX)) {
+            final String b = FOTU_BRAND.get(cardId);
+            return b == null ? "" : b;
+        }
+        final String b = brandOf(cardId);
+        return "other".equals(b) ? "" : b;
+    }
+
+    /**
+     * 一张卡命不命中这次搜索：型号名、id、品牌名、别称/代号表，四样都看。
+     *
+     * <p>别称按前缀双向匹配（「炮塔4」也算「炮塔400」）；目标是 id 前缀或品牌
+     * 前缀，所以「富士」能落到 `fujifilm_*` 和 `fotu:` 那些裸 id 上。
+     */
+    private boolean filmSearchHits(String cardId) {
+        final String q = filmQueryUse;
+        if (q == null || q.isEmpty()) return true;
+        final String id = normFilmQuery(cardKeyFor(cardId));
+        final String name = normFilmQuery(cardNameFor(cardId));
+        final String brand = normFilmQuery(brandWordFor(cardId));
+        if (name.contains(q) || id.contains(q) || brand.contains(q)) return true;
+        for (int i = 0; i < FILM_ALIAS.length; ++i) {
+            final String alias = FILM_ALIAS[i][0];
+            if (!(alias.startsWith(q) || q.startsWith(alias))) continue;
+            // **目标也要归一化。** 比的是去掉了 `_` 的 id（`kodakportra400`），
+            // 拿原始目标（`kodak_portra_`）去比前缀是永远不中的。
+            final String target = normFilmQuery(FILM_ALIAS[i][1]);
+            final String twin = isFotuStock(cardId) ? null : fotuTwinOf(cardId);
+            final String twinId = twin == null ? null : normFilmQuery(twin);
+            if (!(id.startsWith(target) || brand.startsWith(target)
+                    || (twinId != null && twinId.startsWith(target)))) continue;
+            // **剩下的那几个字要收窄。** 「炮塔」是整族，「炮塔8」只是 Portra 800。
+            if (q.length() <= alias.length()) return true;
+            final String rest = q.substring(alias.length());
+            if (id.contains(rest) || name.contains(rest)
+                    || (twinId != null && twinId.contains(rest))) return true;
+        }
+        return false;
+    }
+
+    /** 「常用」的次数；按卡片键记，两支引擎共有的片子只算一支。 */
+    private int filmUseCount(String cardId) {
+        if (cardId == null || cardId.isEmpty()) return 0;
+        try {
+            return getSharedPreferences("ui", MODE_PRIVATE).getInt("use:" + cardKeyFor(cardId), 0);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private void noteFilmUse(String cardId) {
+        if (cardId == null || cardId.isEmpty()) return;
+        try {
+            final android.content.SharedPreferences p = getSharedPreferences("ui", MODE_PRIVATE);
+            final String k = "use:" + cardKeyFor(cardId);
+            p.edit().putInt(k, p.getInt(k, 0) + 1).apply();
+        } catch (Throwable t) {
+            DebugSink.text("shelf", "use count: " + t);
+        }
+        // 分类条上的数字就是它自己算的，所以顺手重排一遍。
+        rebuildBrandRow();
+    }
+
+    /** 创意工坊里按过「□ 收藏」的预设数 —— 收藏架上放的就是它们。 */
+    private int savedRecipeCount() {
+        int n = 0;
+        try {
+            for (Recipe r : Recipe.shelf(this)) if (r != null && r.saved) ++n;
+        } catch (Throwable t) {
+            DebugSink.text("recipe", "favorites: " + t);
+        }
+        return n;
+    }
+
+    /** 最后一排不满就补空位：weight=1 的卡片会自己撑满整行。 */
+    private void padShelfRow() {
+        if (filmCols <= 1 || filmGridRow == null) return;
+        while (filmGridRow.getChildCount() < filmCols) {
+            filmGridRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        }
+    }
+
+    /** 货架上的一句话（没结果、按代号找、片库没有这支、还没用过）。 */
+    private void shelfNotice(String text) {
+        if (filmCardStrip == null || text == null || text.isEmpty()) return;
+        final TextView note = label(text, 9.5f, UI_FAINT, tfHan);
+        note.setMaxLines(3);
+        note.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if (filmCols > 1) {
+            // 网格里它自己占一整行；下一条 `addFilmCard` 会另起一行。
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            note.setPadding(0, dp(6), dp(12), dp(6));
+            row.addView(note, new LinearLayout.LayoutParams(-1, -2));
+            filmCardStrip.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            filmGridRow = null;
+            return;
+        }
+        note.setPadding(dp(2), dp(4), dp(14), dp(4));
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.gravity = android.view.Gravity.CENTER_VERTICAL;
+        filmCardStrip.addView(note, lp);
+    }
+
+    /** 收藏这一趟：只装预设卡，一张胶片卡都不装。 */
+    private void favShelfOnly() {
+        rebuildRecipeCards();
+        padShelfRow();
+        updateFilmSelection();
+        if (filmScroll != null) filmScroll.scrollTo(0, 0);
+        markFile("shelf fav recipes=" + filmCards.size());
+    }
+
+    /**
+     * **收藏架：创意工坊的预设，不是胶片。**
+     *
+     * <p>一张卡就是一个 `Recipe`（按过「□ 收藏」的那些，最新的在前），封面用
+     * 它自己的四色样、底部是它的编号（R-014）。点一下把它套到画布上。
+     */
+    private void rebuildRecipeCards() {
+        final java.util.List<Recipe> favs = new java.util.ArrayList<>();
+        try {
+            for (Recipe r : Recipe.shelf(this)) {
+                if (r != null && r.saved) favs.add(r);
+            }
+        } catch (Throwable t) {
+            DebugSink.text("recipe", "favorite shelf: " + t);
+        }
+        java.util.Collections.sort(favs, (a, b) -> Long.compare(b.ts, a.ts));
+        if (favs.isEmpty()) {
+            shelfNotice(Lang.t("在创意工坊里按一下收藏，预设就会出现在这里"));
+            return;
+        }
+        for (int i = 0; i < favs.size(); ++i) addRecipeCard(favs.get(i));
+    }
+
+    private void addRecipeCard(final Recipe r) {
+        final boolean rail = filmCols == 2;
+        final int cardImgH;
+        final int cardNameH;
+        if (rail) {
+            cardImgH = dp(88);
+            cardNameH = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+        } else {
+            final int innerH = Math.max(2, shelfCellH - dp(2));
+            cardImgH = Math.max(1, Math.round(innerH * CARD_IMG_DP / (CARD_IMG_DP + CARD_NAME_DP)));
+            cardNameH = Math.max(1, innerH - cardImgH);
+        }
+        final LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setTag(RECIPE_CARD + r.id);
+        card.setBackground(cardBorder(false));
+        card.setPadding(dp(1), dp(1), dp(1), dp(1));
+
+        // 封面：这张预设自己的四色样。不画胶片盒 —— 它不是一支胶片。
+        final android.widget.FrameLayout cover = new android.widget.FrameLayout(this);
+        cover.setBackgroundColor(UI_GROUND);
+        final LinearLayout bands = new LinearLayout(this);
+        bands.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] cols = r.swatches == null || r.swatches.length < 4
+                ? new int[]{UI_LINE, UI_RULE, UI_FAINT, UI_MUTED} : r.swatches;
+        for (int i = 0; i < 4; ++i) {
+            final View band = new View(this);
+            band.setBackgroundColor(cols[i]);
+            bands.addView(band, new LinearLayout.LayoutParams(0, -1, 1f));
+        }
+        cover.addView(bands, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        final String code = r.code == null ? "" : r.code.trim();
+        if (!code.isEmpty()) {
+            final View scrim = new View(this);
+            scrim.setBackgroundColor(0x66000000);
+            final android.widget.FrameLayout.LayoutParams slp =
+                    new android.widget.FrameLayout.LayoutParams(-1, dp(13));
+            slp.gravity = android.view.Gravity.BOTTOM;
+            cover.addView(scrim, slp);
+            final TextView mark = label(code, 6.5f, 0xFFF7F5EF, tfMono);
+            mark.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            mark.setPadding(dp(3), 0, dp(3), 0);
+            final android.widget.FrameLayout.LayoutParams mlp =
+                    new android.widget.FrameLayout.LayoutParams(-1, dp(13));
+            mlp.gravity = android.view.Gravity.BOTTOM;
+            cover.addView(mark, mlp);
+        }
+        card.addView(cover, new LinearLayout.LayoutParams(-1, cardImgH));
+
+        final TextView name = label(recipeCardTitle(r), rail ? 11f : 7.5f, UI_INK, tfHan);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setBackgroundColor(UI_PAPER);
+        name.setPadding(dp(5), dp(3), dp(4), dp(1));
+        name.setGravity(rail ? android.view.Gravity.CENTER_VERTICAL : android.view.Gravity.TOP);
+        card.addView(name, new LinearLayout.LayoutParams(-1, cardNameH));
+        card.setContentDescription(name.getText());
+        card.setClickable(true);
+        card.setOnClickListener(v -> applyRecipeFromShelf(r));
+        addShelfCard(card);
+        filmCards.add(card);
+    }
+
+    /** 预设卡上那两行：名字，以及它用的胶片。 */
+    private static String recipeCardTitle(Recipe r) {
+        if (r == null) return "";
+        final String t = r.title == null ? "" : r.title.trim();
+        final String base = r.base == null ? "" : r.base.trim();
+        if (!t.isEmpty()) return base.isEmpty() ? t : t + "\n" + base;
+        final String code = r.code == null ? "" : r.code.trim();
+        return code.isEmpty() ? (r.filmId == null ? "" : r.filmId) : code;
+    }
+
+    /**
+     * 套用收藏架上的一个预设。
+     *
+     * <p>走的就是编辑器里那条路：`armedLook` 把九个数（或整份 look）写进这张
+     * 照片的 look，`applyLook` 再落到字段上 —— 和「在创意工坊套用」逐字相同，
+     * 只是不用先回相册。
+     */
+    private void applyRecipeFromShelf(Recipe r) {
+        if (r == null) return;
+        if (sourceUri == null || session == null) {
+            showInAppToast(Lang.t("先导入一张照片，再套用预设"));
+            return;
+        }
+        try {
+            armedRecipe = r;
+            final Look lk = armedLook(captureLook());
+            applyLook(lk);
+            saveLookIntoFrames();
+            noteFilmUse(lk.filmStock != null && !lk.filmStock.isEmpty() ? lk.filmStock : r.filmId);
+            renderImage();
+            CrashTrail.markNow(this, "recipe:shelf " + r.id);
+            showInAppToast(Lang.f("已套用 · %1$s", r.title));
+        } catch (Throwable t) {
+            DebugSink.text("recipe", "shelf apply: " + t);
+            showInAppToast(Lang.t("套用失败") + " · " + t);
+        }
+    }
+
+    /** 放大镜：13 dp 的圆柄，画出来的，不靠字体里有没有这个字。 */
+    private static final class SearchGlyph extends View {
+        private final android.graphics.Paint p =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+
+        SearchGlyph(android.content.Context c) {
+            super(c);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            if (canvas == null) return;
+            final float w = getWidth(), h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            final float r = Math.max(2f, w * 0.28f);
+            final float cx = w * 0.44f, cy = h * 0.5f - r * 0.28f;
+            p.setColor(UI_MUTED);
+            p.setStrokeWidth(Math.max(1f, w * 0.085f));
+            canvas.drawCircle(cx - r * 0.3f, cy - r * 0.3f, r, p);
+            canvas.drawLine(cx + r * 0.5f, cy + r * 0.5f, cx + r * 1.9f, cy + r * 1.9f, p);
+        }
+    }
+
+    /** 分类条最左那个入口：点开就把整条换成输入行。 */
+    private View filmSearchEntry() {
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        box.addView(new SearchGlyph(this), new LinearLayout.LayoutParams(dp(15), dp(38)));
+        final TextView word = label("搜索", 8.5f, UI_MUTED, tfHan);
+        word.setPadding(0, 0, dp(16), 0);
+        box.addView(word, new LinearLayout.LayoutParams(-2, dp(38)));
+        box.setClickable(true);
+        box.setContentDescription(Lang.t("搜索胶片"));
+        box.setOnClickListener(v -> enterFilmSearch());
+        return box;
+    }
+
+    /** 搜索行：放大镜 · 输入框（带一条 1 dp 底线）· 命中数 · ×。 */
+    private LinearLayout buildFilmSearchRow() {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.addView(new SearchGlyph(this), new LinearLayout.LayoutParams(dp(15), dp(38)));
+
+        final android.widget.FrameLayout field = new android.widget.FrameLayout(this);
+        filmSearchBox = new android.widget.EditText(this);
+        filmSearchBox.setBackground(null);
+        filmSearchBox.setSingleLine(true);
+        filmSearchBox.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        filmSearchBox.setTextColor(UI_INK);
+        filmSearchBox.setHintTextColor(UI_FAINT);
+        filmSearchBox.setHint(Lang.t("搜索 · 炮塔 / 5219 / 蓝凤凰"));
+        filmSearchBox.setTypeface(tfBody);
+        filmSearchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        filmSearchBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        filmSearchBox.setPadding(dp(6), 0, dp(6), dp(2));
+        filmSearchBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                onFilmQueryChanged(e == null ? "" : e.toString());
+            }
+        });
+        field.addView(filmSearchBox, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        final View rule = new View(this);
+        rule.setBackgroundColor(UI_RULE);
+        final android.widget.FrameLayout.LayoutParams ruleLp =
+                new android.widget.FrameLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        ruleLp.gravity = android.view.Gravity.BOTTOM;
+        field.addView(rule, ruleLp);
+        row.addView(field, new LinearLayout.LayoutParams(0, dp(38), 1f));
+
+        filmSearchCount = label("", 8.5f, UI_FAINT, tfMono);
+        filmSearchCount.setGravity(android.view.Gravity.CENTER);
+        filmSearchCount.setPadding(dp(6), 0, dp(6), 0);
+        filmSearchCount.setMinWidth(dp(20));
+        row.addView(filmSearchCount, new LinearLayout.LayoutParams(-2, dp(38)));
+
+        final TextView close = label("×", 15f, UI_MUTED, tfBody);
+        close.setGravity(android.view.Gravity.CENTER);
+        close.setPadding(dp(8), 0, dp(12), 0);
+        close.setContentDescription(Lang.t("关闭搜索"));
+        close.setOnClickListener(v -> exitFilmSearch());
+        row.addView(close, new LinearLayout.LayoutParams(-2, dp(38)));
+        return row;
+    }
+
+    private void onFilmQueryChanged(String raw) {
+        final String q = normFilmQuery(raw);
+        if (q.equals(filmQuery)) return;
+        filmQuery = q;
+        if (filmSearchRunnable != null) uiHandler.removeCallbacks(filmSearchRunnable);
+        filmSearchRunnable = this::rebuildFilmCards;
+        // 每敲一个字都重装一百多张卡会卡手：等手指停 150 ms 再装。
+        uiHandler.postDelayed(filmSearchRunnable, 150);
+    }
+
+    /**
+     * **搜索占的是分类那条带子的位置。** 同一个 38 dp 槽位、只换可见性，所以
+     * 这一页的总高一点不变（`PANEL_CAP_DP` 正好是 46 + 38 + 111 + 35）。
+     */
+    private void enterFilmSearch() {
+        if (filmSearchRow == null || brandScroll == null) return;
+        filmQuery = "";
+        filmQueryUse = "";
+        filmSearchNote = "";
+        if (filmSearchBox != null) filmSearchBox.setText("");
+        if (filmSearchCount != null) filmSearchCount.setText("");
+        brandScroll.setVisibility(View.GONE);
+        filmSearchRow.setVisibility(View.VISIBLE);
+        installImeResize();
+        if (filmSearchBox != null) {
+            filmSearchBox.requestFocus();
+            final android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(filmSearchBox,
+                    android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        }
+        rebuildFilmCards();
+        markFile("shelf search on");
+    }
+
+    private void exitFilmSearch() {
+        filmQuery = "";
+        filmQueryUse = "";
+        filmSearchNote = "";
+        if (filmSearchRunnable != null) {
+            uiHandler.removeCallbacks(filmSearchRunnable);
+            filmSearchRunnable = null;
+        }
+        if (filmSearchBox != null) {
+            filmSearchBox.setText("");
+            filmSearchBox.clearFocus();
+            final android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(filmSearchBox.getWindowToken(), 0);
+        }
+        if (filmSearchCount != null) filmSearchCount.setText("");
+        if (filmSearchRow != null) filmSearchRow.setVisibility(View.GONE);
+        if (brandScroll != null) brandScroll.setVisibility(View.VISIBLE);
+        rebuildFilmCards();
+        markFile("shelf search off");
+    }
+
+    /**
+     * **键盘起来时把编辑区让开。** Android 15 起强制 edge-to-edge，窗口不再为
+     * IME 缩小，而竖屏的胶片页长在屏幕最底下 —— 搜索输入行会整块被盖住。这里
+     * 把 IME 的高度折成 `editorRoot` 的下内边距，等于自己做一次 adjustResize；
+     * 不消费任何 inset，键盘收起时自动复原。
+     */
+    private void installImeResize() {
+        if (imeResizeInstalled) return;
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        if (getWindow() == null) return;
+        final View root = getWindow().getDecorView();
+        if (root == null) return;
+        try {
+            imeResizeInstalled = true;
+            root.setOnApplyWindowInsetsListener((v, ins) -> {
+                applyImeInset(ins.getInsets(android.view.WindowInsets.Type.ime()).bottom);
+                return v.onApplyWindowInsets(ins);
+            });
+            root.requestApplyInsets();
+        } catch (Throwable t) {
+            DebugSink.text("shelf", "ime listener: " + t);
+        }
+    }
+
+    private void applyImeInset(int ime) {
+        if (editorRoot == null) return;
+        final int nav = uiRoot == null ? 0 : uiRoot.getPaddingBottom();
+        final int want = Math.max(0, ime - nav);
+        if (editorRoot.getPaddingBottom() == want) return;
+        editorRoot.setPadding(editorRoot.getPaddingLeft(), editorRoot.getPaddingTop(),
+                editorRoot.getPaddingRight(), want);
+        editorRoot.requestLayout();
+    }
+
     // **One card per gate, in the gates' own order.** This used to be a
     // separate ladder (36/24/65/56/56/70/84/120/170) that only resembled the
     // gates: 6x8 had no card, 6x12 and 6x17 were 120/170, and 56 appeared twice
@@ -15349,7 +15943,8 @@ public class MainActivity extends Activity {
      */
     static Look lookFor(Recipe r, Look base) {
         final Look lk = base != null ? base : new Look();
-        if (r != null && r.lookJson != null && !r.lookJson.isEmpty()) {
+        final boolean hadLook = r != null && r.lookJson != null && !r.lookJson.isEmpty();
+        if (hadLook) {
             try {
                 final org.json.JSONObject o = new org.json.JSONObject(r.lookJson);
                 final Look stored = lookFromJson(o);
@@ -15369,9 +15964,14 @@ public class MainActivity extends Activity {
             lk.cameraEv = r.ev;
             lk.grainAmount = r.grain;
             lk.halationAmount = r.halation;
-            lk.viewTemperature = r.tempK;
-            lk.viewContrast = r.contrast;
-            lk.viewSaturation = r.sat;
+            // **The three sliders travel on their field's own scale** for a row
+            // filed since the look existed; a legacy row stored the ±100
+            // sliders themselves. A look that failed to parse still means the
+            // former -- its numbers were written by the same code.
+            final float slider = hadLook ? 100f : 1f;
+            lk.viewTemperature = r.tempK * slider;
+            lk.viewContrast = r.contrast * slider;
+            lk.viewSaturation = r.sat * slider;
             lk.printLatitude = r.latitude;
         }
         return lk;
@@ -15683,6 +16283,157 @@ public class MainActivity extends Activity {
                 if (libraryShown) refreshLibrary();
             });
         }, "export-stamps").start();
+    }
+
+    /**
+     * 02 / 单卷档案: delete the photographs the user picked.
+     *
+     * <p>An export is the file in `Pictures/SpektraLab` and the `ui/exp_`
+     * record that named its film; a frame is a chip in the strip (its file
+     * stays). Both are removed here, then the album is rescanned so both 02
+     * surfaces show the new list before `done` runs.
+     */
+    private void deleteLibraryItems(final java.util.List<Library.Item> items, final Runnable done) {
+        if (items == null || items.isEmpty()) {
+            if (done != null) done.run();
+            return;
+        }
+        if (batchExportRunning || photoOpens.active() != null || exportInFlight()) {
+            showInAppToast("正在处理照片，稍后再删除");
+            if (done != null) done.run();
+            return;
+        }
+        int ok = 0, failed = 0;
+        final java.util.LinkedHashSet<String> deletedNames = new java.util.LinkedHashSet<>();
+        final java.util.ArrayList<Integer> frameIdx = new java.util.ArrayList<>();
+        for (Library.Item it : items) {
+            if (it == null) continue;
+            if ("export".equals(it.source)) {
+                if (deleteExportFile(it)) {
+                    ok++;
+                    if (it.name != null && !it.name.isEmpty()) deletedNames.add(it.name);
+                } else {
+                    failed++;
+                }
+            } else {
+                int at = -1;
+                for (int i = 0; i < frames.size(); ++i) {
+                    final Frame f = frames.get(i);
+                    if (f == null) continue;
+                    if (it.sid != 0L && f.sid == it.sid) { at = i; break; }
+                    if (it.uri != null && it.uri.equals(f.uri)) at = i;
+                }
+                if (at >= 0 && !frameIdx.contains(at)) frameIdx.add(at);
+                else failed++;
+            }
+        }
+        if (!frameIdx.isEmpty()) {
+            frameIdx.sort(java.util.Collections.reverseOrder());
+            for (int at : frameIdx) {
+                final int before = frames.size();
+                removeFrame(at);
+                if (frames.size() < before) ok++;
+                else failed++;
+            }
+        }
+        if (!deletedNames.isEmpty()) {
+            final android.content.SharedPreferences.Editor ed =
+                    getSharedPreferences("ui", MODE_PRIVATE).edit();
+            for (String name : deletedNames) {
+                ed.remove("exp_" + name);
+                exportStamps.remove(name);
+                exportStampsChecked.remove(name);
+            }
+            ed.apply();
+        }
+        if (ok > 0) refreshLibrary();
+        if (failed == 0) showInAppToast(Lang.f("已删除 %d 张照片", ok));
+        else showInAppToast(Lang.f("已删除 %d 张，%d 张没能删除", ok, failed));
+        try { DebugSink.text("library", "deleted ok=" + ok + " failed=" + failed); }
+        catch (Throwable t) { CrashTrail.markNow(this, "delete log threw " + t); }
+        if (done != null) done.run();
+    }
+
+    /** Remove one export from 相册: file first, MediaStore row fallback. */
+    private boolean deleteExportFile(final Library.Item it) {
+        if (it == null || it.uri == null) return false;
+        final android.net.Uri u = it.uri;
+        boolean gone = false;
+        String path = null;
+        try {
+            if ("file".equals(u.getScheme())) {
+                path = u.getPath();
+                if (path == null) return false;
+                final java.io.File f = new java.io.File(path);
+                if (!f.exists()) gone = true;
+                else gone = f.delete();
+                if (gone) {
+                    try {
+                        android.media.MediaScannerConnection.scanFile(
+                                this, new String[]{path}, null, null);
+                    } catch (Throwable t) { DebugSink.text("library", "scan deleted: " + t); }
+                }
+            } else {
+                gone = getContentResolver().delete(u, null, null) > 0;
+                path = getFilePathFromUri(u);
+            }
+        } catch (Throwable t) {
+            DebugSink.text("library", "delete export: " + t);
+        }
+        if (!gone && path != null && !path.isEmpty()) {
+            gone = deleteStoreRowByPath(path);
+            if (gone) {
+                try { new java.io.File(path).delete(); }
+                catch (Throwable t) { DebugSink.text("library", "delete file after store: " + t); }
+            }
+        }
+        return gone;
+    }
+
+    /** The provider may still own the row when a direct file delete refused. */
+    private boolean deleteStoreRowByPath(final String path) {
+        final String name = new java.io.File(path).getName();
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                final android.net.Uri images =
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                final android.database.Cursor c = getContentResolver().query(images,
+                        new String[]{android.provider.MediaStore.MediaColumns._ID},
+                        android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                                + android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                        new String[]{name, "Pictures/SpektraLab/"}, null);
+                if (c != null) {
+                    try {
+                        if (c.moveToFirst()) {
+                            final android.net.Uri row = android.content.ContentUris.withAppendedId(
+                                    images, c.getLong(0));
+                            return getContentResolver().delete(row, null, null) > 0;
+                        }
+                    } finally { c.close(); }
+                }
+            } catch (Throwable t) {
+                DebugSink.text("library", "delete store by name: " + t);
+            }
+        }
+        try {
+            final android.net.Uri files = android.provider.MediaStore.Files.getContentUri("external");
+            final android.database.Cursor c = getContentResolver().query(files,
+                    new String[]{android.provider.MediaStore.MediaColumns._ID},
+                    android.provider.MediaStore.MediaColumns.DATA + "=?",
+                    new String[]{path}, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        final android.net.Uri row = android.content.ContentUris.withAppendedId(
+                                files, c.getLong(0));
+                        return getContentResolver().delete(row, null, null) > 0;
+                    }
+                } finally { c.close(); }
+            }
+        } catch (Throwable t) {
+            DebugSink.text("library", "delete store row: " + t);
+        }
+        return false;
     }
 
     private void refreshLibrary() {
@@ -16267,6 +17018,10 @@ public class MainActivity extends Activity {
                 openLibraryShared(item, source);
             }
 
+            @Override public void deleteItems(java.util.List<Library.Item> items, Runnable done) {
+                deleteLibraryItems(items, done);
+            }
+
             @Override public void onToggleTheme() {
                 final boolean next = !darkTheme;
                 applyPalette(next);
@@ -16297,6 +17052,11 @@ public class MainActivity extends Activity {
                         + " canvas=" + (canvasFrame == null ? "-" : frames.indexOf(canvasFrame)));
                 CrashTrail.markNow(MainActivity.this, "recipe:armed " + r.id);
                 DebugSink.text("recipe", "armed " + r.id + " · " + r.title);
+            }
+
+            @Override public android.graphics.Bitmap developRecipe(
+                    Recipe r, android.graphics.Bitmap src, int px) {
+                return MainActivity.this.developRecipe(r, src, px);
             }
 
             @Override public void onSettings() {
@@ -18330,7 +19090,202 @@ public class MainActivity extends Activity {
 
 
 
+    // ── a develop that is not the canvas ───────────────────────────────────
+
+    /**
+     * Non-null only while 〔developRecipe〕 has borrowed the fields.
+     *
+     * <p>`assignLookFields` writes a recipe's numbers into the same fields the
+     * canvas reads -- that is the whole point, the builders stay single-source --
+     * so anything that captures the state meanwhile gets the snapshot from
+     * before the swap instead of the recipe's.
+     */
+    private volatile Look recipeHold;
+
+    /** One develop at a time. A second request is dropped, never queued. */
+    private final java.util.concurrent.atomic.AtomicBoolean recipeDeveloping =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * **Develop one recipe onto a photograph, off the canvas.**
+     *
+     * <p>The workshop's compare strip needs *this preset* developed on *that*
+     * photograph, and the phone reading it has neither an export of the picture
+     * nor the frame it came from -- only the compressed original the strip
+     * carries. Until now the right half was a ColorMatrix guess at the grade,
+     * and at a preset's own numbers (camera EV +4, optical temperature +10.4)
+     * that guess carried a **negative blue gain**: the half came out solid
+     * yellow, (255,255,1) measured corner to corner.
+     *
+     * <p>So the develop is real, at {@code px} on the long edge: the same
+     * builders the canvas and the export use, with the fields borrowed for the
+     * duration under the render mutex and put back afterwards. Measured at
+     * 720 px on this device: 55 ms of engine time on the first engine, 0.4-0.6 s
+     * end to end on the second.
+     *
+     * @return the developed bitmap (the caller owns it), or null when this
+     *         install cannot develop it -- no look, a legacy LUT id, a render
+     *         already running, no engine, or the host refusing.
+     */
+    public android.graphics.Bitmap developRecipe(Recipe r,
+            android.graphics.Bitmap src, int px) {
+        if (r == null || src == null || src.isRecycled() || px < 32) return null;
+        final Look recipe;
+        try {
+            recipe = lookFor(r, null);
+        } catch (Throwable t) {
+            DebugSink.text("recipe-dev", (r.id == null ? "?" : r.id) + " look: " + t);
+            return null;
+        }
+        if (recipe == null || recipe.filmStock == null || recipe.filmStock.isEmpty()
+                || recipe.filmStock.startsWith("lut:")) return null;
+        // **Never wait behind a picture.** The plate keeps its 「正在冲印…」 and
+        // asks again the next time it is drawn, which is a few frames away.
+        if (rendering || fotuBusy() || wbDecoding) return null;
+        if (!recipeDeveloping.compareAndSet(false, true)) return null;
+        final boolean fotu = isFotuStock(recipe.filmStock);
+        final boolean rawBefore = isRawFile;
+        // **Say "a render is running" while the fields are borrowed.** A canvas
+        // render that started now would read the recipe's stock and medium; the
+        // two flags are what every entry point already honours, and the develop
+        // is 0.4-0.6 s -- inside the 180 s a `fotuBusy` claim is good for.
+        final boolean renderBefore = rendering;
+        final boolean fotuBefore = fotuRendering;
+        rendering = true;
+        fotuRendering = true;
+        fotuBusySince = nowMs();
+        android.graphics.Bitmap out = null;
+        final long t0 = nowMs();
+        try {
+            synchronized (renderMutex) {
+                final Look saved = captureLook();
+                recipeHold = saved;
+                try {
+                    assignLookFields(recipe);
+                    // **A compare strip is a print, not a broadcast.** The stamp,
+                    // the rebate, the framing and the date belong to a finished
+                    // file; the strip's own left half has none of them.
+                    sptvOn = false;
+                    isRawFile = false;
+                    pushViewAdjust();
+                    pushViewCurves();
+                    out = fotu ? developFotuStrip(recipe, src, px)
+                               : developSpkStrip(recipe, src, px);
+                } finally {
+                    assignLookFields(saved);
+                    isRawFile = rawBefore;
+                    pushViewAdjust();
+                    pushViewCurves();
+                    recipeHold = null;
+                }
+            }
+        } catch (Throwable t) {
+            recipeHold = null;
+            DebugSink.text("recipe-dev", (r.id == null ? "?" : r.id) + " threw " + t);
+        } finally {
+            rendering = renderBefore;
+            fotuRendering = fotuBefore;
+            recipeDeveloping.set(false);
+        }
+        DebugSink.text("recipe-dev", (r.id == null ? "?" : r.id)
+                + (fotu ? " fotu" : " spk") + " " + px + "px " + (nowMs() - t0) + " ms"
+                + (out == null ? " FAILED" : " " + out.getWidth() + "x" + out.getHeight()));
+        return out;
+    }
+
+    /** The second engine: a JPEG in, a JPEG out, the same call the canvas makes. */
+    private android.graphics.Bitmap developFotuStrip(Look recipe,
+            android.graphics.Bitmap src, int px) {
+        final String id = FotuFilm.idOf(recipe.filmStock);
+        final String medium = fotuMediumFor(id);
+        java.io.File tmp = null;
+        java.io.File out = null;
+        java.io.FileOutputStream fo = null;
+        try {
+            tmp = new java.io.File(getCacheDir(), "cmp-src-" + System.currentTimeMillis() + ".jpg");
+            fo = new java.io.FileOutputStream(tmp);
+            src.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, fo);
+            fo.close();
+            fo = null;
+            // The strip is a print: no rebate, no watermark, q0.92.
+            out = fotuDevelopFrom(tmp.getAbsolutePath(), id, medium, px, "cmp",
+                    true, "jpg", false, "", 0.92f);
+            if (out == null || !out.isFile() || out.length() <= 0) return null;
+            return android.graphics.BitmapFactory.decodeFile(out.getAbsolutePath());
+        } catch (Throwable t) {
+            DebugSink.text("recipe-dev", id + "/" + medium + ": " + t);
+            return null;
+        } finally {
+            if (fo != null) try { fo.close(); } catch (Throwable t) {
+                DebugSink.text("recipe-dev", "cmp src close: " + t);
+            }
+            if (tmp != null) tmp.delete();
+            if (out != null) out.delete();
+        }
+    }
+
+    /** The first engine: the canvas' own open/render/copy, on a session of its own. */
+    private android.graphics.Bitmap developSpkStrip(Look recipe,
+            android.graphics.Bitmap src, int px) {
+        SpektraLabEngine.Session s = null;
+        try {
+            if (engine == null) {
+                synchronized (ENGINE_CREATE_LOCK) {
+                    if (engine == null) ensureEngine();
+                }
+            }
+            if (engine == null) return null;
+            s = engine.openOpaqueBitmap(src);
+            if (s == null) return null;
+            // Not `force`: a session the ledger has not seen sends every key
+            // anyway, and forcing would clear the canvas' own ledger and make its
+            // next frame resend `film_stock` (which throws the negative cache).
+            applyParamsTo(s, recipe.filmStock, recipe.printStock, px, "sRGB");
+            final int[] dims = s.renderBegin("full");
+            if (dims == null || dims.length < 2 || dims[0] <= 0 || dims[1] <= 0) return null;
+            final int w = dims[0], h = dims[1];
+            final android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            final int band = Math.max(1, Math.min(h, 256));
+            final int[] rows = new int[w * band];
+            for (int y = 0; y < h; y += band) {
+                final int n = Math.min(band, h - y);
+                if (s.copyArgbRange(rows, y, n) != w * n) {
+                    bmp.recycle();
+                    return null;
+                }
+                bmp.setPixels(rows, 0, w, 0, y, w, n);
+            }
+            try { s.renderEnd(); } catch (Throwable t) {
+                DebugSink.text("recipe-dev", "renderEnd: " + t);
+            }
+            return bmp;
+        } catch (Throwable t) {
+            DebugSink.text("recipe-dev", "spk: " + t);
+            return null;
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable t) {
+                DebugSink.text("recipe-dev", "session close: " + t);
+            }
+        }
+    }
+
     private Look captureLook() {
+        // **A develop that is not the canvas must never be filed as a frame.**
+        // `developRecipe` writes the recipe's numbers into these very fields for
+        // the length of one develop, and a capture that lands in that window
+        // would file the recipe's film and paper into whatever frame is open.
+        // It reads the snapshot taken before the swap instead; a copy, because
+        // the callers mutate what they are handed (`resetNewFrameFraming`).
+        final Look held = recipeHold;
+        if (held != null) {
+            try {
+                return lookFromJson(lookToJson(held));
+            } catch (Throwable t) {
+                DebugSink.text("recipe-dev", "hold copy: " + t);
+                return held;
+            }
+        }
         final Look look = new Look();
         look.filmStock = filmStock;
         look.printStock = printStock;
@@ -18551,9 +19506,17 @@ public class MainActivity extends Activity {
      *  while the render used 1.40 is worse than no slider. `setBarProgress`
      *  goes through `onProgressChanged`, so the number and the field move
      *  together. */
-    private void applyLook(Look look) {
-        if (look == null) return;
-        final String engineBefore = shelfEngine;
+    /**
+     * **Only the fields, none of the page.**
+     *
+     * <p>The look, written into the fields the engine builders read -- film,
+     * paper, the shoot-side switches, the view layer, the second engine's own
+     * knobs -- with no view touched, no native push and no panel rebuilt. Split
+     * out of `applyLook` so a develop that is not the canvas (the workshop's
+     * compare strip) can borrow the very same numbers on a worker thread
+     * without a second copy of this list existing to drift from it.
+     */
+    private void assignLookFields(Look look) {
         filmStock = look.filmStock;
         // Older builds stored 3D-LUT modes in the film-stock field. Those ids
         // are not profile filenames and must never be sent to spk_open.
@@ -18566,7 +19529,6 @@ public class MainActivity extends Activity {
         // quietly chose an engine before the user had: the switch showed SPK
         // selected, the cards started developing, and the first-tap sheet could
         // never appear ("我刚导入新照片就给我自己选了 spk 引擎").
-        if (filmStock != null) shelfEngine = isFotuStock(filmStock) ? "fotu" : "spk";
         printStock = look.printStock;
         // **The border belongs to this photograph, and it lands first.**
         // Everything below this point repaints panels, and a single
@@ -18579,7 +19541,6 @@ public class MainActivity extends Activity {
         // harmless; not having them here is not.
         pfKind = look.pfKind == null ? "none" : look.pfKind;
         frameTemplate = look.frameTemplate == null ? "" : look.frameTemplate;
-        FrameTemplate.forget();
         pfCamera = "mediumFormatBack".equals(look.pfCamera) ? "mediumFormatBack" : "panoramic";
         pfFrames = Math.max(1, Math.min(4, look.pfFrames));
         pfMargin = look.pfMargin > 0f ? look.pfMargin : 3f;
@@ -18603,7 +19564,6 @@ public class MainActivity extends Activity {
         }
         printExposure = look.printExposure;
         meterMethod = sanitizeMeter(look.meterMethod);
-        refreshMeterChip();
         grainAmount = look.grainAmount;
         // **This line was missing until now.** `filmStrength` has been
         // persisted and mixed into the canvas since 1.7.4j, but the look's
@@ -18618,8 +19578,6 @@ public class MainActivity extends Activity {
         captureSharpenRadius = look.captureSharpenRadius;
         lensDistortion = look.lensDistortion;
         denoiseStrength = look.denoiseStrength;
-        applyCaptureSharpen(false);
-        applyDenoise(false);
         halationAmount = look.halationAmount;
         glareAmount = look.glareAmount;
         highlightRoom = look.highlightRoom;
@@ -18630,7 +19588,6 @@ public class MainActivity extends Activity {
         hlRoom = look.hlRoom;
         printLatitude = Math.max(0, Math.min(4, look.printLatitude));
         refreshLatitude();
-        if (printBody != null) printBody.post(this::gateLatitude);
         halationBoost = look.halationBoost;
         halationScatter = look.halationScatter;
         scatterRadius = look.scatterRadius;
@@ -18638,7 +19595,6 @@ public class MainActivity extends Activity {
         viewTemperature = look.viewTemperature;
         viewTint = look.viewTint;
         neutralR = look.neutralR; neutralG = look.neutralG; neutralB = look.neutralB;
-        cancelNeutralPick();
         viewExposure = look.viewExposure;
         viewContrast = look.viewContrast;
         viewBrightness = look.viewBrightness;
@@ -18662,8 +19618,6 @@ public class MainActivity extends Activity {
         wbTint = look.wbTint;
         wbUserMul = look.wbMul == null ? null : look.wbMul.clone();
         Probe.log("wb", "look-apply mul=" + Probe.mul(wbUserMul) + " preset=" + wbPreset);
-        refreshViewPanel();
-        pushViewAdjust();
         geometryTurns = look.geometryTurns;
         geometryRotation = look.geometryRotation;
         geometryCropW = look.geometryCropW;
@@ -18710,10 +19664,8 @@ public class MainActivity extends Activity {
         frameNumber = look.frameNumber;
         pfKind = look.pfKind == null ? "none" : look.pfKind;
         frameTemplate = look.frameTemplate == null ? "" : look.frameTemplate;
-        FrameTemplate.forget();
         pfCamera = "mediumFormatBack".equals(look.pfCamera) ? "mediumFormatBack" : "panoramic";
         pfFrames = Math.max(1, Math.min(4, look.pfFrames));
-        refreshPfRows();
         pfMargin = look.pfMargin > 0f ? look.pfMargin : 3f;
         pfFx = look.pfFx;
         pfFy = look.pfFy;
@@ -18733,8 +19685,6 @@ public class MainActivity extends Activity {
         // **Who put the switches back.** Nothing else in the app writes these
         // two except the knobs above, so if a report says they went to zero on
         // their own, the trail says whether a look did it.
-        CrashTrail.mark(this, "di look " + (digitalIntermediate ? 1 : 0)
-                + " bc " + (diBlueComp ? 1 : 0));
         outputCctf = look.outputCctf;
         hueCorrection = look.hueCorrection;
         shadowRolloff = look.shadowRolloff;
@@ -18825,12 +19775,7 @@ public class MainActivity extends Activity {
         fotuGrainR = look.fotuGrainR;
         fotuGrainG = look.fotuGrainG;
         fotuGrainB = look.fotuGrainB;
-        if (fotuFilmGrainMark != null) fotuFilmGrainMark.setLit(fotuFilmGrain);
-        if (fotuPrinterMark != null) fotuPrinterMark.setLit(fotuPrinter > 0.5f);
-        if (fotuLocalToneMark != null) fotuLocalToneMark.setLit(fotuLocalTone > 0.5f);
         // One state, two switches: the 边框 page's 开启片边 and this row.
-        if (fotuRebateMark != null) fotuRebateMark.setLit(overscanOn);
-        if (overscanMark != null) overscanMark.setLit(overscanOn);
         fotuPreflash = look.fotuPreflash;
         fotuFringe = look.fotuFringe;
         fotuHalation = look.fotuHalation;
@@ -18863,6 +19808,44 @@ public class MainActivity extends Activity {
         // threads; rebuilding a page from there is view surgery off the main
         // thread. A restored look leaves the two switches until the page is next
         // opened, which is what it did before the pages existed.
+        // The colour layer's own page: the stamp's copy and its four cards.
+        // **The look's film may belong to the other engine.** A preset carries
+        // a film; if that film is developed by the engine the shelf is not on,
+        // the switch has to say so and every preview has to be re-rendered --
+        // they were the previous engine's pictures of the same subjects.
+    }
+
+    /**
+     * The look, applied: the fields first, then everything the page shows.
+     *
+     * <p>`assignLookFields` runs to completion before any refresh -- a refresh
+     * that threw used to leave the assignments below it unrun, which is how a
+     * previous photograph's print frame kept being drawn over the next one.
+     * The engine switch and the shelf's cache are the two things the fields
+     * alone do not decide, so they follow here.
+     */
+    private void applyLook(Look look) {
+        if (look == null) return;
+        final String engineBefore = shelfEngine;
+        assignLookFields(look);
+        if (filmStock != null) shelfEngine = isFotuStock(filmStock) ? "fotu" : "spk";
+        FrameTemplate.forget();
+        refreshMeterChip();
+        applyCaptureSharpen(false);
+        applyDenoise(false);
+        if (printBody != null) printBody.post(this::gateLatitude);
+        cancelNeutralPick();
+        refreshViewPanel();
+        pushViewAdjust();
+        FrameTemplate.forget();
+        refreshPfRows();
+        CrashTrail.mark(this, "di look " + (digitalIntermediate ? 1 : 0)
+                + " bc " + (diBlueComp ? 1 : 0));
+        if (fotuFilmGrainMark != null) fotuFilmGrainMark.setLit(fotuFilmGrain);
+        if (fotuPrinterMark != null) fotuPrinterMark.setLit(fotuPrinter > 0.5f);
+        if (fotuLocalToneMark != null) fotuLocalToneMark.setLit(fotuLocalTone > 0.5f);
+        if (fotuRebateMark != null) fotuRebateMark.setLit(overscanOn);
+        if (overscanMark != null) overscanMark.setLit(overscanOn);
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             for (Runnable r : fotuRefreshers) r.run();
             refreshFotuPush();
@@ -18883,7 +19866,6 @@ public class MainActivity extends Activity {
         setBarProgress(dateInsetYBar, 0f, 200f, dateInsetY);
         refreshKnob();
         refreshEdgeGroups();
-        // The colour layer's own page: the stamp's copy and its four cards.
         refreshSptvRows();
         refreshEdgeCards();
         for (int i = 0; i < FORMAT_MM.length; ++i) {
@@ -18893,10 +19875,6 @@ public class MainActivity extends Activity {
         refreshFormatFoot();
         refreshPaperLabel();
         refreshViewLock();
-        // **The look's film may belong to the other engine.** A preset carries
-        // a film; if that film is developed by the engine the shelf is not on,
-        // the switch has to say so and every preview has to be re-rendered --
-        // they were the previous engine's pictures of the same subjects.
         refreshEngineSwitch();
         if (!shelfEngine.equals(engineBefore)) {
             stopPrefetch();
@@ -21448,7 +22426,7 @@ public class MainActivity extends Activity {
 
         // **分类条不动。** 网格长在它下面，它一个像素都不挪 —— 所以两种形状
         // 读起来是同一张货架，只是多铺了几行。
-        final HorizontalScrollView brandScroll = new HorizontalScrollView(this);
+        brandScroll = new HorizontalScrollView(this);
         brandScroll.setHorizontalScrollBarEnabled(false);
         brandScroll.setFillViewport(false);
         brandRow = new LinearLayout(this);
@@ -21456,6 +22434,11 @@ public class MainActivity extends Activity {
         brandRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         brandScroll.addView(brandRow, new android.widget.FrameLayout.LayoutParams(-2, dp(38)));
         panel.addView(brandScroll, new LinearLayout.LayoutParams(-1, dp(38)));
+        // **同一个 38 dp 槽位，两种内容。** 搜索行与分类条一样高、只换可见性，
+        // 所以这一页的总高一点不变（`PANEL_CAP_DP` 正好是 46 + 38 + 111 + 35）。
+        filmSearchRow = buildFilmSearchRow();
+        filmSearchRow.setVisibility(View.GONE);
+        panel.addView(filmSearchRow, new LinearLayout.LayoutParams(-1, dp(38)));
 
         filmScroll = new HorizontalScrollView(this);
         filmScroll.setHorizontalScrollBarEnabled(false);
@@ -21545,6 +22528,8 @@ public class MainActivity extends Activity {
      *  counting it twice would put a number on the tab that the shelf cannot
      *  show. */
     private int brandCount(String brand) {
+        // 收藏架上放的是预设：数的是创意工坊里按过「□ 收藏」的那些行。
+        if ("fav".equals(brand)) return savedRecipeCount();
         int n = 0;
         for (int i = 0; i < filmIds.size(); ++i) {
             final String id = filmIds.get(i);
@@ -21561,11 +22546,17 @@ public class MainActivity extends Activity {
     private void rebuildBrandRow() {
         if (brandRow == null) return;
         brandRow.removeAllViews();
+        // 搜索入口在最左：它是这条带子的一个功能，不是第 14 个分类。
+        brandRow.addView(filmSearchEntry(), new LinearLayout.LayoutParams(-2, dp(38)));
         for (int i = 0; i < BRAND_IDS.length; ++i) {
             final String id = BRAND_IDS[i];
             final int count = brandCount(id);
-            if (count == 0) continue;
-            TextView tab = label(BRAND_NAMES[i] + " " + count,
+            // **常用与收藏永远在。** 它们是两个入口：计数为零时也在才有意义
+            // （点进去会说怎么把东西放进去），而「攒够三条才出现」的按钮等于没有。
+            if (count == 0 && !"common".equals(id) && !"fav".equals(id)) continue;
+            // **名字先翻，再拼计数。** 直接拼整串要靠碎片表去替换；这两个新名字
+            // 不该为此在碎片表里加一条「收藏」—— 那会顺手改掉「已收藏 · X」。
+            TextView tab = label(Lang.t(BRAND_NAMES[i]) + " " + count,
                     8.5f, id.equals(brandFilter) ? UI_BLUE : UI_MUTED,
                     cjkTab(id) ? tfHan : tfBody);
             tab.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -22211,7 +23202,20 @@ public class MainActivity extends Activity {
         filmCards.clear();
         filmCardImages.clear();
         filmGridRow = null;
-        addFilmCard("original", "原图", -1);
+        // **收藏是预设架，不是胶片架。** 分类条上的「收藏」列的是创意工坊里
+        // 按过「□ 收藏」的那些预设 —— 这一趟装的是另一种卡（`addRecipeCard`），
+        // 一张胶片卡都不会出现在这里。
+        if ("fav".equals(brandFilter) && !filmSearchActive()) {
+            favShelfOnly();
+            return;
+        }
+        // 搜的是胶片名，不是「原图」，所以搜索时不装它。
+        if (!filmSearchActive()) addFilmCard("original", "原图", -1);
+        // **这一趟按哪个串筛。** 正常就是输入框里那个；代号打错时会在下面
+        // 零结果那一段里被换成相近的那个，再筛一遍。
+        filmQueryUse = filmQuery;
+        filmSearchNote = "";
+        final java.util.List<CardPlan> plan = new java.util.ArrayList<>();
         // **One row, both engines.** The first engine's shelf keeps its order --
         // it is the order the app has always had -- and the second engine's own
         // films follow, by brand, with the ones it shares with the first engine
@@ -22224,17 +23228,17 @@ public class MainActivity extends Activity {
         if (!preferFotu) {
             for (int i = 0; i < filmIds.size(); ++i) {
                 final String id = filmIds.get(i);
-                if (!matchesFilter(id, brandFilter)) continue;
-                addFilmCard(id, cardCaption(i), i);
+                if (!cardWanted(id)) continue;
+                plan.add(new CardPlan(id, cardCaption(i), i));
             }
             for (int i = 0; i < fotuIds.size(); ++i) {
                 final String fid = fotuIds.get(i);
                 if (fotuMerged(fid)) continue;
                 final String id = FotuFilm.PREFIX + fid;
-                if (!matchesFilter(id, brandFilter)) continue;
+                if (!cardWanted(id)) continue;
                 // Index -2 marks "not a filmIds entry"; the id carries the stock, so
                 // nothing has to be looked up.
-                addFilmCard(id, fotuCardCaption(i), -2);
+                plan.add(new CardPlan(id, fotuCardCaption(i), -2));
             }
         } else {
             // The second engine first: the shared stock ids it can develop
@@ -22245,43 +23249,92 @@ public class MainActivity extends Activity {
             for (int i = 0; i < filmIds.size(); ++i) {
                 final String id = filmIds.get(i);
                 if (fotuTwinOf(id) == null) continue;
-                if (!matchesFilter(id, brandFilter)) continue;
-                addFilmCard(id, cardCaption(i), i);
+                if (!cardWanted(id)) continue;
+                plan.add(new CardPlan(id, cardCaption(i), i));
             }
             for (int i = 0; i < fotuIds.size(); ++i) {
                 final String fid = fotuIds.get(i);
                 if (fotuMerged(fid)) continue;
                 final String id = FotuFilm.PREFIX + fid;
-                if (!matchesFilter(id, brandFilter)) continue;
-                addFilmCard(id, fotuCardCaption(i), -2);
+                if (!cardWanted(id)) continue;
+                plan.add(new CardPlan(id, fotuCardCaption(i), -2));
             }
             for (int i = 0; i < filmIds.size(); ++i) {
                 final String id = filmIds.get(i);
                 if (fotuTwinOf(id) != null) continue;
-                if (!matchesFilter(id, brandFilter)) continue;
-                addFilmCard(id, cardCaption(i), i);
+                if (!cardWanted(id)) continue;
+                plan.add(new CardPlan(id, cardCaption(i), i));
             }
         }
-        if (filmCols > 1 && filmGridRow != null) {
-            // 最后一排不满就补空位：weight=1 的卡片会自己撑满整行。
-            while (filmGridRow.getChildCount() < filmCols) {
-                filmGridRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        // **先收齐、再排、再装。** 搜索的结果就在 `plan` 里（筛在循环里做了，
+        // 见 `cardWanted`）；零结果时才换成「按相近的代号再找一遍」或一句说明。
+        java.util.List<CardPlan> shown = plan;
+        if (filmSearchActive()) {
+            if (plan.isEmpty()) {
+                // **直中零结果，先试两件事。** 4 位代号打错（1259 ↔ 5219 是同一
+                // 组数字换了位置）按相近的那个再找一遍；片库里确实没有的（蓝凤凰 =
+                // Harman Phoenix 200 II）就说没有，不拿别的胶片顶。
+                final String near = nearestFilmCode(filmQuery);
+                if (near != null) {
+                    filmQueryUse = near;
+                    filmSearchNote = Lang.f("%1$s 不是片库里的代号 · 按相近的 %2$s 找",
+                            filmQuery, near);
+                    shown = new java.util.ArrayList<>();
+                    for (int i = 0; i < filmIds.size(); ++i) {
+                        final String id = filmIds.get(i);
+                        if (!cardWanted(id)) continue;
+                        shown.add(new CardPlan(id, cardCaption(i), i));
+                    }
+                    for (int i = 0; i < fotuIds.size(); ++i) {
+                        final String fid = fotuIds.get(i);
+                        if (fotuMerged(fid)) continue;
+                        final String id = FotuFilm.PREFIX + fid;
+                        if (!cardWanted(id)) continue;
+                        shown.add(new CardPlan(id, fotuCardCaption(i), -2));
+                    }
+                } else {
+                    final String absent = absentFilmName(filmQuery);
+                    filmSearchNote = absent != null
+                            ? Lang.f("%1$s = %2$s · 本机片库没有这支胶片", filmQuery, absent)
+                            : Lang.f("没有找到「%1$s」· 试试「炮塔」「5219」「portra」", filmQuery);
+                }
             }
+            shelfNotice(filmSearchNote);
+        } else if ("common".equals(brandFilter) && !plan.isEmpty()) {
+            // 常用：用得多的在前；次数相同就保持货架原本的次序（稳定排序）。
+            java.util.Collections.sort(plan, (a, b) ->
+                    Integer.compare(filmUseCount(b.id), filmUseCount(a.id)));
         }
+        if (shown.isEmpty() && filmSearchNote.isEmpty()) {
+            shelfNotice("common".equals(brandFilter)
+                    ? Lang.t("还没用过任何胶片 · 选过一支就会排在这里")
+                    : Lang.t("这里还没有胶片 · 换个分类看看"));
+        }
+        for (int i = 0; i < shown.size(); ++i) {
+            final CardPlan c = shown.get(i);
+            addFilmCard(c.id, c.caption, c.index);
+        }
+        if (filmSearchCount != null) {
+            filmSearchCount.setText(filmSearchActive() ? String.valueOf(shown.size()) : "");
+        }
+        padShelfRow();
         updateFilmSelection();
         // Rebuilding is a deliberate act (import, brand switch): restore where
         // the user was looking rather than snapping back to the first card.
         // A grid scrolls the column, not a strip: restoring scrollX there is a
         // no-op, and the right thing to keep is the column's own scrollY.
         if (filmCols <= 1 && filmScroll != null) {
-            filmScroll.post(() -> filmScroll.scrollTo(keepScroll, 0));
+            // 搜索从第一条结果开始，而不是这条带子上次停的地方。
+            final int to = filmSearchActive() ? 0 : keepScroll;
+            filmScroll.post(() -> filmScroll.scrollTo(to, 0));
         }
         try {
             DebugSink.text("film-shelf", "films=" + filmIds.size() + " cards=" + filmCards.size()
                     + " brand=" + brandFilter + " thumbs=" + filmThumbs.size()
                     + " cols=" + filmCols + " land=" + landscapeMode
                     + " strip=" + filmCardStrip.getWidth()
-                    + " row=" + (filmGridRow == null ? -1 : filmGridRow.getWidth()));
+                    + " row=" + (filmGridRow == null ? -1 : filmGridRow.getWidth())
+                    + " q=" + filmQuery + " hits=" + filmCardStrip.getChildCount());
         } catch (Throwable ignored) { }
     }
 
@@ -22305,7 +23358,7 @@ public class MainActivity extends Activity {
             final Object tag = filmCards.get(i).getTag();
             if (!(tag instanceof String)) continue;
             final String id = (String) tag;
-            if ("original".equals(id)) continue;
+            if ("original".equals(id) || isRecipeCardId(id)) continue;
             final android.view.View box = filmCardImages.get(id);
             if (!(box instanceof android.view.ViewGroup)) continue;
             final boolean have = filmThumbs.containsKey(thumbKey(id))
@@ -22366,7 +23419,7 @@ public class MainActivity extends Activity {
             final Object tag = filmCards.get(i).getTag();
             if (!(tag instanceof String)) continue;
             final String id = (String) tag;
-            if ("original".equals(id)) continue;
+            if ("original".equals(id) || isRecipeCardId(id)) continue;
             if (!engineHasFor(id, passEngine)) continue;
             if (filmThumbs.containsKey(thumbKey(cardKeyFor(id)))) continue;
             ++missing;
@@ -22919,6 +23972,8 @@ public class MainActivity extends Activity {
             showInAppToast(otherEngineNote());
             return;
         }
+        // 常用：每选一次记一笔（按卡片键，两支引擎共有的片子只算一支）。
+        noteFilmUse(id);
         // **A card that gave up gets its next attempt from the tap.** Picking it
         // renders the canvas (which seeds the card through `cacheFilmThumb`), and
         // clearing the counter puts it back in the background queue as well.
@@ -34564,7 +35619,7 @@ public class MainActivity extends Activity {
             // `original` is not a stock: it has no profile, and asking for one
             // threw `no profile 'original'` on the first card of every pass,
             // which cost a retry round and a log line per launch.
-            if ("original".equals(id)) continue;
+            if ("original".equals(id) || isRecipeCardId(id)) continue;
             if (!engineHasFor(id, passEngine)) continue;
             final String key = cardKeyFor(id);
             if (adoptDiskThumb(key, id)) continue;
@@ -35005,7 +36060,7 @@ public class MainActivity extends Activity {
                         ? targetPaper
                         : (printStock != null && printIds.contains(printStock)
                                 ? printStock : "kodak_portra_endura");
-                applyParams(stock, cardPaper, prefetchEdge);
+                applyParamsTo(session, stock, cardPaper, 0, previewSpace, false, true);
                 // `live` honours preview_long_edge (800 here); `preview` is a
                 // fixed 3400 px and made every card an export-sized print.
                 final int[] dims = s.renderBegin("live");
@@ -37029,12 +38084,24 @@ public class MainActivity extends Activity {
         r.ts = System.currentTimeMillis();
         r.featured = true;
         r.mine = true;
-        r.ev = lk.cameraEv;
-        r.grain = lk.grainAmount;
-        r.halation = lk.halationAmount;
-        r.tempK = lk.viewTemperature;
-        r.contrast = lk.viewContrast;
-        r.sat = lk.viewSaturation;
+        // **Every number on the scale its own field is written in.**
+        //
+        // `tempK` / `contrast` / `sat` are the ±100 optical sliders and those
+        // fields are the -1..1 they are documented as; storing the slider
+        // itself is what made the ledger print 7000 K for a +10.4 shift, and
+        // what handed the compare strip's ColorMatrix a warm factor above 1 --
+        // a negative blue gain, the half that came out solid yellow.
+        //
+        // `ev` / `grain` / `halation` are an EV and two multipliers, and the
+        // clamps below are the controls' own ranges -- the same numbers the
+        // worker's schema now accepts (it held ±3 / 0..1 until 1.7.8gd, which
+        // is why a +4.00 preset was filed as +3.00).
+        r.ev = Math.max(-4f, Math.min(4f, lk.cameraEv));
+        r.grain = Math.max(0f, Math.min(2f, lk.grainAmount));
+        r.halation = Math.max(0f, Math.min(4f, lk.halationAmount));
+        r.tempK = lk.viewTemperature / 100f;
+        r.contrast = lk.viewContrast / 100f;
+        r.sat = lk.viewSaturation / 100f;
         r.latitude = lk.printLatitude;
         // **The whole look, minus the frame's own decisions.** Crop, 片边,
         // 印刷边框, 画框, 日期, 漏光 and the frame number are what the next
@@ -40316,13 +41383,43 @@ public class MainActivity extends Activity {
 
     private static final class SourceInspection {
         final boolean readable, raw;
-        final String name, path, unsupported;
+        final String name, path, unsupported, notPhoto;
         final int[] size;
         SourceInspection(boolean readable, boolean raw, String name, String path,
                          String unsupported, int[] size) {
-            this.readable = readable; this.raw = raw; this.name = name; this.path = path;
-            this.unsupported = unsupported; this.size = size;
+            this(readable, raw, name, path, unsupported, null, size);
         }
+        SourceInspection(boolean readable, boolean raw, String name, String path,
+                         String unsupported, String notPhoto, int[] size) {
+            this.readable = readable; this.raw = raw; this.name = name; this.path = path;
+            this.unsupported = unsupported; this.notPhoto = notPhoto; this.size = size;
+        }
+    }
+
+    /**
+     * A rough "this is not a photograph" test, by extension first and MIME
+     * second. RAW names are never matched: the lists hold only the formats a
+     * system picker hands over by mistake -- a document or a video reached the
+     * decoder and failed as E-1107/E-9000 (SL-261215-9B62, SL-261215-F673).
+     */
+    private String obviousNonPhoto(Uri uri, String name) {
+        final String lower = name == null ? "" : name.toLowerCase(java.util.Locale.US);
+        final String[] video = {".mp4", ".mov", ".mkv", ".avi", ".3gp", ".webm", ".m4v", ".ts"};
+        for (String e : video) if (lower.endsWith(e)) return "视频 " + e;
+        final String[] docs = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".pp", ".pdf", ".txt", ".md",
+                ".csv", ".json", ".xml", ".zip", ".rar", ".7z", ".apk", ".opus", ".mp3", ".flac",
+                ".wav", ".m4a"};
+        for (String e : docs) if (lower.endsWith(e)) return "文件 " + e;
+        String type = null;
+        try { type = getContentResolver().getType(uri); }
+        catch (RuntimeException typeFail) { DebugSink.text("import-type", "getType " + typeFail); }
+        if (type != null) {
+            if (type.startsWith("video/") || type.startsWith("audio/")) return type;
+            if (type.equals("application/pdf") || type.startsWith("application/vnd.openxmlformats")
+                    || type.startsWith("application/msword") || type.equals("application/zip"))
+                return type;
+        }
+        return null;
     }
 
     private final PhotoWork.Opens<FrameOpen> photoOpens = new PhotoWork.Opens<>();
@@ -40395,6 +41492,9 @@ public class MainActivity extends Activity {
         for (String ext : new String[]{".heic.raw", ".iiq", ".mos"}) {
             if (lower.endsWith(ext)) return new SourceInspection(true, false, name, null, ext, null);
         }
+        final String notPhoto = obviousNonPhoto(uri, name);
+        if (notPhoto != null)
+            return new SourceInspection(true, false, name, null, null, notPhoto, null);
         // **The extension is a claim; the first bytes are the file.** A `.dng`
         // that is really a JPEG or a HEIF (a camera's "RAW" in some modes, or a
         // file a transfer tool renamed) used to be routed to LibRaw, whose
@@ -40563,6 +41663,12 @@ public class MainActivity extends Activity {
             return;
         }
         final String fileName = inspected.name;
+        if (inspected.notPhoto != null) {
+            final String why = Lang.f("这不是照片：%s（请选择照片或 RAW 文件）", inspected.notPhoto);
+            finishFrameOpen(open, why);
+            if (open.batchDone == null) showInAppToast(why);
+            return;
+        }
         if (inspected.unsupported != null) {
             final String why = "[E-1107] 暂不支持 " + inspected.unsupported + " 格式";
             finishFrameOpen(open, why);
@@ -40605,6 +41711,7 @@ public class MainActivity extends Activity {
         fotuSourcePath = null;
         fotuSourcePathFor = null;
         fotuSourceDead = null;
+        liveParamEdge = 0;
         fotuGeneration++;
         retirePrewarm();
         forgetStrengthPair();
@@ -40621,6 +41728,11 @@ public class MainActivity extends Activity {
         // flag goes with it -- the canvas is about to hold unrefined pixels.
         previewFlow.reset();
         previewFlowFotu.reset();
+        // A refine owed to the previous photograph must not run on this one.
+        pendingRefine = false;
+        gestureEdited = false;
+        gestureDrewFrame = false;
+        uiHandler.removeCallbacks(pendingRefinePass);
         // **The previous photograph's dimensions are not this one's.**
         // `originalAspect()` prefers `importedWidth` when it is set, and only
         // the RAW path ever set it. So a RAW followed by a JPEG kept the RAW's
@@ -42781,7 +43893,7 @@ public class MainActivity extends Activity {
 
     private boolean applyParamsTo(SpektraLabEngine.Session target, String stock, String paper,
                                   int longEdge, String space) {
-        return applyParamsTo(target, stock, paper, longEdge, space, false);
+        return applyParamsTo(target, stock, paper, longEdge, space, false, false);
     }
 
     /**
@@ -42804,6 +43916,16 @@ public class MainActivity extends Activity {
      */
     private boolean applyParamsTo(SpektraLabEngine.Session target, String stock, String paper,
                                   int longEdge, String space, boolean force) {
+        return applyParamsTo(target, stock, paper, longEdge, space, force, false);
+    }
+
+    /**
+     * @param keepEngineEdge do not state `preview_long_edge` at all: a shelf
+     *     card is drawn through the canvas session, and its 256 px pass used
+     *     to rewrite the live lane's edge and throw the canvas' tier away.
+     */
+    private boolean applyParamsTo(SpektraLabEngine.Session target, String stock, String paper,
+                                  int longEdge, String space, boolean force, boolean keepEngineEdge) {
         if (force) {
             // Cold bookkeeping, not a behaviour change: with an empty ledger
             // every key differs and the loop below sends all of them.
@@ -42893,8 +44015,14 @@ public class MainActivity extends Activity {
         // shelf asking for 384 used to throw away the canvas' 1080 for a card
         // nobody was looking at -- and the first live frame after it paid to
         // rebuild both.
+        // **The caller's edge wins; `liveParamEdge` is only a fallback.** The
+        // old rule let the last drag frame's edge (1680) override every later
+        // `renderImage` (1792/1920), so the canvas stayed at the drag size and
+        // the release refine never refined -- and a card's 256 px pass stated
+        // 1680 and reset the live tier although it asked for a cheap card.
         int statedEdge = longEdge;
-        if (target == session && liveParamEdge > 0) statedEdge = liveParamEdge;
+        if (keepEngineEdge) statedEdge = 0;
+        else if (target == session && statedEdge <= 0 && liveParamEdge > 0) statedEdge = liveParamEdge;
         if (statedEdge > 0) kv.put("preview_long_edge", Integer.toString(statedEdge));
         kv.put("print_exposure", f("%.2f", printExposure));
         kv.put("grain_amount", f("%.3f", wireGrain(stock)));
@@ -43308,6 +44436,7 @@ public class MainActivity extends Activity {
 
     private void requestLivePreview() {
         if (batchExportRunning || photoOpens.active() != null) return;
+        gestureEdited = true;
         // **The second engine does have a cheaper tier**: the 800 px frame its
         // own panel drags with, about a fifth of a second. The 光学 page used to
         // get nothing at all -- the picture only arrived on release.
@@ -43367,8 +44496,10 @@ public class MainActivity extends Activity {
             liveThread.setDaemon(true);
             liveThread.start();
         }
-        liveWanted = true;
-        synchronized (liveLock) { liveLock.notifyAll(); }
+        synchronized (liveLock) {
+            liveWanted = true;
+            liveLock.notifyAll();
+        }
     }
 
     /**
@@ -43384,6 +44515,11 @@ public class MainActivity extends Activity {
         liveSlot.incrementAndGet();
         liveWanted = false;
         gestureDown = false;
+        // A full render or a frame change is about to read the current fields:
+        // an owed refine is either running now or superseded by that pass.
+        pendingRefine = false;
+        gestureEdited = false;
+        uiHandler.removeCallbacks(pendingRefinePass);
         // **Not `spk_cancel` here.** This runs when a full render is about to
         // start or the photograph is changing; the engine may well be idle, and
         // cancelling a live frame it is still drawing would be answered by the
@@ -43407,6 +44543,7 @@ public class MainActivity extends Activity {
     private void onGestureDown() {
         gestureDown = true;
         gestureDrewFrame = false;
+        gestureEdited = false;
         uiHandler.removeCallbacks(refinePass);
         if (RT_LATEST_WINS) liveSlot.incrementAndGet();
     }
@@ -43436,21 +44573,27 @@ public class MainActivity extends Activity {
             if (since < LIVE_MIN_GAP_MS) {
                 try { Thread.sleep(LIVE_MIN_GAP_MS - since); } catch (InterruptedException e) { return; }
             }
-            liveWanted = false;
-            if (!RT_LATEST_WINS) {
-                // The old behaviour, kept so a bisect can tell the two apart.
-            } else if (liveRequestSlot != liveSlot.get()) {
+            final int wantedSlot = liveRequestSlot;
+            if (RT_LATEST_WINS && wantedSlot != liveSlot.get()) {
                 // Whether this is still the newest request. Only the newest
                 // one is worth being drawn; anything older is a picture the
                 // user has already moved past by the time it lands.
+                clearLiveWanted(wantedSlot);
                 continue;
             }
-            if (session == null || filmStock == null || wbDecoding) continue;
-            // The release that ended the drag has already started the full-size
-            // pass. It sets `rendering` before it takes the lock, so this is the
-            // cheap chance to stay out of its way instead of spending 0.4 s of
-            // its time on a frame it is about to replace.
-            if (rendering) continue;
+            if (appPaused || session == null || filmStock == null) {
+                clearLiveWanted(wantedSlot);
+                continue;
+            }
+            // **A full render or a decode owns the canvas for a second or two.**
+            // Dropping the request here is what left the picture on the old
+            // value when a second slider was moved while the first one's refine
+            // was still rendering. Keep the newest request alive and retry.
+            if (rendering || fotuRendering || wbDecoding) {
+                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+                continue;
+            }
+            clearLiveWanted(wantedSlot);
             liveLastStart = nowMs();
             // Still moving? Then the frame that matters is the next one, not the
             // prettiest one: the drag edge until the input stops, the full
@@ -43461,6 +44604,13 @@ public class MainActivity extends Activity {
             // pass over the frame for a look the slider under the finger is not
             // changing; the frame after the input stops puts it back.
             drawLivePreview(moving ? interactiveEdge() : previewEdge(), !moving);
+        }
+    }
+
+    /** Clear the queued live request unless a newer one arrived meanwhile. */
+    private void clearLiveWanted(int slot) {
+        synchronized (liveLock) {
+            if (!RT_LATEST_WINS || liveRequestSlot == slot) liveWanted = false;
         }
     }
     /**
@@ -43640,6 +44790,7 @@ public class MainActivity extends Activity {
         final int[] histBins = liveBins;
         final boolean clean = liveClean;
         runOnUiThread(() -> {
+            try {
             if (!uiReady || gen != liveGeneration.get()) {
                 liveLog("drop: superseded");
                 return;
@@ -43717,6 +44868,12 @@ public class MainActivity extends Activity {
             // between the two, not in the render.
             try { DebugSink.text("live", "canvas " + out.getWidth() + "x" + out.getHeight()
                     + " " + Long.toHexString(hash)); } catch (Throwable ignored) { }
+            } catch (Throwable liveUi) {
+                final String why = describe(liveUi);
+                CrashTrail.markNow(this, "live:ui threw " + why);
+                try { DebugSink.text("live", "ui threw: " + why); }
+                catch (RuntimeException sinkFail) { liveLog("ui threw, sink: " + sinkFail); }
+            }
         });
     }
 
@@ -43835,6 +44992,15 @@ public class MainActivity extends Activity {
      * the release of every touch on the screen.
      */
     private volatile boolean gestureDrewFrame = false;
+    /**
+     * A slider value moved since this gesture began. Every live request sets
+     * it; touch-down and the refine that draws the edit clear it. A release
+     * with an edit still pending must refine even when every drag frame was
+     * dropped behind an in-flight render.
+     */
+    private volatile boolean gestureEdited = false;
+    /** A release refine that landed while the canvas was busy; paid when free. */
+    private volatile boolean pendingRefine = false;
     /** The single slot. Incremented by every request and every cancel. */
     private final java.util.concurrent.atomic.AtomicInteger liveSlot =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -43846,15 +45012,28 @@ public class MainActivity extends Activity {
     /** The `preview_long_edge` the next delta states; read by `applyParamsTo`. */
     private volatile int liveParamEdge = 0;
     private final Runnable refinePass = () -> {
-        if (!uiReady || appPaused || session == null || filmStock == null) return;
-        if (gestureDown || rendering || fotuRendering || wbDecoding) return;
-        // No drag frame means the gesture was not an edit: nothing to refine,
-        // and a render here would be a picture nobody asked for.
-        if (!gestureDrewFrame) return;
+        if (!uiReady || appPaused) return;
+        if (gestureDown) return;
+        if (wbDecoding) { deferRefine(); return; }
         if (isFotuStock(filmStock)) {
+            if (filmStock == null) return;
+            if (fotuRendering) { deferRefine(); return; }
+            if (!gestureDrewFrame && !gestureEdited) return;
+            gestureEdited = false;
             if (!previewFlowFotu.interactiveClean()) requestFotuLive(true);
             return;
         }
+        if (session == null || filmStock == null) return;
+        // **A full render in flight does not swallow the release.** Dropping
+        // the refine here left the canvas on the previous look whenever a
+        // second slider was moved while the first one's render was still
+        // running; the debt is paid as soon as the canvas is free instead.
+        if (rendering) { deferRefine(); return; }
+        // No drag frame and no edit means the gesture was not a change:
+        // nothing to refine, and a render here would be a picture nobody
+        // asked for.
+        if (!gestureDrewFrame && !gestureEdited) return;
+        gestureEdited = false;
         // The drag frame was already native: there is nothing left to refine.
         if (previewFlow.interactiveClean()) {
             note("preview-refine", "skipped (drag frame was native)");
@@ -43862,6 +45041,27 @@ public class MainActivity extends Activity {
         }
         note("preview-refine", "refine edge=" + refineEdge());
         renderImage(refineEdge());
+    };
+
+    /** Park a release refine that arrived while the canvas was busy. */
+    private void deferRefine() {
+        pendingRefine = true;
+        uiHandler.removeCallbacks(pendingRefinePass);
+        uiHandler.postDelayed(pendingRefinePass, 120);
+    }
+
+    private final Runnable pendingRefinePass = new Runnable() {
+        @Override public void run() {
+            if (!pendingRefine) return;
+            if (!uiReady || appPaused) { pendingRefine = false; return; }
+            if (gestureDown) { pendingRefine = false; return; }
+            if (rendering || fotuRendering || wbDecoding) {
+                uiHandler.postDelayed(this, 120);
+                return;
+            }
+            pendingRefine = false;
+            refinePass.run();
+        }
     };
 
     /** A diagnostic line from the release path: never throws into the caller. */
@@ -43924,15 +45124,17 @@ public class MainActivity extends Activity {
     }
 
     private void flushLiveBitmaps() {
-        for (Bitmap b : liveBitmapBusy) retireLive(b);
-        for (Bitmap b : liveFramedBusy) retireLive(b);
-        for (Bitmap b : liveBitmapFree) retireLive(b);
-        for (Bitmap b : liveFramedFree) retireLive(b);
-        liveBitmapBusy.clear();
-        liveFramedBusy.clear();
-        liveBitmapFree.clear();
-        liveFramedFree.clear();
-        liveBitmapW = liveBitmapH = liveFramedW = liveFramedH = 0;
+        synchronized (livePoolLock) {
+            for (Bitmap b : liveBitmapBusy) retireLive(b);
+            for (Bitmap b : liveFramedBusy) retireLive(b);
+            for (Bitmap b : liveBitmapFree) retireLive(b);
+            for (Bitmap b : liveFramedFree) retireLive(b);
+            liveBitmapBusy.clear();
+            liveFramedBusy.clear();
+            liveBitmapFree.clear();
+            liveFramedFree.clear();
+            liveBitmapW = liveBitmapH = liveFramedW = liveFramedH = 0;
+        }
     }
 
     /**
@@ -43945,22 +45147,30 @@ public class MainActivity extends Activity {
      */
     private void retireLive(Bitmap b) {
         if (b == null || b.isRecycled()) return;
-        if (!liveOrphans.contains(b)) liveOrphans.add(b);
+        synchronized (livePoolLock) {
+            if (!liveOrphans.contains(b)) liveOrphans.add(b);
+        }
         uiHandler.post(this::sweepLiveOrphans);
     }
 
     /** Free retired frames nobody is drawing. **UI thread only.** */
     private void sweepLiveOrphans() {
-        if (liveOrphans.isEmpty()) return;
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            uiHandler.post(this::sweepLiveOrphans);
+            final boolean any;
+            synchronized (livePoolLock) { any = !liveOrphans.isEmpty(); }
+            if (any) uiHandler.post(this::sweepLiveOrphans);
             return;
         }
-        for (int i = liveOrphans.size() - 1; i >= 0; --i) {
-            final Bitmap b = liveOrphans.get(i);
+        final java.util.ArrayList<Bitmap> pending;
+        synchronized (livePoolLock) {
+            if (liveOrphans.isEmpty()) return;
+            pending = new java.util.ArrayList<>(liveOrphans);
+        }
+        for (Bitmap b : pending) {
             if (canvasHolds(b)) continue;
-            liveOrphans.remove(i);
-            if (!b.isRecycled()) b.recycle();
+            final boolean gone;
+            synchronized (livePoolLock) { gone = liveOrphans.remove(b); }
+            if (gone && b != null && !b.isRecycled()) b.recycle();
         }
     }
 
@@ -43979,49 +45189,53 @@ public class MainActivity extends Activity {
      * is unreachable and is what gets recycled.
      */
     private Bitmap reuseLiveBitmap(int w, int h) {
-        final int p3 = "Display P3".equals(previewSpace) ? 1 : 0;
-        if (w != liveBitmapW || h != liveBitmapH || p3 != liveBitmapP3) {
-            flushLiveBitmaps();
-            liveBitmapW = w;
-            liveBitmapH = h;
-            liveBitmapP3 = p3;
+        synchronized (livePoolLock) {
+            final int p3 = "Display P3".equals(previewSpace) ? 1 : 0;
+            if (w != liveBitmapW || h != liveBitmapH || p3 != liveBitmapP3) {
+                flushLiveBitmaps();
+                liveBitmapW = w;
+                liveBitmapH = h;
+                liveBitmapP3 = p3;
+            }
+            Bitmap b = liveBitmapFree.pollFirst();
+            while (b != null && b.isRecycled()) b = liveBitmapFree.pollFirst();
+            if (b == null) b = PreviewBitmaps.frame(w, h, p3 != 0);
+            liveBitmapBusy.add(b);
+            while (liveBitmapBusy.size() > LIVE_BITMAP_SLOTS) {
+                final Bitmap old = liveBitmapBusy.remove(0);
+                if (old == b || old.isRecycled()) continue;
+                liveBitmapFree.addLast(old);
+                // Two spares is one more than any frame can have in flight; past
+                // that the memory is worth more than the reuse.
+                while (liveBitmapFree.size() > 2) retireLive(liveBitmapFree.removeFirst());
+            }
+            return b;
         }
-        Bitmap b = liveBitmapFree.pollFirst();
-        while (b != null && b.isRecycled()) b = liveBitmapFree.pollFirst();
-        if (b == null) b = PreviewBitmaps.frame(w, h, p3 != 0);
-        liveBitmapBusy.add(b);
-        while (liveBitmapBusy.size() > LIVE_BITMAP_SLOTS) {
-            final Bitmap old = liveBitmapBusy.remove(0);
-            if (old == b || old.isRecycled()) continue;
-            liveBitmapFree.addLast(old);
-            // Two spares is one more than any frame can have in flight; past
-            // that the memory is worth more than the reuse.
-            while (liveBitmapFree.size() > 2) retireLive(liveBitmapFree.removeFirst());
-        }
-        return b;
     }
 
     /** The same rotation for the print-frame composite, which is another size. */
     private Bitmap reuseLiveFramed(int w, int h) {
-        if (w != liveFramedW || h != liveFramedH) {
-            for (Bitmap b : liveFramedBusy) retireLive(b);
-            for (Bitmap b : liveFramedFree) retireLive(b);
-            liveFramedBusy.clear();
-            liveFramedFree.clear();
-            liveFramedW = w;
-            liveFramedH = h;
+        synchronized (livePoolLock) {
+            if (w != liveFramedW || h != liveFramedH) {
+                for (Bitmap b : liveFramedBusy) retireLive(b);
+                for (Bitmap b : liveFramedFree) retireLive(b);
+                liveFramedBusy.clear();
+                liveFramedFree.clear();
+                liveFramedW = w;
+                liveFramedH = h;
+            }
+            Bitmap b = liveFramedFree.pollFirst();
+            while (b != null && b.isRecycled()) b = liveFramedFree.pollFirst();
+            if (b == null) b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            liveFramedBusy.add(b);
+            while (liveFramedBusy.size() > LIVE_BITMAP_SLOTS) {
+                final Bitmap old = liveFramedBusy.remove(0);
+                if (old == b || old.isRecycled()) continue;
+                liveFramedFree.addLast(old);
+                while (liveFramedFree.size() > 2) retireLive(liveFramedFree.removeFirst());
+            }
+            return b;
         }
-        Bitmap b = liveFramedFree.pollFirst();
-        while (b != null && b.isRecycled()) b = liveFramedFree.pollFirst();
-        if (b == null) b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        liveFramedBusy.add(b);
-        while (liveFramedBusy.size() > LIVE_BITMAP_SLOTS) {
-            final Bitmap old = liveFramedBusy.remove(0);
-            if (old == b || old.isRecycled()) continue;
-            liveFramedFree.addLast(old);
-            while (liveFramedFree.size() > 2) retireLive(liveFramedFree.removeFirst());
-        }
-        return b;
     }
     private final android.os.Handler uiHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
@@ -46414,6 +47628,7 @@ public class MainActivity extends Activity {
     private void requestFotuLive(boolean settled) {
         if (batchExportRunning || photoOpens.active() != null) return;
         if (!uiReady || appPaused || !isFotuStock(filmStock)) return;
+        gestureEdited = true;
         if (fotuBusy()) { fotuLivePending = true; fotuLiveSettled |= settled; return; }
         drawFotuLive(settled);
     }
@@ -47587,10 +48802,9 @@ public class MainActivity extends Activity {
         scroll.addView(fotuBody, new android.widget.FrameLayout.LayoutParams(-1, -2));
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
 
-        final TextView note = label("fotufilm 引擎：CPU 渲染。拖动时先出小图，松手后出全尺寸。"
-                + "片边与日期是 SpektraLab 引擎专属；构图两个引擎都有。", 7.5f, UI_MUTED, tfHan);
-        note.setPadding(0, dp(4), 0, dp(6));
-        panel.addView(note);
+        // The one-line footer that used to sit under the scroll (CPU 渲染 / 片边与
+        // 日期是 SpektraLab 引擎专属 …) is gone: it read on every page of this
+        // panel, was not a control, and the same facts are where they act.
 
         showFotuGroup(0);
     }
@@ -55070,6 +56284,9 @@ public class MainActivity extends Activity {
         // nobody is looking at, and one posted just before a swipe to recents
         // would race the process going away.
         uiHandler.removeCallbacks(refinePass);
+        uiHandler.removeCallbacks(pendingRefinePass);
+        pendingRefine = false;
+        gestureEdited = false;
         gestureDown = false;
         gestureDrewFrame = false;
         // **Leaving is not dying.** Swiping the app out of recents kills the

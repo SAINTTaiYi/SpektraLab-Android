@@ -2148,3 +2148,45 @@ SHA-256 一致	SHA-256 verified
 %d 份	%d files
 已清理 %s · 现在占用 %s	Freed %s · now using %s
 批量按画布上的胶片与参数冲洗；每张保留自己的裁切、片边与日期	A batch develops with the canvas' film and settings; each frame keeps its own crop and rebate
+无可用增量包	No delta available
+这个版本没有增量包	This build has no delta
+版本较旧 · 无直达增量包	Build too old for a direct delta
+服务端暂无增量包	No delta on the server
+搜索	Search
+搜索胶片	Search films
+搜索 · 炮塔 / 5219 / 蓝凤凰	Search - Portra / 5219 / Phoenix
+关闭搜索	Close search
+常用	Common
+收藏	Saved
+这里还没有胶片 · 换个分类看看	No films here - try another tab
+还没用过任何胶片 · 选过一支就会排在这里	Nothing used yet - pick a film and it lands here
+没有找到「%1$s」· 试试「炮塔」「5219」「portra」	Nothing for "%1$s" - try "Portra", 5219 or "Vision"
+%1$s 不是片库里的代号 · 按相近的 %2$s 找	%1$s is not a code in the library - using the closest, %2$s
+%1$s = %2$s · 本机片库没有这支胶片	%1$s = %2$s - this stock is not in the library
+在创意工坊里按一下收藏，预设就会出现在这里	Press save in the workshop and the preset lands here
+先导入一张照片，再套用预设	Import a photograph first, then apply a preset
+已套用 · %1$s	Applied - %1$s
+套用失败	Couldn't apply
+按配方现冲	Developed on this phone
+按配方冲印失败	Develop failed
+正在冲印…	Developing…
+胶卷选项	Roll options
+改分组…	Change group…
+改分组	Change group
+删除整卷 · %d 张	Delete roll · %d photos
+%d 张 · 长按胶卷分类	%d photos · Long-press the roll
+同一分组名的照片会合到一卷。输入已有胶卷名即可合并。	Photos with the same group name form one roll. Enter an existing roll name to merge.
+分组名不能为空	Group name cannot be empty
+已改分组 · %s（%d 张）	Group changed · %s (%d photos)
+分组没有变化	Group unchanged
+删除整卷「%s」？	Delete the whole roll "%s"?
+会删除这一卷的 %d 张照片，无法恢复。	This deletes the %d photos in this roll; it cannot be undone.
+已删除 %d 张照片	Deleted %d photos
+已删除 %d 张，%d 张没能删除	Deleted %d photos; %d could not be removed
+已选 %d / %d	Selected %d / %d
+删除 %d 张	Delete %d
+删除 %d 张照片？	Delete %d photos?
+会从相册删除这些导出文件，无法恢复。	These exported files will be deleted from the album; it cannot be undone.
+会从照片栏移除这些照片（文件本身不动）。	These photos will be removed from the filmstrip (their files stay).
+正在处理照片，稍后再删除	Busy with another photo — delete again in a moment
+这不是照片：%s（请选择照片或 RAW 文件）	This is not a photograph: %s (choose a photo or RAW file)

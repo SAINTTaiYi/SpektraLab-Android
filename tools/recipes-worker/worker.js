@@ -20,7 +20,13 @@ function clean(v, n) {
   }
   return out.replace(/\s+/g, " ").trim().slice(0, n);
 }
-const RANGES = { ev: [-3, 3], grain: [0, 1], halation: [0, 1], tempK: [-1, 1], contrast: [-1, 1], sat: [-1, 1] };
+// **The controls' own ranges, not a guess.** 相机曝光 is a ±4 EV slider,
+// 颗粒 0..2 and 光晕 0..4; the schema used to stop at ±3 / 0..1, so a preset
+// fired at +4 EV and 1.8 grain was filed as 3 and 1 -- and the app, reading
+// the row back, printed the clamped number as if it were the picture's.
+// `tempK` / `contrast` / `sat` already travel divided by 100 (the -1..1 those
+// fields are written in), so their ranges stay.
+const RANGES = { ev: [-4, 4], grain: [0, 2], halation: [0, 4], tempK: [-1, 1], contrast: [-1, 1], sat: [-1, 1] };
 function params(p) {
   const o = {};
   if (!p || typeof p !== "object") return o;

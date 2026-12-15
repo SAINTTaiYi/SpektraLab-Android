@@ -25,6 +25,8 @@ NDK="${ANDROID_NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}"
 SYS="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 OUT=app/build/native/fotufilm
 mkdir -p "$OUT"
+LIBSRC=app/build/libraw/LibRaw-0.22.2
+bash app/build/build-libraw-fotu.sh
 
 for need in "$ROOT/host.cpp" "$ART/engine/include/FotufilmHalide.h" "$ART/engine/FotufilmHalideAndroid.cpp"; do
   [ -e "$need" ] || { echo "missing $need" >&2
@@ -38,11 +40,11 @@ clang++ --target=aarch64-linux-android24 -std=c++17 -O2 -fPIC -ffp-contract=off 
 clang++ --target=aarch64-linux-android24 -std=c++17 -O2 -fPIC -ffp-contract=off -shared \
   -nostdinc++ -I"$SYS/usr/include/c++/v1" -I"$SYS/usr/include" \
   -I"$ART/include" -I"$ART/engine/include" -I"$ART/kernels" \
-  -I"$PREFIX/include" -I"$ROOT" -I"$ROOT/.." -I"$ROOT/rebate" -I"$ROOT/rebate/third_party/stb" \
+  -I"$PREFIX/include" -I"$ROOT" -I"$ROOT/.." -I"$ROOT/rebate" -I"$ROOT/rebate/third_party/stb" -I"$LIBSRC" \
   -DFOTUFILM_HALIDE_ANDROID_AOT=1 -DFH_NO_MAIN=1 \
-  "$ROOT/host.cpp" "$ROOT/print_frame.cpp" "$OUT/lrglow.o" \
+  "$ROOT/host.cpp" "$ROOT/raw_jxl.cpp" "$ROOT/print_frame.cpp" "$OUT/lrglow.o" \
   "$ROOT/rebate/rebate.cpp" "$ROOT/rebate/rebate_composite.cpp" "$ROOT/rebate/imprint_raster.cpp" \
-  "$ART/engine/FotufilmHalideAndroid.cpp" "$ART"/kernels/*.a \
+  -Wl,--start-group app/build/libraw/obj-fotu/*.o "$ART/engine/FotufilmHalideAndroid.cpp" "$ART"/kernels/*.a -Wl,--end-group \
   -L"$ART" -l:libfotufilmcodecs.so \
   -L"$ART/jniLibs/arm64-v8a" -l:libc++_shared.so \
   -L"$SYS/usr/lib/aarch64-linux-android/24" -lc -lm -ldl -llog -lz \

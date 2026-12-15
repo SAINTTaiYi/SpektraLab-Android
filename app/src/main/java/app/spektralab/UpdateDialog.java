@@ -82,6 +82,10 @@ final class UpdateDialog extends LinearLayout {
         String buildDate = "", manualUrl = "", fullUrl = "", fullSha256 = "", patchUrl = "", patchSha256 = "";
         long fullSize, patchSize;
         int patchFromCode;
+        /** `available`, `not_archived`, `too_old`, `none` or empty when the
+         *  payload cannot say. The strip's sentence is chosen from this, so a
+         *  missing patch never claims to be a "cross-version direct" download. */
+        String patchState = "";
         final List<Group> groups = new ArrayList<>();
 
         boolean hasPatch() {
@@ -566,6 +570,20 @@ final class UpdateDialog extends LinearLayout {
 
     // ---------------------------------------------------------------- blocks
 
+    /**
+     * **Why there is no patch is part of the answer.** The sheet used to print
+     * 「跨多版本直下」 for every full download -- including a build that simply
+     * had no patch because its APK was never archived. The Worker now says
+     * which case it is; an older server falls back to the honest generic line.
+     */
+    private String fullNote() {
+        final String s = model.patchState;
+        if ("too_old".equals(s)) return "版本较旧 · 无直达增量包";
+        if ("not_archived".equals(s)) return "这个版本没有增量包";
+        if ("none".equals(s)) return "服务端暂无增量包";
+        return "无可用增量包";
+    }
+
     private LinearLayout deliveryStrip(boolean delta) {
         final LinearLayout strip = row();
         strip.setBackground(flat(recessed));
@@ -594,7 +612,7 @@ final class UpdateDialog extends LinearLayout {
             left.addView(old, lp);
         }
         if (!delta) {
-            final TextView note = text(Lang.t("跨多版本直下"), 10.5f, A.sans, ink3);
+            final TextView note = text(Lang.t(fullNote()), 10.5f, A.sans, ink3);
             final LayoutParams lp = new LayoutParams(-2, -2);
             lp.leftMargin = p(7);
             left.addView(note, lp);

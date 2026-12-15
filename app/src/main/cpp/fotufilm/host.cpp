@@ -58,6 +58,14 @@
 #include "print_frame.hpp"
 #include "rebate/imprint_raster.hpp"
 
+// DNG 1.7 JPEG XL fallback (raw_jxl.cpp): runs the codecs' RawDecode ladder
+// against the patched LibRaw only when ffc_decode_raw refused a compression
+// 52546 DNG. 0 decoded, 1 failed (error holds why), 2 not that kind of file.
+extern "C" int fh_decode_raw_jxl(const char *path, uint32_t options, uint32_t longEdge,
+                                 const ffc_raw_limits *limits, ffc_image *out,
+                                 uint32_t *sourceWidth, uint32_t *sourceHeight,
+                                 char *error, size_t errorSize);
+
 namespace {
 
 /// Set by `fh_cancel` from the UI thread. The Halide tile call is one blocking C call and cannot
@@ -2854,6 +2862,29 @@ static int run(int argc, char **argv) {
         status = ffc_decode_raw(photo.c_str(), FFC_DECODE_SCENE, working_edge,
                                 &limits, &image, &source_width, &source_height,
                                 error, sizeof error);
+        if (status != FFC_RAW_OK) {
+            // **DNG 1.7 JPEG XL (compression 52546).** libfotufilmcodecs.so carries
+            // LibRaw 0.22.2 without the loader this tree adds for the first engine
+            // (`libraw-jxl-dng.py` + jxldec); a Samsung Expert RAW DNG is refused
+            // there with "Unsupported file format or not RAW file". The host has
+            // the same RawDecode ladder against a hidden copy of that patched
+            // LibRaw and tries it only for those files; any other failure keeps
+            // the codecs library's message untouched.
+            char jxl_error[512] = {};
+            uint32_t jxl_width = 0, jxl_height = 0;
+            const int jxl = fh_decode_raw_jxl(photo.c_str(), FFC_DECODE_SCENE, working_edge,
+                                              &limits, &image, &jxl_width, &jxl_height,
+                                              jxl_error, sizeof jxl_error);
+            if (jxl == 0) {
+                source_width = jxl_width;
+                source_height = jxl_height;
+                status = FFC_RAW_OK;
+                std::printf("raw-jxl | %ux%u decoded through the patched LibRaw\n",
+                            image.width, image.height);
+            } else if (jxl == 1) {
+                std::snprintf(error, sizeof error, "%s", jxl_error);
+            }
+        }
         if (status == FFC_RAW_UNSUPPORTED) {
             // **A hundred megapixels does not have to be a hundred-megapixel float frame.**
             // Every render that fits the budget keeps the exact `ffc_decode` path, byte for

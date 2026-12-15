@@ -67,6 +67,16 @@ public final class Library extends FrameLayout {
         default void onOpenShared(Item item, SharedSource source) { onOpen(item); }
 
         /**
+         * 02 / 单卷档案: delete the photographs the user picked. For exports
+         * this removes the files from 相册; otherwise it removes the frames
+         * from the strip. `done` runs on the UI thread after the album data
+         * has been refreshed.
+         */
+        default void deleteItems(List<Item> items, Runnable done) {
+            if (done != null) done.run();
+        }
+
+        /**
          * 应用此预设: **arm it for the next photograph.**
          *
          * <p>The sheet is opened from the album, so there is no frame in front
@@ -78,6 +88,23 @@ public final class Library extends FrameLayout {
 
         /** The 底片库 wall: open a system photo with no recipe attached. */
         default void onOpenPhoto(Item item) { onOpen(item); }
+
+        /**
+         * **Develop one recipe onto a photograph.** Runs on the album's pool.
+         *
+         * <p>The workshop's compare strip needs this preset on that picture, and
+         * a phone reading it has neither the frame nor an export of it. Until
+         * now the right half was a ColorMatrix guess, and a preset's own numbers
+         * (+4 EV, optical temperature +10.4) turned that guess into a negative
+         * blue gain -- the half came out solid yellow.
+         *
+         * @return the developed bitmap (the album owns it), or null when this
+         *         install cannot develop it. Never throws.
+         */
+        default android.graphics.Bitmap developRecipe(Recipe r,
+                android.graphics.Bitmap src, int px) {
+            return null;
+        }
     }
 
     /** A rectangle of the album that a shared-element transition can start from. */
@@ -210,6 +237,18 @@ public final class Library extends FrameLayout {
     /** The 03 index's empty-state headline; it names the shelf that is empty. */
     private Label emptyTitle;
     private final List<Item> photos = new ArrayList<>();
+
+    // ── 02 roll grouping: long-press 改分组 / 删除整卷 ────────────────────
+    //
+    // `exp_<name>` (and the SPK1 EXIF stamp) say which film made a print, and
+    // that is what groups a roll. A user who wants two old prints in one roll
+    // (or out of 未标注) needs an override layered ON TOP of that metadata --
+    // changing the film record would lie about the stock. One JSON map in the
+    // same `ui` prefs the rest of the album reads; keys are stable per item
+    // (`e|name` for an export, `s|sid` / `u|uri` for a frame).
+    private static final String ROLL_GROUPS_PREF = "roll_groups_v1";
+    private final Map<String, String> rollGroups = new HashMap<>();
+    private boolean rollGroupsLoaded;
     private List<Recipe> shelf = new ArrayList<>();
 
     private LruCache<String, Bitmap> cache;
@@ -1144,6 +1183,10 @@ public final class Library extends FrameLayout {
 
                 @Override public void openFrame(Item it) { host.onOpen(it); }
 
+                @Override public void deleteItems(List<Item> items, Runnable done) {
+                    deleteItemsNow(items, done);
+                }
+
                 @Override public void inspectRoll(FilmArchive.Roll roll, int index) {
                     final String fid = roll.filmId.isEmpty() ? roll.name : roll.filmId;
                     openTable(roll.key, fid, roll.frames, Math.max(0, index));
@@ -1221,8 +1264,15 @@ public final class Library extends FrameLayout {
         for (Map.Entry<String, List<Item>> e : byFilm.entrySet()) {
             final List<Item> frames = e.getValue();
             if (frames.isEmpty()) continue;
-            final Item first = frames.get(0);
-            final String filmId = !first.filmId.isEmpty() ? first.filmId : first.film;
+            // A regrouped roll can start with an 未标注 item; take the film
+            // identity from any member that still knows it.
+            String filmId = "";
+            String filmName = "";
+            for (Item f : frames) {
+                if (filmId.isEmpty() && !f.filmId.isEmpty()) filmId = f.filmId;
+                if (filmName.isEmpty() && !f.film.isEmpty()) filmName = f.film;
+            }
+            if (filmId.isEmpty()) filmId = filmName;
             long added = 0;
             for (Item f : frames) added = Math.max(added, f.added);
             final String name = e.getKey().isEmpty() ? "未标注" : e.getKey();
@@ -1439,6 +1489,19 @@ public final class Library extends FrameLayout {
         l.setColor(color);
         return l;
     }
+
+    // Probe hooks for the roll-grouping override (never called by the product).
+    String probeTitle(Item it) { return titleFor(it); }
+    boolean probeRegroup(List<Item> items, String name) { return applyRollGroup(items, name); }
+    List<Item> probeGrouped(String key) {
+        final Map<String, List<Item>> m = groupedRolls();
+        final List<Item> v = m.get(key);
+        return v == null ? new ArrayList<Item>() : v;
+    }
+    void probeForgetGroups(List<Item> items) { forgetRollGroups(items); }
+    int probeRollGroupCount() { ensureRollGroups(); return rollGroups.size(); }
+    void probeRollActions(List<Item> items) { showRollActions(items); }
+    void probeDeleteItems(List<Item> items, Runnable done) { deleteItemsNow(items, done); }
 
     // ── bitmap pipeline ───────────────────────────────────────────────────
 
@@ -2248,16 +2311,14 @@ public final class Library extends FrameLayout {
         readout.setOrientation(LinearLayout.HORIZONTAL);
         readout.setPadding(0, A.dpi(8), 0, 0);
         readout.addView(label("ORIGINAL", sp(9.5f), A.mono, A.text3), new LinearLayout.LayoutParams(0, -2, 1f));
-        // **Say which right half the plate is showing.** A real print and a
-        // ColorMatrix guess are not the same claim.
-        final boolean hasPrint = sample != null && sample.picture != null;
-        // The plate itself says whether the pair is loading or failed; this
-        // line only names what the right half is meant to be.
-        final Label mid = label(authorOnly ? "作者未附对比图"
-                : !local ? "作者对比图"
-                : hasPrint ? "成片 · 本机冲印"
-                : "近似预演 · 成片以暗房为准", sp(9.5f), A.han, A.text3);
+        // **Say which right half the plate is showing.** A real print, a develop
+        // this phone made and a ColorMatrix guess are three different claims, and
+        // the plate is the only thing that knows which one is on screen -- it may
+        // start with the author's strip and replace it with its own develop a
+        // moment later. So the line follows the plate instead of predicting it.
+        final Label mid = label(cmp.claim(), sp(9.5f), A.han, A.text3);
         mid.setAlign(1);
+        cmp.onClaim = () -> mid.setText(cmp.claim());
         readout.addView(mid, new LinearLayout.LayoutParams(0, -2, 1.4f));
         final Label right = label("RECIPE", sp(9.5f), A.mono, A.text);
         right.setAlign(2);
@@ -2811,7 +2872,21 @@ public final class Library extends FrameLayout {
                 return;
             }
             if (sample.picture == null) {
-                buildStrip(id, left, null, r, done);
+                // **A develop, not a guess.** The author's phone has the frame
+                // and the recipe; 720 px measured 55 ms of engine time on the
+                // first engine and 0.4-0.6 s end to end on the second. The
+                // ColorMatrix this replaces put a negative blue gain into the
+                // strip at this preset's own numbers and uploaded solid yellow.
+                // **On the strip worker, never on this callback.** `load` hands
+                // back on the main thread, and a develop that is not the canvas
+                // is a few hundred milliseconds of engine time.
+                submit(() -> {
+                    final android.graphics.Bitmap dev =
+                            host == null ? null : host.developRecipe(r, left, 720);
+                    DebugSink.text("library", "strip " + id + " develop "
+                            + (dev == null ? "failed" : "ok"));
+                    buildStrip(id, left, dev, r, done);
+                });
             } else {
                 load(sample.picture, sample, 1280, right ->
                         buildStrip(id, left, right, r, done));
@@ -2910,6 +2985,79 @@ public final class Library extends FrameLayout {
     }
 
     /** One JPEG per preset under filesDir, so a missed strip can be retried. */
+    /**
+     * **A half that is one flat fill is a fill, not a photograph.**
+     *
+     * <p>Every compare strip built by the ColorMatrix fallback has one: the
+     * yellow half measured sd 0.6 over 255, the clamped one sd ~2. Nothing a
+     * camera and a darkroom produce is flat across 540 x 720, and a genuinely
+     * flat subject would develop flat too -- so mistaking it costs nothing.
+     */
+    static boolean flatFill(Bitmap b) {
+        if (b == null || b.isRecycled()) return true;
+        final int w = b.getWidth(), h = b.getHeight();
+        if (w <= 0 || h <= 0) return true;
+        int n = 0;
+        double sum = 0, sum2 = 0;
+        for (int j = 0; j < 16; ++j) {
+            final int py = Math.min(h - 1, (j * 2 + 1) * h / 32);
+            for (int i = 0; i < 16; ++i) {
+                final int px = Math.min(w - 1, (i * 2 + 1) * w / 32);
+                final int c = b.getPixel(px, py);
+                final double y = 0.2126 * ((c >> 16) & 255)
+                        + 0.7152 * ((c >> 8) & 255) + 0.0722 * (c & 255);
+                sum += y;
+                sum2 += y * y;
+                ++n;
+            }
+        }
+        if (n < 4) return true;
+        final double mean = sum / n;
+        return Math.sqrt(Math.max(0.0, sum2 / n - mean * mean)) < 3.0;
+    }
+
+    /**
+     * **The develop this phone made for one recipe.** A plate that opens twice
+     * pays once: the file is ~100 KB and outlives the session, so the second
+     * look at a preset costs a decode instead of a develop.
+     */
+    private java.io.File renderFile(Recipe r) {
+        if (r == null || r.id == null || r.id.isEmpty()) return null;
+        final java.io.File dir = new java.io.File(getContext().getFilesDir(), "recipe_render");
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        final String look = r.lookJson == null ? "" : r.lookJson;
+        return new java.io.File(dir, r.id + "-" + Integer.toHexString(look.hashCode()) + ".jpg");
+    }
+
+    private void writeRender(Recipe r, android.graphics.Bitmap b) {
+        final java.io.File f = renderFile(r);
+        if (f == null || b == null || b.isRecycled()) return;
+        java.io.FileOutputStream out = null;
+        try {
+            out = new java.io.FileOutputStream(f);
+            b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out);
+        } catch (Throwable t) {
+            DebugSink.text("library", "render write " + r.id + ": " + t);
+        } finally {
+            if (out != null) try { out.close(); } catch (Throwable t) {
+                DebugSink.text("library", "render close " + r.id + ": " + t);
+            }
+        }
+        pruneRenders(f.getParentFile());
+    }
+
+    /** Sixty develops is six megabytes; the oldest go first. */
+    private void pruneRenders(java.io.File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        final java.io.File[] all = dir.listFiles();
+        if (all == null || all.length <= 60) return;
+        java.util.Arrays.sort(all, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        for (int i = 0; i + 60 < all.length; ++i) {
+            if (!all[i].delete())
+                DebugSink.text("library", "render prune kept " + all[i].getName());
+        }
+    }
+
     private java.io.File stripFile(final String id) {
         final java.io.File dir = new java.io.File(getContext().getFilesDir(), "recipe_strips");
         if (!dir.isDirectory() && !dir.mkdirs()) return null;
@@ -3845,6 +3993,10 @@ public final class Library extends FrameLayout {
             this.index = index;
             setWillNotDraw(false);
             setClickable(true);
+            setOnLongClickListener(v -> {
+                showRollActions(items);
+                return true;
+            });
             if (!items.isEmpty()) {
                 loading = true;
                 startPulse();
@@ -4024,6 +4176,17 @@ public final class Library extends FrameLayout {
 
     /** The right half of the author's strip: the frame with the recipe on it. */
     private void coverFromStrip(final PhotoView cover, final Recipe r) {
+        // **A develop this phone already made is the best cover.** It is the
+        // print the sheet shows, and the file is on disk -- no network at all.
+        final java.io.File dev = renderFile(r);
+        if (dev != null && dev.isFile()) {
+            submit(() -> {
+                final Bitmap b = android.graphics.BitmapFactory.decodeFile(dev.getAbsolutePath());
+                if (b == null) return;
+                main.post(() -> cover.setBitmap(b));
+            });
+            return;
+        }
         // **A strip can take 20 s on a slow link.** An empty grey band reads as
         // "no picture"; the pulse says the picture is coming.
         cover.setLoading(true);
@@ -4034,6 +4197,19 @@ public final class Library extends FrameLayout {
                     cover.setFailed(true);
                     return;
                 }
+                // **The card used to show the guess too.** Fixing the sheet and
+                // leaving this line alone is how the shelf kept a yellow band
+                // beside the row that had just opened correctly: the cover is
+                // drawn from the strip's right half, and that half was the
+                // ColorMatrix fill. The left half is the author's own original
+                // -- a photograph -- and the develop that replaces it starts
+                // here, one at a time, so the next look at the shelf has the
+                // print instead.
+                if (flatFill(pair[1])) {
+                    cover.setBitmap(pair[0]);
+                    developCover(r, pair[0]);
+                    return;
+                }
                 cover.setBitmap(pair[1]);
             }
 
@@ -4042,6 +4218,33 @@ public final class Library extends FrameLayout {
                 cover.setFailed(true);
                 DebugSink.text("library", "cover " + r.id + ": " + why);
             }
+        });
+    }
+
+    /** One shelf develop at a time; the sheet's own develop is separate. */
+    private boolean coverDevelopBusy;
+
+    /**
+     * **The cover becomes the print, in the background.**
+     *
+     * <p>A shelf of five such rows is five develops (0.4-0.6 s each on the
+     * second engine), so one at a time and never a second copy of the same
+     * file: the develop lands in `recipe_render/`, and rebuilding the cards
+     * reads it from disk. A develop the engine cannot take right now (the
+     * canvas is rendering) is simply skipped -- the original stays.
+     */
+    private void developCover(final Recipe r, final Bitmap src) {
+        if (coverDevelopBusy || host == null || r == null || src == null) return;
+        coverDevelopBusy = true;
+        submit(() -> {
+            Bitmap made = null;
+            try {
+                made = host.developRecipe(r, src, 720);
+                if (made != null) writeRender(r, made);
+            } finally {
+                coverDevelopBusy = false;
+            }
+            if (made != null) main.post(this::reloadRecipes);
         });
     }
 
@@ -4229,19 +4432,29 @@ public final class Library extends FrameLayout {
      */
     private static android.graphics.ColorMatrix gradeMatrix(Recipe r) {
         final android.graphics.ColorMatrix m = new android.graphics.ColorMatrix();
-        m.setSaturation(Math.max(0.2f, 1f + r.sat));
+        // **Every number is clamped before it is used.** `tempK` is documented
+        // -1..1, but a preset filed before the nine numbers were scaled carries
+        // the optical temperature itself (10.4), and `1 - 0.18 * 10.4` is
+        // negative: a blue gain below zero clips the blue channel to nothing and
+        // turns the whole half solid yellow -- measured (255,255,1) corner to
+        // corner on the row that reported it. `ev` is a camera EV that reaches
+        // +4 against a ±3 field. A guess that cannot be right is worse than one
+        // that is merely approximate.
+        final float tempK = Math.max(-1f, Math.min(1f, r.tempK));
+        final float ev = Math.max(-3f, Math.min(3f, r.ev));
+        m.setSaturation(Math.max(0.2f, 1f + Math.max(-1f, Math.min(1f, r.sat))));
         final float k = 1f + r.contrast;
         m.postConcat(new android.graphics.ColorMatrix(new float[]{
                 k, 0, 0, 0, (1f - k) * 128f,
                 0, k, 0, 0, (1f - k) * 128f,
                 0, 0, k, 0, (1f - k) * 128f,
                 0, 0, 0, 1, 0}));
-        final float gain = (float) Math.pow(2.0, r.ev);
-        final float warm = r.tempK * 0.18f;
+        final float gain = (float) Math.pow(2.0, ev);
+        final float warm = tempK * 0.18f;
         m.postConcat(new android.graphics.ColorMatrix(new float[]{
                 gain * (1f + warm), 0, 0, 0, 0,
                 0, gain, 0, 0, 0,
-                0, 0, gain * (1f - warm), 0, 0,
+                0, 0, gain * Math.max(0.05f, 1f - warm), 0, 0,
                 0, 0, 0, 1, 0}));
         return m;
     }
@@ -4276,6 +4489,23 @@ public final class Library extends FrameLayout {
         private boolean stripAsked;
         /** The author's pair did not arrive: say so instead of borrowing. */
         private boolean stripFailed;
+        /**
+         * **Developed on this phone, from the strip's own original.**
+         *
+         * <p>A row whose author never exported the frame has no print, and the
+         * ColorMatrix that stood in for one is a guess -- at a preset's own
+         * numbers it came out solid yellow. This is the real develop, and it
+         * outranks the strip's right half wherever it exists.
+         */
+        private Bitmap rendered;
+        /** The strip's right half was one flat fill: a guess, not a print. */
+        private boolean stripFake;
+        private boolean developAsked;
+        private int developTries;
+        private boolean developFailed;
+        private Library lib;
+        /** Told whenever {@link #claim()} changes, so the sheet's line agrees. */
+        private Runnable onClaim;
         private final Paint plain = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private float split = 0.5f;
         /** Where the current gesture started, and where the divider was. */
@@ -4306,6 +4536,10 @@ public final class Library extends FrameLayout {
         }
 
         void bind(Library lib, Item sample) {
+            this.lib = lib;
+            // **One develop is enough for a session.** The file it leaves is the
+            // recipe on this very photograph; a second look decodes it instead.
+            loadStoredRender();
             // **A local sample is the photograph, the strip is a JPEG of it.**
             // The sheet of a 我的 card must show this install's own frame; the
             // uploaded pair is only for rows that have no local frame at all.
@@ -4392,6 +4626,78 @@ public final class Library extends FrameLayout {
             imageRect.set(left, top, left + pw, top + ph);
         }
 
+        /** What the right half is, in the sheet's own words. */
+        String claim() {
+            if (authorOnly) return "作者未附对比图";
+            if (local && finished != null) return "成片 · 本机冲印";
+            if (rendered != null) return "按配方现冲";
+            if (!local && stripAfter != null) return "作者对比图";
+            if (developAsked) return "正在冲印…";
+            if (developFailed) return "按配方冲印失败";
+            if (!local && stripFailed) return "对比图载入失败";
+            return "近似预演 · 成片以暗房为准";
+        }
+
+        private void claimChanged() {
+            if (onClaim != null) onClaim.run();
+        }
+
+        /** A right half that is one flat fill is a fill, not a photograph. */
+        private static boolean flatHalf(Bitmap b) {
+            return flatFill(b);
+        }
+
+        private void loadStoredRender() {
+            if (local || lib == null || recipe == null) return;
+            final java.io.File f = lib.renderFile(recipe);
+            if (f == null || !f.isFile()) return;
+            lib.submit(() -> {
+                final Bitmap b = android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
+                if (b == null) return;
+                lib.main.post(() -> {
+                    rendered = b;
+                    claimChanged();
+                    requestLayout();
+                    invalidate();
+                });
+            });
+        }
+
+        /**
+         * **Develop the recipe here, at 720.** One develop covers both halves:
+         * the strip's left half is the author's original, the recipe is the
+         * preset, and the engine does the rest -- the same builders the canvas
+         * and the export use, so this cannot drift from them.
+         */
+        private void askDevelop() {
+            if (developAsked || developFailed || developTries >= 4) return;
+            final Bitmap src = stripBefore != null ? stripBefore : (local ? bitmap : null);
+            if (src == null || lib == null || recipe == null) return;
+            developAsked = true;
+            ++developTries;
+            claimChanged();
+            lib.submit(() -> {
+                final Bitmap b = lib.host == null ? null : lib.host.developRecipe(recipe, src, 720);
+                lib.main.post(() -> {
+                    developAsked = false;
+                    if (b == null) {
+                        // A canvas render may simply have been in the way; a
+                        // develop is a few hundred milliseconds, so ask again.
+                        if (developTries < 4) postDelayed(this::askDevelop, 900);
+                        else developFailed = true;
+                        claimChanged();
+                        invalidate();
+                        return;
+                    }
+                    rendered = b;
+                    lib.writeRender(recipe, b);
+                    claimChanged();
+                    requestLayout();
+                    invalidate();
+                });
+            });
+        }
+
         /** **One line per sheet, on the draw that finally has a picture.**
          *  The numbers that decide whether a portrait is upright and uncropped:
          *  the bitmap the plate got, the ratio it measured, and the rect it
@@ -4430,6 +4736,17 @@ public final class Library extends FrameLayout {
                     stripBefore = pair[0];
                     stripAfter = pair[1];
                     stripFailed = false;
+                    // **A right half that is one flat fill is a guess, not a
+                    // print.** Every strip built by the ColorMatrix fallback is
+                    // (the yellow one measured sd 0.6 over 255). The left half is
+                    // the author's original, so it is also the source the develop
+                    // needs: drop the fake and develop it here.
+                    stripFake = flatHalf(stripAfter);
+                    if (stripFake) {
+                        stripAfter = null;
+                        askDevelop();
+                    }
+                    claimChanged();
                     requestLayout();
                     invalidate();
                 }
@@ -4458,12 +4775,20 @@ public final class Library extends FrameLayout {
             // halves and nothing else; our frame is not a stand-in for them.
             final Bitmap left = stripBefore != null ? stripBefore
                     : (local ? bitmap : null);
-            final Bitmap right = stripAfter != null ? stripAfter
-                    : (local ? (finished != null ? finished : bitmap) : null);
+            // **The real print first, then the develop this phone made, then
+            // the author's strip.** A local frame's own export is the best of
+            // the three; the strip is the author's and is only ever used when it
+            // is a picture (a flat fill was dropped in `ok`).
+            final Bitmap right = local && finished != null ? finished
+                    : rendered != null ? rendered
+                    : stripAfter != null ? stripAfter
+                    : (local ? bitmap : null);
             final float sx = imageRect.left + imageRect.width() * split;
             if (left == null || right == null) {
                 // Above the handle, not under it.
                 A.drawText(c, authorOnly ? "作者未附对比图"
+                                : developAsked ? "正在冲印…"
+                                : developFailed ? "按配方冲印失败"
                                 : !local ? (stripFailed ? "对比图载入失败" : "对比图载入中…")
                                 : "NO SAMPLE", imageRect.centerX(),
                         imageRect.top + imageRect.height() * 0.16f + A.dp(4),
@@ -4713,10 +5038,183 @@ public final class Library extends FrameLayout {
 
     private String titleFor(Item it) {
         if (it == null) return "";
+        final String grouped = rollGroupOf(it);
+        if (!grouped.isEmpty()) return canonicalRollName(grouped);
         if (!it.film.isEmpty()) return canonicalRollName(it.film);
         if (!it.filmId.isEmpty()) return canonicalRollName(pretty(it.filmId));
         return "未标注";
     }
+
+    private static String rollGroupKey(Item it) {
+        if (it == null) return "";
+        if ("export".equals(it.source) && it.name != null && !it.name.isEmpty())
+            return "e|" + it.name;
+        if (it.sid != 0L) return "s|" + it.sid;
+        return it.uri == null ? "" : "u|" + it.uri.toString();
+    }
+
+    private void ensureRollGroups() {
+        if (rollGroupsLoaded) return;
+        rollGroupsLoaded = true;
+        try {
+            final String raw = getContext().getSharedPreferences("ui", Context.MODE_PRIVATE)
+                    .getString(ROLL_GROUPS_PREF, "");
+            if (raw == null || raw.isEmpty()) return;
+            final org.json.JSONObject o = new org.json.JSONObject(raw);
+            final java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                final String k = keys.next();
+                final String v = o.optString(k, "");
+                if (k != null && !k.isEmpty() && v != null && !v.isEmpty())
+                    rollGroups.put(k, v);
+            }
+        } catch (Throwable t) {
+            DebugSink.text("library", "roll groups read: " + t);
+        }
+    }
+
+    private void persistRollGroups() {
+        try {
+            final org.json.JSONObject o = new org.json.JSONObject();
+            for (Map.Entry<String, String> e : rollGroups.entrySet()) o.put(e.getKey(), e.getValue());
+            getContext().getSharedPreferences("ui", Context.MODE_PRIVATE).edit()
+                    .putString(ROLL_GROUPS_PREF, o.toString()).apply();
+        } catch (Throwable t) {
+            DebugSink.text("library", "roll groups write: " + t);
+        }
+    }
+
+    private String rollGroupOf(Item it) {
+        if (it == null) return "";
+        ensureRollGroups();
+        final String v = rollGroups.get(rollGroupKey(it));
+        return v == null ? "" : v;
+    }
+
+    /** Long-press on a 02 sleeve card: 改分组 / 删除整卷. */
+    private void showRollActions(final List<Item> items) {
+        if (items == null || items.isEmpty()) return;
+        final String roll = canonicalRollName(titleFor(items.get(0)));
+        if (sheet != null) sheet.close(false);
+        final Sheet s = new Sheet(getContext());
+        sheet = s;
+        s.header("胶卷选项", A.text3);
+        final Label name = label(roll, sp(15f), A.monoM, A.text);
+        name.setBold(true);
+        name.setPadding(0, A.dpi(10), 0, A.dpi(4));
+        s.content.addView(name);
+        final Label count = label(Lang.f("%d 张 · 长按胶卷分类", items.size()),
+                sp(10.5f), A.mono, A.text3);
+        count.setPadding(0, 0, 0, A.dpi(10));
+        s.content.addView(count);
+        s.content.addView(hairline());
+        final Label rg = label("改分组…", sp(14f), A.han, A.text);
+        rg.setPadding(0, A.dpi(14), 0, A.dpi(14));
+        rg.setOnClickListener(v -> {
+            if (sheet == s) s.close(false);
+            promptRollGroup(items, roll);
+        });
+        s.content.addView(rg);
+        s.content.addView(hairline());
+        final Label del = label(Lang.f("删除整卷 · %d 张", items.size()),
+                sp(14f), A.han, A.accent);
+        del.setPadding(0, A.dpi(14), 0, A.dpi(14));
+        del.setOnClickListener(v -> {
+            if (sheet == s) s.close(false);
+            confirmDeleteRoll(items, roll);
+        });
+        s.content.addView(del);
+        s.footer.addView(button("取消", false, () -> { if (sheet == s) s.close(false); }),
+                new LinearLayout.LayoutParams(-1, A.dpi(44)));
+        s.show();
+    }
+
+    private void promptRollGroup(final List<Item> items, final String current) {
+        if (sheet != null) sheet.close(false);
+        final Sheet s = new Sheet(getContext());
+        sheet = s;
+        s.header("改分组", A.accent);
+        final Label now = label(current, sp(14f), A.monoM, A.text);
+        now.setBold(true);
+        now.setPadding(0, A.dpi(8), 0, A.dpi(4));
+        s.content.addView(now);
+        final Label note = label("同一分组名的照片会合到一卷。输入已有胶卷名即可合并。",
+                sp(11f), A.han, A.text2);
+        note.setPadding(0, 0, 0, A.dpi(14));
+        s.content.addView(note);
+        final EditText input = field("");
+        input.setText(current);
+        input.setSelection(input.getText().length());
+        s.content.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        s.footer.addView(button("取消", false, () -> { if (sheet == s) s.close(false); }),
+                new LinearLayout.LayoutParams(0, A.dpi(44), 1f));
+        final LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, A.dpi(44), 1.4f);
+        slp.leftMargin = A.dpi(10);
+        final Label save = button("保存", true, null);
+        save.setOnClickListener(v -> {
+            String name = input.getText() == null ? "" : input.getText().toString().trim();
+            if (name.isEmpty()) { toast("分组名不能为空"); return; }
+            name = canonicalRollName(name);
+            final boolean changed = applyRollGroup(items, name);
+            if (sheet == s) s.close(false);
+            toast(changed ? Lang.f("已改分组 · %s（%d 张）", name, items.size())
+                    : Lang.t("分组没有变化"));
+        });
+        s.footer.addView(save, slp);
+        s.show();
+    }
+
+    /** Write a group name onto every item that does not already carry it. */
+    private boolean applyRollGroup(final List<Item> items, final String wanted) {
+        if (items == null || items.isEmpty() || wanted == null || wanted.isEmpty()) return false;
+        final String name = canonicalRollName(wanted);
+        ensureRollGroups();
+        boolean changed = false;
+        for (Item it : items) {
+            final String key = rollGroupKey(it);
+            if (key.isEmpty()) continue;
+            if (name.equals(rollGroups.get(key))) continue;
+            rollGroups.put(key, name);
+            changed = true;
+        }
+        if (changed) {
+            persistRollGroups();
+            fillSleeves();
+            if (archive != null && archive.isOpen()) archive.dataChanged();
+        }
+        return changed;
+    }
+
+    private void forgetRollGroups(final List<Item> items) {
+        ensureRollGroups();
+        boolean changed = false;
+        if (items != null) for (Item it : items) {
+            final String key = rollGroupKey(it);
+            if (!key.isEmpty() && rollGroups.remove(key) != null) changed = true;
+        }
+        if (changed) persistRollGroups();
+    }
+
+    private void confirmDeleteRoll(final List<Item> items, final String roll) {
+        if (items == null || items.isEmpty()) return;
+        new android.app.AlertDialog.Builder(getContext())
+                .setTitle(Lang.f("删除整卷「%s」？", roll))
+                .setMessage(Lang.f("会删除这一卷的 %d 张照片，无法恢复。", items.size()))
+                .setNegativeButton(Lang.t("取消"), null)
+                .setPositiveButton(Lang.t("删除"), (d, w) -> deleteItemsNow(items, null))
+                .show();
+    }
+
+    /** Route a deletion through the host and refresh both 02 surfaces afterwards. */
+    private void deleteItemsNow(final List<Item> items, final Runnable done) {
+        host.deleteItems(items, () -> {
+            forgetRollGroups(items);
+            fillSleeves();
+            if (archive != null && archive.isOpen()) archive.dataChanged();
+            if (done != null) done.run();
+        });
+    }
+
 
     private String badgeFor(Item it) {
         final String t = norm(titleFor(it));

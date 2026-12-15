@@ -62,6 +62,15 @@ final class FilmArchive extends FrameLayout {
         /** 检验单 ↗ / 整卷检视 — the album's light table. */
         void inspectRoll(Roll roll, int index);
 
+        /**
+         * 长按多选删除: the album deletes these photographs and refreshes its
+         * lists, then calls `done` (UI thread). A fake host may leave it as
+         * the no-op default.
+         */
+        default void deleteItems(List<Library.Item> items, Runnable done) {
+            if (done != null) done.run();
+        }
+
         void toast(String message);
 
         /** ← 相册: the album slides back in. */
@@ -189,6 +198,9 @@ final class FilmArchive extends FrameLayout {
     private boolean fromHome;
     private int selected = -1;
     private boolean detailShown;
+    /** 长按进入多选：marked 是 active.frames 的下标。 */
+    private boolean selectMode;
+    private final java.util.LinkedHashSet<Integer> marked = new java.util.LinkedHashSet<>();
     private boolean closing;
     private int token;
 
@@ -270,6 +282,10 @@ final class FilmArchive extends FrameLayout {
 
     /** Hardware / gesture back. Returns true when a level was consumed. */
     boolean back() {
+        if (selectMode) {
+            cancelSelect();
+            return true;
+        }
         if (!detailShown) return false;
         if (fromHome) {
             host.exitArchive();
@@ -282,6 +298,7 @@ final class FilmArchive extends FrameLayout {
     /** The dataset moved while the vault was open: re-group, keep the page. */
     void dataChanged() {
         if (!isOpen()) return;
+        if (selectMode) { selectMode = false; marked.clear(); }
         refresh();
         if (!detailShown || active == null) return;
         Roll again = null;
@@ -834,6 +851,7 @@ final class FilmArchive extends FrameLayout {
 
         detailBack = label("← 档案库", sp(13f), A.han, A.text);
         detailBack.setOnClickListener(v -> {
+            if (selectMode) { cancelSelect(); return; }
             if (fromHome) host.exitArchive();
             else popDetail();
         });
@@ -921,6 +939,8 @@ final class FilmArchive extends FrameLayout {
         active = r;
         fromHome = home;
         selected = -1;
+        selectMode = false;
+        marked.clear();
         bindDetail();
         detailShown = true;
         detailScreen.setVisibility(VISIBLE);
@@ -973,6 +993,7 @@ final class FilmArchive extends FrameLayout {
             final FrameCell cell = new FrameCell(getContext(), active.frames.get(i), i);
             cells.add(cell);
             grid.addView(cell);
+            cell.paintSelected(selectMode ? marked.contains(i) : i == selected);
         }
         contactHost.addView(grid, new FrameLayout.LayoutParams(-1, -2));
         renderFooter();
@@ -993,6 +1014,28 @@ final class FilmArchive extends FrameLayout {
     private void buildFooter() {
         footer.removeAllViews();
         if (active == null) return;
+        if (selectMode) {
+            final LinearLayout row = new LinearLayout(getContext());
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            final Label count = label(Lang.f("已选 %d / %d", marked.size(), active.frames.size()),
+                    sp(11.5f), A.monoM, A.text);
+            row.addView(count, new LinearLayout.LayoutParams(0, -2, 1f));
+            final Label cancel = label("取消", sp(12f), A.han, A.text2);
+            cancel.setPadding(A.dpi(8), A.dpi(10), A.dpi(8), A.dpi(10));
+            cancel.setOnClickListener(v -> cancelSelect());
+            row.addView(cancel, new LinearLayout.LayoutParams(-2, A.dpi(40)));
+            final Label all = label("全选", sp(12f), A.han, A.text2);
+            all.setPadding(A.dpi(8), A.dpi(10), A.dpi(8), A.dpi(10));
+            all.setOnClickListener(v -> selectAll());
+            row.addView(all, new LinearLayout.LayoutParams(-2, A.dpi(40)));
+            final Label del = accentButton(Lang.f("删除 %d 张", marked.size()), sp(12.5f));
+            if (marked.isEmpty()) del.setOnClickListener(null);
+            else del.setOnClickListener(v -> confirmDeleteSelected());
+            row.addView(del, new LinearLayout.LayoutParams(-2, A.dpi(40)));
+            footer.addView(row, new LinearLayout.LayoutParams(-1, A.dpi(40)));
+            return;
+        }
         if (selected >= 0 && selected < active.frames.size()) {
             final Library.Item it = active.frames.get(selected);
             final LinearLayout row = new LinearLayout(getContext());
@@ -1045,10 +1088,100 @@ final class FilmArchive extends FrameLayout {
     }
 
     private void selectFrame(int idx) {
+        if (selectMode) { toggleMark(idx); return; }
         selected = selected == idx ? -1 : idx;
         for (FrameCell c : cells) c.paintSelected(c.index == selected);
         renderFooter();
     }
+
+    private void enterSelect(int idx) {
+        if (active == null || idx < 0 || idx >= active.frames.size()) return;
+        selectMode = true;
+        selected = -1;
+        marked.clear();
+        marked.add(idx);
+        paintMarks();
+        renderFooter();
+    }
+
+    private void toggleMark(int idx) {
+        if (!selectMode) { enterSelect(idx); return; }
+        if (!marked.remove(idx)) marked.add(idx);
+        if (marked.isEmpty()) selectMode = false;
+        paintMarks();
+        renderFooter();
+    }
+
+    private void selectAll() {
+        if (active == null) return;
+        selectMode = true;
+        marked.clear();
+        for (int i = 0; i < active.frames.size(); ++i) marked.add(i);
+        paintMarks();
+        renderFooter();
+    }
+
+    private void cancelSelect() {
+        selectMode = false;
+        marked.clear();
+        paintMarks();
+        renderFooter();
+    }
+
+    private void paintMarks() {
+        for (FrameCell c : cells)
+            c.paintSelected(selectMode ? marked.contains(c.index) : c.index == selected);
+    }
+
+    /** The positive side of the delete confirmation; split out for probes. */
+    private void deleteMarkedNow() {
+        if (active == null || marked.isEmpty()) return;
+        final List<Library.Item> targets = new ArrayList<>();
+        for (int i = 0; i < active.frames.size(); ++i)
+            if (marked.contains(i)) targets.add(active.frames.get(i));
+        if (targets.isEmpty()) return;
+        selectMode = false;
+        marked.clear();
+        for (FrameCell c : cells) c.paintSelected(false);
+        renderFooter();
+        host.deleteItems(targets, () -> {
+            if (detailShown && active != null) bindDetail();
+        });
+    }
+
+    private void confirmDeleteSelected() {
+        if (active == null || marked.isEmpty()) return;
+        final int n = marked.size();
+        boolean files = false;
+        for (int i = 0; i < active.frames.size(); ++i)
+            if (marked.contains(i) && "export".equals(active.frames.get(i).source)) {
+                files = true;
+                break;
+            }
+        final String note = Lang.t(files ? "会从相册删除这些导出文件，无法恢复。"
+                : "会从照片栏移除这些照片（文件本身不动）。");
+        new android.app.AlertDialog.Builder(getContext())
+                .setTitle(Lang.f("删除 %d 张照片？", n))
+                .setMessage(note)
+                .setNegativeButton(Lang.t("取消"), null)
+                .setPositiveButton(Lang.t("删除"), (d, w) -> deleteMarkedNow())
+                .show();
+    }
+
+    // Probe hooks for long-press multi-select (never called by the product).
+    boolean probeSelecting() { return selectMode; }
+    int probeMarkedCount() { return marked.size(); }
+    void probeLongPress(int index) {
+        if (selectMode) toggleMark(index);
+        else enterSelect(index);
+    }
+    void probeTap(int index) {
+        if (selectMode) toggleMark(index);
+        else selectFrame(index);
+    }
+    void probeSelectAll() { selectAll(); }
+    void probeCancelSelect() { cancelSelect(); }
+    void probeDeleteMarked() { deleteMarkedNow(); }
 
     private final class FrameCell extends FrameLayout {
         final Library.Item item;
@@ -1087,7 +1220,16 @@ final class FilmArchive extends FrameLayout {
                 photo.setLoading(false);
                 if (b != null) photo.setBitmap(b);
             });
-            setOnClickListener(v -> selectFrame(index));
+            setOnClickListener(v -> {
+                if (selectMode) toggleMark(index);
+                else selectFrame(index);
+            });
+            setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                if (selectMode) toggleMark(index);
+                else enterSelect(index);
+                return true;
+            });
         }
 
         void paintSelected(boolean on) {

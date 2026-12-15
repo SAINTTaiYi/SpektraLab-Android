@@ -326,32 +326,73 @@ final class SettingsV3 extends FrameLayout {
     // insists on a visible platform scroller on some ROMs, and `OverScroller`
     // reads a Global setting at construction -- which SKIPS the whole view in
     // an app_process probe and hides every bug behind a SecurityException.
-    // This is fifty lines of arithmetic instead, and the probe can drive it.
+    // This is arithmetic instead, and the probe can drive it.
+    //
+    // **The fling is the platform's own curve, not an exponential.** AOSP's
+    // Scroller computes the distance and duration of a flick with INFLEXION and
+    // DECELERATION_RATE and then walks a spline; the old `v *= exp(-3.6 dt)`
+    // here gave 2-3x the native travel and ran 2-3x as long -- 「滑得很飘」.
+    // The spline is a Hermite through (0,0)-(1,1) whose start slope is
+    // 1/INFLEXION and end slope 0; since v0*T/D works out to exactly 1/0.35 for
+    // AOSP's D and T, one constant reproduces the shape.
+    //
+    // The other things a finger feels, each one a bug that was here:
+    //  - a tap that stops a glide must NOT press the row under it (swallow the
+    //    whole gesture when the DOWN lands on a moving pane);
+    //  - VelocityTracker must see the REAL down time (a synthetic DOWN stamped
+    //    with the crossing MOVE's time made short flicks fling wrong);
+    //  - a second finger must not make the page jump (active pointer id);
+    //  - overscroll is a rubber band on an unclamped position, not a factor
+    //    re-applied to the position on every move (that snapped back while
+    //    still dragging);
+    //  - the fling's first frame must already move (t0 is taken at release,
+    //    not on the animator's first callback).
     private final class PaneScroll extends FrameLayout {
+        /** AOSP Scroller: the tension point of the fling curve. */
+        private static final float INFLEXION = 0.35f;
+        private static final double DECEL_RATE = Math.log(0.78) / Math.log(0.9);
+        /** ViewConfiguration.getScrollFriction(); straight from the framework. */
+        private static final double SCROLL_FRICTION = 0.015;
+
         private float downX, downY, lastY;
+        private int activePtr = -1;
         private boolean dragging;
-        private VelocityTracker vt;
-        private android.animation.ValueAnimator fling;
-        /**
-         * **Sub-pixel, because the finger is.** This was an `int` fed by
-         * `Math.round(dy)`: at 120 Hz a slow drag is ~2.5 px a frame, so the
-         * page advanced 2, 3, 2, 3 px and every piece of text shivered by up to
-         * a pixel -- 「滑动还是会跳帧」. `translationY` is a float and HWUI
-         * samples it with bilinear filtering, so the same drag is smooth; on
-         * release (or the end of a fling) `snap()` puts it back on whole pixels
-         * so a still page is crisp.
-         */
-        private float posF;
         /** The slop the finger crossed before the intercept, paid back over a
          *  few frames instead of as one jump. */
         private float catchUp;
-        /** Content velocity during a fling, px/s (positive = the page moves up). */
-        private float vel;
-        private long lastFrameMs;
+        private VelocityTracker vt;
+        private final float minFling, maxFling;
+
+        /** Sub-pixel, because the finger is. `translationY` is a float and HWUI
+         *  samples it bilinearly; `snap()` puts a resting page on whole pixels. */
+        private float posF;
+        /** Unclamped offset while dragging; `posF` is its rubber-banded view. */
+        private float dragRaw;
+
+        /** 0 idle, 1 fling, 2 spring-back. Choreographer frames, NOT ValueAnimator:
+         *  the system animator-duration scale applies to ValueAnimator -- with
+         *  animations switched off it ends on its first frame, which is
+         *  「松手就停」. A ScrollView glides regardless of that setting. */
+        private static final int IDLE = 0, FLING = 1, SETTLE = 2;
+        private int anim = IDLE;
+        private float flingFrom, flingDist, flingDurMs;
+        private long flingT0;
+        private float settleFrom, settleTo, settleDurMs;
+        private long settleT0;
+        private final Runnable stepper = new Runnable() {
+            @Override public void run() {
+                if (anim == FLING) tickFling();
+                else if (anim == SETTLE) tickSettle();
+                if (anim != IDLE) postOnAnimation(this);
+            }
+        };
 
         PaneScroll(Context c) {
             super(c);
             setClipChildren(true);
+            final android.view.ViewConfiguration vc = android.view.ViewConfiguration.get(c);
+            minFling = vc.getScaledMinimumFlingVelocity();
+            maxFling = vc.getScaledMaximumFlingVelocity();
         }
 
         @Override protected void onMeasure(int wSpec, int hSpec) {
@@ -403,6 +444,8 @@ final class SettingsV3 extends FrameLayout {
 
         int pos() { return Math.round(posF); }
 
+        float posFloat() { return posF; }
+
         /** `setTranslationY` already invalidates; a second `invalidate()` here
          *  only marked the whole viewport dirty again. */
         private void applyPos() {
@@ -418,188 +461,299 @@ final class SettingsV3 extends FrameLayout {
         }
 
         void scrollToPos(int y) {
+            stopAnim();
             final int max = maxScroll();
             posF = Math.max(0, Math.min(max, y));
             applyPos();
         }
 
-        void scrollByPx(float dy) {
-            final float max = maxScroll();
-            float next = posF + dy;
-            if (next < 0f) next = next * 0.34f;
-            else if (next > max) next = max + (next - max) * 0.34f;
-            posF = next;
+        /** Keeps a fractional position across a rebuild; a running glide goes on. */
+        void restorePos(float p) {
+            if (anim == IDLE) posF = Math.max(0f, p);
             applyPos();
         }
 
         void clamp() {
             final int max = maxScroll();
-            if (posF > max) posF = max;
-            if (posF < 0f) posF = 0f;
+            if (posF > max || posF < 0f) {
+                posF = Math.max(0f, Math.min(max, posF));
+                stopAnim();
+            }
             applyPos();
         }
 
-        void stop() {
-            if (fling != null) { fling.cancel(); fling = null; }
+        boolean isMoving() { return anim != IDLE; }
+
+        private void stopAnim() {
+            anim = IDLE;
+            removeCallbacks(stepper);
+        }
+
+        private void recycleVt() {
+            if (vt != null) { vt.recycle(); vt = null; }
+        }
+
+        /** Rubber band: 42 % of the finger at first, saturating at the viewport. */
+        private float rubber(float x, float vp) {
+            final float c = 0.42f;
+            final float d = Math.max(1f, vp);
+            return (c * d * x) / (d + c * x);
+        }
+
+        private float invRubber(float f, float vp) {
+            final float c = 0.42f;
+            final float d = Math.max(1f, vp);
+            if (f >= d * 0.94f) return d * 4f;
+            return (f * d) / (c * (d - f));
+        }
+
+        private float displayPos(float raw, float max) {
+            final float vp = Math.max(1f, getHeight());
+            if (raw < 0f) return -rubber(-raw, vp);
+            if (raw > max) return max + rubber(raw - max, vp);
+            return raw;
+        }
+
+        private float rawFromPos(float pos, float max) {
+            final float vp = Math.max(1f, getHeight());
+            if (pos < 0f) return -invRubber(-pos, vp);
+            if (pos > max) return max + invRubber(pos - max, vp);
+            return pos;
+        }
+
+        /** A real DOWN at the gesture's own time: VelocityTracker treats the
+         *  move that crossed the slop as the beginning otherwise, and a short
+         *  flick then comes out with a speed the finger never had. */
+        private void seedVelocity(long downTime) {
+            recycleVt();
+            vt = VelocityTracker.obtain();
+            final MotionEvent d = MotionEvent.obtain(downTime, downTime,
+                    MotionEvent.ACTION_DOWN, downX, downY, 0);
+            vt.addMovement(d);
+            d.recycle();
+        }
+
+        private void dropPointer(MotionEvent e) {
+            final int upIdx = e.getActionIndex();
+            if (e.getPointerId(upIdx) != activePtr) return;
+            final int newIdx = upIdx == 0 ? 1 : 0;
+            if (newIdx >= e.getPointerCount()) { activePtr = -1; return; }
+            activePtr = e.getPointerId(newIdx);
+            final float y = e.getY(newIdx);
+            downX = e.getX(newIdx);
+            downY = y;
+            lastY = y;
+            catchUp = 0f;
+            dragRaw = rawFromPos(posF, maxScroll());
         }
 
         @Override public boolean onInterceptTouchEvent(MotionEvent e) {
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = e.getX();
-                    downY = e.getY();
-                    lastY = downY;
-                    dragging = false;
-                    stop();
-                    return false;
-                case MotionEvent.ACTION_MOVE: {
-                    final float dy = e.getY() - downY;
-                    final float dx = e.getX() - downX;
-                    if (!dragging && Math.abs(dy) > D(6) && Math.abs(dy) > Math.abs(dx)) {
-                        dragging = true;
-                        // **The slop is owed, not thrown away, and not jumped
-                        // either.** Resetting `lastY` here made the first move
-                        // carry only the remaining distance (a 6-20 dp lag at
-                        // the start); keeping `downY` made the first move carry
-                        // all of it (a 6-20 dp jump -- 「快速滑动时会跳」). It is
-                        // paid back at ≤6 px a frame instead.
-                        catchUp = lastY - e.getY();
-                        lastY = e.getY();
-                        // **Velocity needs the DOWN.** `onInterceptTouchEvent`
-                        // swallows it, so the tracker used to start at the
-                        // first MOVE -- a fling's speed then came from a
-                        // truncated history, and a fast flick could open with a
-                        // speed the finger never had.
-                        if (vt != null) vt.recycle();
-                        vt = VelocityTracker.obtain();
-                        final MotionEvent d = MotionEvent.obtain(e.getDownTime(),
-                                e.getEventTime(), MotionEvent.ACTION_DOWN, downX, downY, 0);
-                        vt.addMovement(d);
-                        d.recycle();
-                        // This MOVE is delivered to `onTouchEvent` too, which
-                        // feeds the tracker -- adding it here would count it twice.
-                        return true;
-                    }
-                    return false;
+            final int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+                lastY = downY;
+                catchUp = 0f;
+                dragging = false;
+                activePtr = e.getPointerId(0);
+                if (anim != IDLE) {
+                    // **A finger landing on a moving pane stops it and is
+                    // swallowed.** If this DOWN reached the row underneath,
+                    // lifting the finger would toggle that row -- stopping a
+                    // glide must never press anything.
+                    stopAnim();
+                    return true;
                 }
-                default:
-                    return false;
+                return false;
             }
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                dropPointer(e);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                activePtr = -1;
+                return false;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (dragging) return true;
+                if (activePtr < 0) return false;
+                final int idx = e.findPointerIndex(activePtr);
+                if (idx < 0) return false;
+                final float y = e.getY(idx);
+                final float dy = y - downY;
+                final float dx = e.getX(idx) - downX;
+                if (Math.abs(dy) > D(6) && Math.abs(dy) > Math.abs(dx)) {
+                    dragging = true;
+                    // **The slop is owed, not thrown away, and not jumped
+                    // either.** `lastY` was the DOWN; the crossing MOVE is not
+                    // delivered to onTouchEvent (the child only gets CANCEL),
+                    // so the distance it covered is carried in `catchUp` and
+                    // paid back at ≤6 dp a frame.
+                    catchUp = lastY - y;
+                    lastY = y;
+                    dragRaw = rawFromPos(posF, maxScroll());
+                    seedVelocity(e.getDownTime());
+                    return true;
+                }
+                return false;
+            }
+            return false;
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
-            if (vt == null) vt = VelocityTracker.obtain();
-            vt.addMovement(e);
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    lastY = e.getY();
-                    catchUp = 0f;
-                    stop();
-                    return true;
-                case MotionEvent.ACTION_MOVE: {
-                    final float dy = lastY - e.getY();
-                    lastY = e.getY();
-                    // **No rounding here.** The sub-pixel delta is the whole
-                    // point; `posF` carries the fraction across frames.
-                    float add = dy;
-                    if (catchUp != 0f) {
-                        final float extra = Math.max(-D(6), Math.min(D(6), catchUp));
-                        catchUp -= extra;
-                        add += extra;
-                    }
-                    scrollByPx(add);
-                    return true;
+            final int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+                lastY = downY;
+                catchUp = 0f;
+                activePtr = e.getPointerId(0);
+                dragging = true;
+                stopAnim();
+                recycleVt();
+                vt = VelocityTracker.obtain();
+                vt.addMovement(e);
+                dragRaw = rawFromPos(posF, maxScroll());
+                return true;
+            }
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                dropPointer(e);
+                if (vt != null) vt.addMovement(e);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                if (vt != null) vt.addMovement(e);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (vt == null) vt = VelocityTracker.obtain();
+                vt.addMovement(e);
+                final int idx = activePtr >= 0 ? e.findPointerIndex(activePtr) : -1;
+                final float y = idx >= 0 ? e.getY(idx) : e.getY();
+                final float dy = lastY - y;
+                lastY = y;
+                // **No rounding here.** The sub-pixel delta is the whole point;
+                // `posF` carries the fraction across frames.
+                float add = dy;
+                if (catchUp != 0f) {
+                    final float lim = D(6);
+                    final float extra = Math.max(-lim, Math.min(lim, catchUp));
+                    catchUp -= extra;
+                    add += extra;
                 }
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL: {
-                    float upVel = 0f;
-                    if (e.getActionMasked() == MotionEvent.ACTION_UP && vt != null) {
-                        vt.computeCurrentVelocity(1000);
-                        upVel = vt.getYVelocity();
-                    }
-                    if (vt != null) { vt.recycle(); vt = null; }
-                    dragging = false;
-                    catchUp = 0f;
-                    final float max = maxScroll();
-                    if (posF < 0f || posF > max) settle();
-                    else if (Math.abs(upVel) > 300f) startFling(upVel);
-                    else if (fling == null) snap();
-                    return true;
+                dragRaw += add;
+                posF = displayPos(dragRaw, maxScroll());
+                applyPos();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                float upVel = 0f;
+                if (action == MotionEvent.ACTION_UP && vt != null) {
+                    vt.computeCurrentVelocity(1000, maxFling);
+                    upVel = activePtr >= 0 ? vt.getYVelocity(activePtr) : vt.getYVelocity();
                 }
+                recycleVt();
+                dragging = false;
+                catchUp = 0f;
+                activePtr = -1;
+                final float max = maxScroll();
+                if (posF < 0f || posF > max) settle();
+                else if (action == MotionEvent.ACTION_UP && Math.abs(upVel) >= minFling) startFling(upVel);
+                else snap();
+                return true;
             }
             return true;
         }
 
-        /** Friction of a fling, 1/s. Native scrollers land near this. */
-        private static final float FLING_FRICTION = 3.6f;
+        /** AOSP Scroller's physical coefficient: gravity * inch/m * ppi * 0.84. */
+        private double physicalCoeff() {
+            return 9.80665 * 39.37 * (density * 160.0) * 0.84;
+        }
 
         /**
-         * **Velocity first, clock second.**
+         * Android's own fling curve, driven by Choreographer frames.
          *
-         * <p>The old fling tweened between `from` and `from - vy*0.22` over a
-         * duration proportional to that distance. Two things follow, and both
-         * are 「快速滑动时会跳」: the tween opened at a speed unrelated to the
-         * flick (a fast one visibly stuttered at release), and a fling into a
-         * wall ran its whole clock and then stopped dead. Here the animation
-         * is only a ticker; the page integrates the velocity the finger gave,
-         * with exponential friction, and stops the frame it reaches a wall.
+         * <p>Distance and duration are Scroller.getSplineFlingDistance and
+         * getSplineFlingDuration; the position spline is the Hermite that starts
+         * at the flick's velocity and ends at rest:
+         * {@code p(t) = (k-2)t^3 + (3-2k)t^2 + k t}, {@code k = 1/INFLEXION}.
+         *
+         * <p>**Not gated on `motion`** (界面动画) and not a ValueAnimator: inertia
+         * is the continuation of the finger's own motion, like a ScrollView's.
+         * 界面动画 says "文字逐字、边框、滑竿刻度、相纸条、页面转场" -- it does not
+         * list scrolling, and turning it off used to turn every release into a
+         * dead stop.
          */
         private void startFling(float vy) {
             final float max = maxScroll();
-            final float v0 = -vy;                 // content velocity, px/s
-            if (!motion || Math.abs(v0) < 60f) { snap(); return; }
+            float v0 = -vy;                 // content velocity, px/s (positive scrolls down the page)
+            if (Math.abs(v0) < minFling) { snap(); return; }
             if (posF < 0f || posF > max) { settle(); return; }
-            stop();
-            vel = v0;
-            lastFrameMs = 0L;
-            fling = android.animation.ValueAnimator.ofFloat(0f, 1f);
-            fling.setDuration(2400);
-            fling.setInterpolator(new android.view.animation.LinearInterpolator());
-            fling.addUpdateListener(a -> {
-                if (fling == null) return;
-                final long now = android.os.SystemClock.uptimeMillis();
-                if (lastFrameMs == 0L) { lastFrameMs = now; return; }
-                final float dt = Math.min(0.05f, (now - lastFrameMs) / 1000f);
-                lastFrameMs = now;
-                vel *= (float) Math.exp(-FLING_FRICTION * dt);
-                float next = posF + vel * dt;
-                final float m = maxScroll();
-                if (next <= 0f) { next = 0f; vel = 0f; }
-                else if (next >= m) { next = m; vel = 0f; }
-                posF = next;
-                applyPos();
-                if (Math.abs(vel) < 24f) fling.cancel();
-            });
-            fling.addListener(new android.animation.AnimatorListenerAdapter() {
-                @Override public void onAnimationEnd(android.animation.Animator a) {
-                    if (fling != a) return;
-                    fling = null;
-                    snap();
-                }
-            });
-            fling.start();
+            v0 = Math.max(-maxFling, Math.min(maxFling, v0));
+            final double coeff = SCROLL_FRICTION * physicalCoeff();
+            final double l = Math.log(INFLEXION * Math.abs(v0) / coeff);
+            final double dist = coeff * Math.exp(DECEL_RATE / (DECEL_RATE - 1.0) * l);
+            final double dur = 1000.0 * Math.exp(l / (DECEL_RATE - 1.0));
+            if (dist < 1.5) { snap(); return; }
+            app.spektralab.DebugSink.text("settings-scroll",
+                    "fling v=" + Math.round(v0) + " dist=" + Math.round(dist)
+                            + " dur=" + Math.round(dur) + "px/s");
+            stopAnim();
+            anim = FLING;
+            flingFrom = posF;
+            flingDist = (float) (v0 > 0 ? dist : -dist);
+            flingDurMs = (float) Math.max(60.0, dur);
+            flingT0 = android.os.SystemClock.uptimeMillis();
+            postOnAnimation(stepper);
+        }
+
+        private void tickFling() {
+            final long now = android.os.SystemClock.uptimeMillis();
+            final float t = Math.max(0f, Math.min(1f,
+                    (float) (now - flingT0) / flingDurMs));
+            final float max = maxScroll();
+            float next = flingFrom + flingDist * spline(t);
+            // **Strict comparisons**: a fling that starts at the very top moving
+            // down has next == 0 at t == 0, which is not a wall -- the old
+            // <= / >= test cancelled it on the first callback.
+            boolean wall = false;
+            if (next < 0f) { next = 0f; wall = true; }
+            else if (next > max) { next = max; wall = true; }
+            posF = next;
+            applyPos();
+            if (wall || t >= 1f) { stopAnim(); snap(); }
+        }
+
+        private static float spline(float t) {
+            final double k = 1.0 / INFLEXION;
+            final double x = t;
+            return (float) (((k - 2.0) * x + (3.0 - 2.0 * k)) * x * x + k * x);
         }
 
         /** Out of bounds: come back before anything else. */
         private void settle() {
             final float max = maxScroll();
             final float target = Math.max(0f, Math.min(max, posF));
-            if (Math.abs(target - posF) < 0.5f) { snap(); return; }
-            stop();
-            if (!motion) { posF = target; applyPos(); return; }
-            final float from = posF;
-            fling = android.animation.ValueAnimator.ofFloat(from, target);
-            fling.setDuration(180);
-            fling.setInterpolator(new DecelerateInterpolator(2f));
-            fling.addUpdateListener(a -> { posF = (Float) a.getAnimatedValue(); applyPos(); });
-            fling.addListener(new android.animation.AnimatorListenerAdapter() {
-                @Override public void onAnimationEnd(android.animation.Animator a) {
-                    if (fling != a) return;
-                    fling = null;
-                    snap();
-                }
-            });
-            fling.start();
+            final float d = target - posF;
+            if (Math.abs(d) < 0.5f) { snap(); return; }
+            stopAnim();
+            settleFrom = posF;
+            settleTo = target;
+            settleDurMs = Math.max(140f, Math.min(320f, 120f + Math.abs(d) * 0.45f));
+            settleT0 = android.os.SystemClock.uptimeMillis();
+            anim = SETTLE;
+            postOnAnimation(stepper);
+        }
+
+        private void tickSettle() {
+            final long now = android.os.SystemClock.uptimeMillis();
+            final float t = Math.max(0f, Math.min(1f,
+                    (float) (now - settleT0) / settleDurMs));
+            final float e = 1f - (float) Math.pow(1f - t, 3.2);
+            posF = settleFrom + (settleTo - settleFrom) * e;
+            applyPos();
+            if (t >= 1f) { anim = IDLE; snap(); }
         }
 
     }
@@ -1139,7 +1293,7 @@ final class SettingsV3 extends FrameLayout {
 
     private void buildRoot(Snapshot s) {
         if (body == null) return;
-        final int keep = scroll == null ? 0 : scroll.pos();
+        final float keep = scroll == null ? 0f : scroll.posFloat();
         body.removeAllViews();
 
         section(body, 1, "外观", "APPEARANCE", true);
@@ -1222,10 +1376,7 @@ final class SettingsV3 extends FrameLayout {
         foot.setPadding(0, D(36), 0, D(8));
         body.addView(foot, new LinearLayout.LayoutParams(-1, -2));
 
-        if (scroll != null) {
-            scroll.clamp();
-            scroll.scrollToPos(keep);
-        }
+        if (scroll != null) scroll.restorePos(keep);
     }
 
     private LinearLayout switchRowMono(String title, String sub, boolean on,
@@ -1407,7 +1558,7 @@ final class SettingsV3 extends FrameLayout {
     }
 
     private void buildSub(Snapshot s, String id, boolean reset) {
-        final int keep = (!reset && subScroll != null) ? subScroll.pos() : 0;
+        final float keep = (!reset && subScroll != null) ? subScroll.posFloat() : 0f;
         final String title = "appearance".equals(id) ? "外观与主题"
                 : "diagnostics".equals(id) ? "关于与诊断" : "开源许可";
         final String tag = "appearance".equals(id) ? "APPEARANCE"
@@ -1438,8 +1589,7 @@ final class SettingsV3 extends FrameLayout {
         else if ("diagnostics".equals(id)) { host.fillDevice(s); buildDiagnostics(s); }
         else buildLicences(s);
 
-        subScroll.clamp();
-        subScroll.scrollToPos(keep);
+        subScroll.restorePos(keep);
     }
 
     private PaneScroll subScroll;

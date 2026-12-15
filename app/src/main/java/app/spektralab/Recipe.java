@@ -62,7 +62,16 @@ final class Recipe {
     float ev = 0f;
     float grain = 0.28f;
     float halation = 0.14f;
-    float tempK = 0f;          // view temperature shift, -1..1
+    /**
+     * The optical 色温 slider, **on the -1..1 scale this field is written in**
+     * (the slider itself is ±100, so the row stores it divided by 100).
+     *
+     * <p>It used to store the slider itself, which the worker clamps to ±1 --
+     * a +10.4 preset came back as +1.0 and the ledger, rendering it as Kelvin,
+     * printed 7000 K for a picture that carried +10.4. The look travels the
+     * exact number; this is the summary, and it is on its own field's scale.
+     */
+    float tempK = 0f;
     float contrast = 0f;
     float sat = 0f;
     int latitude = 1;          // RFC-024 contrast mask click (0 off .. 4 limit)
@@ -250,13 +259,57 @@ final class Recipe {
         return o;
     }
 
-    /** The six numbers the sheet prints, exactly as the look will receive them. */
-    String expText() { return String.format(Locale.US, "%+.2f", ev); }
-    String grainText() { return String.format(Locale.US, "%d%%", Math.round(grain * 100)); }
-    String halationText() { return String.format(Locale.US, "%d%%", Math.round(halation * 100)); }
+    /** True when the whole look travelled with this row (989 and later). */
+    private boolean hasLook() { return lookJson != null && !lookJson.isEmpty(); }
+
+    /** One number out of the look, or `fallback` when the row has no look. */
+    private float lookNum(String key, float fallback) {
+        if (!hasLook()) return fallback;
+        try {
+            return (float) new org.json.JSONObject(lookJson).optDouble(key, fallback);
+        } catch (Throwable t) {
+            DebugSink.text("recipe", (id == null ? "?" : id) + " look " + key + ": " + t);
+            return fallback;
+        }
+    }
+
+    private static String percent(float v) {
+        return String.format(Locale.US, "%d%%", Math.round(v * 100f));
+    }
+
+    /**
+     * The six numbers the sheet prints, **exactly as the look will receive them.**
+     *
+     * <p>The row's nine numbers are a floor, not the truth: they are clamped to
+     * the worker's schema (±3 EV, 0..1 grain and halation) while the controls
+     * they summarise reach further, and the look is what actually gets applied.
+     * So the ledger reads the look when the row carries one -- a +4.00 camera
+     * exposure printed as +3.00, and a 颗粒 knob past 1.00 printed as 100 %,
+     * for rows that were perfectly faithful everywhere else.
+     */
+    String expText() {
+        return String.format(Locale.US, "%+.2f", hasLook() ? lookNum("cEv", ev) : ev);
+    }
+
+    String grainText() { return percent(hasLook() ? lookNum("grain", grain) : grain); }
+
+    String halationText() {
+        return percent(hasLook() ? lookNum("halation", halation) : halation);
+    }
+
+    /**
+     * **The 色温 slider's own number, not a Kelvin reading.**
+     *
+     * <p>The view layer is not a white balance: it tilts the channels by ±35 %
+     * and the optical page shows the slider as +10.4. The nine numbers used to
+     * be rendered as `5600 + tempK·1400` K, which printed 7000 K for a picture
+     * carrying +10.4. A row filed before the look travelled keeps the old
+     * reading -- it has nothing better to show.
+     */
     String tempText() {
-        final int k = Math.round(5600 + tempK * 1400f);
-        return (k / 100 * 100) + "K";
+        if (hasLook()) return String.format(Locale.US, "%+.1f", lookNum("vT", 0f));
+        final float k = Math.max(-1f, Math.min(1f, tempK));
+        return (Math.round(5600 + k * 1400f) / 100 * 100) + "K";
     }
     String curveText() {
         switch (latitude) {
