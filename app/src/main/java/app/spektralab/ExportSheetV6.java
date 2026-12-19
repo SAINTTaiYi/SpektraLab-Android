@@ -82,8 +82,9 @@ final class ExportSheetV6 extends FrameLayout {
          * canvas (SL-261212-0379: 蛋糕 on the canvas, 花 in the row).
          */
         String currentKey();
-        boolean formatAvailable(String id);
-        String formatWhy(String id);
+        /** Same question with the range: a batch has no clip to carry. */
+        boolean formatAvailable(String id, boolean batch);
+        String formatWhy(String id, boolean batch);
         boolean sizeAvailable(String format, String size);
         String sizeWhy(String format, String size);
         /** "24 MP · 约 22 秒" -- the file's own pixels, measured. */
@@ -304,7 +305,7 @@ final class ExportSheetV6 extends FrameLayout {
 
     private int hair() { return Math.max(1, dp(1)); }
 
-    private boolean fmtOk(String id) { return host.formatAvailable(id); }
+    private boolean fmtOk(String id) { return host.formatAvailable(id, batch); }
 
     private boolean tierOk(String t) { return host.sizeAvailable(format, t); }
 
@@ -595,7 +596,7 @@ final class ExportSheetV6 extends FrameLayout {
 
     private void pick(List<CellView> group, String id) {
         if (group == fmtCells) {
-            if (!fmtOk(id)) { say(host.formatWhy(id)); return; }
+            if (!fmtOk(id)) { say(host.formatWhy(id, batch)); return; }
             if (id.equals(format)) return;
             format = id;
             clamp();
@@ -1411,6 +1412,8 @@ final class ExportSheetV6 extends FrameLayout {
             return;
         }
         if (batch && selCount() == 0) return;
+        if (!host.formatAvailable(format, batch)) { say(host.formatWhy(format, batch)); return; }
+        if (!host.sizeAvailable(format, tier)) { say(host.sizeWhy(format, tier)); return; }
         // **Asked before anything is on screen.** A refusal must not leave a
         // progress view waiting for an export that will never start.
         if (!host.readyToExport()) return;

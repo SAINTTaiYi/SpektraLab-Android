@@ -37368,7 +37368,6 @@ public class MainActivity extends Activity {
     private ExportSheetV6 exportSheet;
     private String exportFormatSel = "jpeg";
     private String exportSizeSel = "preview";
-    private boolean exportBatchSel = false;
     private int exportLiveEdgeSel = 0;
     /** The clip's own long edge, read once when the panel opens. */
     private int exportClipEdge = 0;
@@ -37418,14 +37417,14 @@ public class MainActivity extends Activity {
      */
     private boolean exportNoFilm() { return filmStock == null || showingOriginal; }
 
-    private boolean exportFormatAvailable(String id) {
+    private boolean exportFormatAvailable(String id, boolean batch) {
         if (exportNoFilm() || frameTemplateOn()) return "jpeg".equals(id);
         // **A batch writes every format the sheet offers.** It used to write
         // JPEG and only JPEG, because a batch has no live clip and no develop
         // animation to carry -- but those are two formats, not the rule. TIFF,
         // linear TIFF, DNG and Ultra HDR all write a still from a still, and a
         // batch is exactly a row of stills. The two that need a video stay grey.
-        if (exportBatchSel && ("live".equals(id) || "dev".equals(id))) return false;
+        if (batch && ("live".equals(id) || "dev".equals(id))) return false;
         final boolean fotu = isFotuStock(filmStock);
         switch (id) {
             // **A slide carries its own headroom.** Since 1.7.5h the map is made
@@ -37448,10 +37447,10 @@ public class MainActivity extends Activity {
     }
 
     /** Why a format is greyed, in the words the panel uses when it is tapped. */
-    private String exportFormatWhy(String id) {
-        if (exportBatchSel) {
+    private String exportFormatWhy(String id, boolean batch) {
+        if (batch) {
             if ("live".equals(id)) return "批量导出暂不支持实况照片，请切回单张";
-            return "批量逐张冲洗，写不了动图与显影动画";
+            if ("dev".equals(id)) return "批量逐张冲洗，写不了动图与显影动画";
         }
         if (exportNoFilm()) return "没有胶片：导出的是原图 JPEG";
         if (frameTemplateOn()) return "画框逐张合成，只写 JPEG";
@@ -37547,7 +37546,7 @@ public class MainActivity extends Activity {
     }
 
     private void clampExportSelection() {
-        if (!exportFormatAvailable(exportFormatSel)) exportFormatSel = "jpeg";
+        if (!exportFormatAvailable(exportFormatSel, false)) exportFormatSel = "jpeg";
         if (!exportSizeAvailable(exportFormatSel, exportSizeSel)) {
             exportSizeSel = exportSizeAvailable(exportFormatSel, "preview") ? "preview" : "full";
         }
@@ -37664,7 +37663,6 @@ public class MainActivity extends Activity {
      */
     private void showExportPanel() {
         loadExportPrefs();
-        exportBatchSel = false;
         exportPicks.clear();
         for (Frame f : frames) if (f.uri != null) exportPicks.add(f);
         exportClipEdge = 0;
@@ -37699,11 +37697,13 @@ public class MainActivity extends Activity {
         exportSheet = new ExportSheetV6(this, new Archive(this, darkTheme), new ExportSheetV6.Host() {
             @Override public boolean isFotu() { return isFotuStock(filmStock); }
 
-            @Override public boolean formatAvailable(String id) {
-                return exportFormatAvailable(id);
+            @Override public boolean formatAvailable(String id, boolean batch) {
+                return exportFormatAvailable(id, batch);
             }
 
-            @Override public String formatWhy(String id) { return exportFormatWhy(id); }
+            @Override public String formatWhy(String id, boolean batch) {
+                return exportFormatWhy(id, batch);
+            }
 
             @Override public boolean sizeAvailable(String format, String size) {
                 return exportSizeAvailable(format, size);
@@ -37902,7 +37902,14 @@ public class MainActivity extends Activity {
             }
             return true;
         }
-        if (!exportFormatAvailable(format) || !exportSizeAvailable(format, size)) return false;
+        if (!exportFormatAvailable(format, batch)) {
+            showInAppToast(exportFormatWhy(format, batch));
+            return false;
+        }
+        if (!exportSizeAvailable(format, size)) {
+            showInAppToast(exportSizeWhy(format, size));
+            return false;
+        }
         final boolean dev = "dev".equals(format);
         final int edge = "live".equals(format)
                 ? (exportLiveEdgeSel > 0 ? exportLiveEdgeSel : LIVE_CLIP_FULL_EDGE) : 0;
@@ -53067,7 +53074,10 @@ public class MainActivity extends Activity {
             showInAppToast("请等当前照片处理完成再批量导出");
             return;
         }
-        if ("live".equals(format) || "dev".equals(format)) return;
+        if ("live".equals(format) || "dev".equals(format)) {
+            showInAppToast(exportFormatWhy(format, true));
+            return;
+        }
         // **实时画质 is a real tier here, not a disabled card.** The first
         // engine's `live` tier is the session's preview edge (1600 px by
         // default); a batch of eight at that size is seconds, not minutes.
