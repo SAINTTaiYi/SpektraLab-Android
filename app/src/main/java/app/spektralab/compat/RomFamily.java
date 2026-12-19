@@ -74,6 +74,14 @@ public enum RomFamily {
         if (s.contains("magicos") || s.contains("magic os")) return MAGICOS;
         if (s.contains("originos") || s.contains("origin os")) return ORIGINOS;
         if (s.contains("funtouch")) return FUNTOUCH;
+        // vivo phones that do not write "OriginOS" into a build string were
+        // answering OTHER -- the one answer that makes every `romFamily:
+        // originos` rule silently skip (five such diag reports: V2366GA,
+        // V2324A, V2354A, V2359A, V2419A, all `Other`). The OPPO line below
+        // is the same fallback: the manufacturer is the evidence.
+        if (m.equals("vivo") || b.equals("vivo") || m.equals("iqoo") || b.equals("iqoo")) {
+            return ORIGINOS;
+        }
         if (s.contains("realme ui") || b.equals("realme")) return REALME_UI;
         if (s.contains("coloros") || s.contains("color os")) return COLOROS;
         // An OPPO whose build strings never say "ColorOS" still runs it. One

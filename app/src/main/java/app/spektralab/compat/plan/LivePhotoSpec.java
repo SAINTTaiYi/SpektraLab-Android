@@ -95,6 +95,16 @@ public final class LivePhotoSpec {
      * matches, not descriptions of the photograph.
      */
     public final String userComment;
+    /**
+     * True: write the vivo single-file dialect.
+     *
+     * <p>The whole dialect, not just one attribute: `xmlns:VCamera` plus its
+     * three identity fields go in the XMP, {@link #userComment} carries vivo's
+     * capture-state sentence, and {@code LivePhotoAssembler} appends the
+     * terminal `uuid` (`vivoMediaExtInfo`) box after the clip. A plain v2 file
+     * is not recognised by the vivo gallery.
+     */
+    public final boolean vivoCamera;
 
     /** Legacy 7-argument form: v2 block on, no MPF, standard header. */
     public LivePhotoSpec(PrimaryLength primaryLength, boolean v1MicroVideo,
@@ -126,6 +136,16 @@ public final class LivePhotoSpec {
                          boolean copyAudio, boolean silentAudio, boolean mpf,
                          HeaderOrder headerOrder, Timestamp timestamp,
                          String oplusOwner, String userComment) {
+        this(primaryLength, v2MotionPhoto, v1MicroVideo, filenameSuffixMP, maxClipEdge, codec,
+                copyAudio, silentAudio, mpf, headerOrder, timestamp, oplusOwner, userComment,
+                false);
+    }
+
+    public LivePhotoSpec(PrimaryLength primaryLength, boolean v2MotionPhoto, boolean v1MicroVideo,
+                         boolean filenameSuffixMP, int maxClipEdge, String codec,
+                         boolean copyAudio, boolean silentAudio, boolean mpf,
+                         HeaderOrder headerOrder, Timestamp timestamp,
+                         String oplusOwner, String userComment, boolean vivoCamera) {
         if (v2MotionPhoto && v1MicroVideo) {
             throw new IllegalArgumentException(
                     "a motion photo carries either MotionPhoto (v2) or MicroVideo (v1), never both");
@@ -143,6 +163,7 @@ public final class LivePhotoSpec {
         this.timestamp = timestamp == null ? Timestamp.FIRST_KEYFRAME : timestamp;
         this.oplusOwner = oplusOwner;
         this.userComment = userComment;
+        this.vivoCamera = vivoCamera;
     }
 
     /** The verified v2 shape. Do not edit without changing the golden fixture too. */
@@ -191,6 +212,51 @@ public final class LivePhotoSpec {
                     true, true, true, HeaderOrder.NATIVE, Timestamp.FIRST_KEYFRAME);
 
     /**
+     * The EXIF UserComment sentence a vivo camera writes into its own live
+     * photos (vivo X300 Ultra sample, 2026-08). It is a capture-state dump,
+     * not a description: the fields a reader matches are `multi-frame: 1`,
+     * `ispap:1`, `papproctime` and `module: photo`. The values are neutral
+     * copies -- every real capture differs, the shape is the signature.
+     */
+    public static final String VIVO_USER_COMMENT =
+            "filter: 2237; fileterIntensity: 0.000000; filterMask: 0; captureOrientation: 90;\n"
+            + "niceRunStatus: 1002; hdrForward: 7; shaking: 0.000000; highlight: 1; motionR: 0; algolist: 0;\n"
+            + "multi-frame: 1;\n"
+            + "brp_mask: 0;\n"
+            + "brp_del_th: 0.0000,0.0000;\n"
+            + "brp_del_sen: 0.0000,0.0000;\n"
+            + "delta:1;\n"
+            + "bokeh:1;\n"
+            + "ispap:1;\n"
+            + "papproctime: 2000:01:01 00:00:00;\n"
+            + "module: photo;hw-remosaic: false;touch: (-1.0, -1.0);sceneMode: 13107200;cct_value: 0;"
+            + "AI_Scene: (-1, -1);aec_lux: 130.098;aec_lux_index: 0;albedo:  ;confidence:  ;"
+            + "motionLevel: -1;weatherinfo: weather: cloudy,icon:1,weatherInfo:100;temperature: 37;"
+            + "zeissColor: bright;";
+
+    /**
+     * The vivo / iQOO (OriginOS) single-file dialect, from vivo's own X300
+     * samples and the VivoLivePhotoProtocol / LibLivePhoto reference:
+     *
+     * <pre>
+     * XMP      xmlns:VCamera="http://ns.vivo.com/photos/1.0/camera/"
+     *          VCamera:VMotionPhotoVersion="1" VCamera:VMotionPhotoSource="1"
+     *          VCamera:VMediaKitVersion="1.0.0.9"
+     * primary  no Item:Length / Item:Padding (same as the 860 shape)
+     * video    Item:Length = clip + the vivo tail, Item:Padding="0"
+     * EXIF     UserComment = {@link #VIVO_USER_COMMENT}
+     * tail     uuid box, user type vivoMediaExtInfo, after the clip
+     * </pre>
+     *
+     * <p>Not the default: one phone's evidence is a choice, not a policy --
+     * the same rule that keeps OPLUS_NATIVE out of the default path.
+     */
+    public static final LivePhotoSpec VIVO_NATIVE =
+            new LivePhotoSpec(PrimaryLength.ABSENT, true, false, false, 1440, "h264",
+                    true, true, false, HeaderOrder.STANDARD, Timestamp.FIRST_KEYFRAME,
+                    null, VIVO_USER_COMMENT, true);
+
+    /**
      * A copy with one block swapped.
      *
      * <p>{@code true,true} is rejected by the constructor: mixing the blocks is
@@ -201,7 +267,7 @@ public final class LivePhotoSpec {
     public LivePhotoSpec withBlock(boolean v2, boolean v1) {
         return new LivePhotoSpec(primaryLength, v2, v1, filenameSuffixMP, maxClipEdge,
                 codec, copyAudio, silentAudio, mpf, headerOrder, timestamp,
-                oplusOwner, userComment);
+                oplusOwner, userComment, vivoCamera);
     }
 
     /**
@@ -214,7 +280,7 @@ public final class LivePhotoSpec {
     public LivePhotoSpec withOplus(String owner, String comment) {
         return new LivePhotoSpec(primaryLength, v2MotionPhoto, v1MicroVideo, filenameSuffixMP,
                 maxClipEdge, codec, copyAudio, silentAudio, mpf, headerOrder, timestamp,
-                owner, comment);
+                owner, comment, vivoCamera);
     }
 
     public static LivePhotoSpec of(CompatValues v) {
@@ -259,6 +325,7 @@ public final class LivePhotoSpec {
                 + " edge=" + maxClipEdge + " codec=" + codec
                 + " audio=" + copyAudio + " silent=" + silentAudio
                 + " mpf=" + mpf + " header=" + headerOrder.name().toLowerCase()
-                + " ts=" + timestamp.name().toLowerCase();
+                + " ts=" + timestamp.name().toLowerCase()
+                + " vivo=" + vivoCamera;
     }
 }

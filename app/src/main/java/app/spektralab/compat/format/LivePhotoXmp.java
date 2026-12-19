@@ -210,6 +210,18 @@ public final class LivePhotoXmp {
                  .append(" OpCamera:MotionPhotoPrimaryPresentationTimestampUs=\"")
                  .append(timestampUs).append("\" ");
             }
+            // **The vivo identity block.** vivo's gallery reads
+            // `GCamera:MotionPhoto="1"` like everyone else, but a plain v2
+            // file carries no signature it tests for; these three attributes
+            // (plus the EXIF UserComment and the uuid box the assembler adds)
+            // are what the X300 samples carry. Same place as the Oplus block:
+            // inside the v2 description, after the timestamp.
+            if (s.vivoCamera) {
+                b.append(" xmlns:VCamera=\"http://ns.vivo.com/photos/1.0/camera/\"")
+                 .append(" VCamera:VMotionPhotoVersion=\"1\"")
+                 .append(" VCamera:VMotionPhotoSource=\"1\"")
+                 .append(" VCamera:VMediaKitVersion=\"1.0.0.9\"");
+            }
         }
         if (s.v1MicroVideo) {
             b.append(" GCamera:MicroVideo=\"1\"")

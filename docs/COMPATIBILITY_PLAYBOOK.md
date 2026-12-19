@@ -253,6 +253,14 @@ bash scripts/check.sh --fast   # 只跑前两项
   在真机上确认过的那一种，再以「点名设备」的形式写回 `BuiltinRules`。
 - **`romFamily` 会漏 OPPO**：PMA110（ColorOS）的 build 字符串里没有 `coloros`，旧 `detect` 答 `other`，
   于是所有 `romFamily: coloros` 的规则静默跳过。现在 `manufacturer/brand == oppo` 也归 `COLOROS`。
+- **vivo 的徽标还要自己的签名**（1.7.8gn）：vivo X300 系的单文件实况除了 `GCamera:MotionPhoto="1"` 还带
+  `xmlns:VCamera` 三字段（`VMotionPhotoVersion="1"` / `VMotionPhotoSource="1"` / `VMediaKitVersion="1.0.0.9"`）、
+  EXIF `UserComment` 的采集状态句（`multi-frame: 1;` / `ispap:1;` / `papproctime:` / `module: photo;`），
+  以及 clip 之后一个 `uuid(vivoMediaExtInfo)` 盒（`Item:Length` 把它算进去，`videoOffset = fileSize − Item:Length` 仍成立）。
+  只写 Google v2 的 860 形状在一些 vivo ROM 上就是静图。整套是「实况容器」第 5 项
+  `vivo / iQOO（VCamera + vivo 尾盒）`，不是默认（单厂证据）。X100 / X200 及更早是 JPG+MP4 双文件
+  （`com.android.camera.livephoto` id 配对），单文件怎么写都不认。`RomFamily` 也补了 vivo/iQOO → ORIGINOS
+  （原来答 `Other`，所有 `romFamily: originos` 的规则静默跳过）。证据：`docs/VIVO-LIVE-2026-12-19.md`。
 - **ColorOS 的实况只写 v1，而且没有 `OpCamera`**：5 个样本（19.3 / 23.9 / 12.4 / 6.2 / 6.2 MB，经微信转发仍能触发）
   **没有一个带 `GCamera:MotionPhoto`**，全靠 `GCamera:MicroVideo="1"` + `MicroVideoOffset`；
   其中 3 个的 `Container` 只列 `Primary + GainMap`（那是超 HDR，与动图无关），2 个根本没有 Container；

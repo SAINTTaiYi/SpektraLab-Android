@@ -79,6 +79,8 @@ public final class LivePhotoAssembler {
         public String error = "";
         public int xmpCount;
         public long clipOffset = -1;
+        /** The video length the XMP declares: the clip plus any dialect tail. */
+        public long clipLength;
         public long length;
         public int mpfCount;
 
@@ -116,6 +118,12 @@ public final class LivePhotoAssembler {
             r.error = "the clip does not start with an ftyp box";
             return r;
         }
+        // **The vivo tail is part of the declared video.** Its own files put a
+        // terminal uuid box after the clip and count it in Item:Length
+        // (videoOffset = fileSize - Item:Length still holds). Anything other
+        // than the vivo dialect gets no tail and the plain clip length.
+        final byte[] vivoTail = spec.vivoCamera ? VivoExtInfo.box() : null;
+        final long videoLength = (long) clip.length + (vivoTail == null ? 0 : vivoTail.length);
 
         final int eoi = findEoi(still);
         if (eoi < 2) { r.error = "the still has no EOI"; return r; }
@@ -173,7 +181,7 @@ public final class LivePhotoAssembler {
         if (req.userComment != null && !req.userComment.isEmpty()) {
             exif = JpegExif.withUserComment(exif, req.userComment);
         }
-        final byte[] xmp = LivePhotoXmp.segment(clip.length, req.timestampUs, spec);
+        final byte[] xmp = LivePhotoXmp.segment(videoLength, req.timestampUs, spec);
         final int exifLen = exif == null ? 0 : exif.length;
         final int mpfLen = spec.mpf ? 74 : 0;        // one-image MPF, fixed size
         final long finalStillLen = 2L + app0.size() + exifLen + xmp.length + mpfLen
@@ -182,7 +190,7 @@ public final class LivePhotoAssembler {
         final byte[] mpf = spec.mpf ? mpfSegment(finalStillLen) : null;
 
         final ByteArrayOutputStream outBuf = new ByteArrayOutputStream(
-                (int) finalStillLen + clip.length);
+                (int) (finalStillLen + videoLength));
         try {
             outBuf.write(0xFF);
             outBuf.write(0xD8);
@@ -212,12 +220,13 @@ public final class LivePhotoAssembler {
             rest.writeTo(outBuf);
             outBuf.write(still, headerEnd, tailLen);
             outBuf.write(clip);
+            if (vivoTail != null) outBuf.write(vivoTail);
         } catch (IOException e) {
             r.error = "build: " + e;
             return r;
         }
         final byte[] bytes = outBuf.toByteArray();
-        if (bytes.length != finalStillLen + clip.length) {
+        if (bytes.length != finalStillLen + videoLength) {
             r.error = "assembled length is inconsistent";
             return r;
         }
@@ -244,10 +253,16 @@ public final class LivePhotoAssembler {
         // Verify the bytes just written, not the intention.
         r.length = out.length();
         r.clipOffset = finalStillLen;
+        r.clipLength = videoLength;
         r.xmpCount = countXmp(bytes);
         r.mpfCount = countMpf(bytes);
         if (!bytesStartsWith(bytes, (int) finalStillLen, clip)) {
             r.error = "the clip is not byte-identical after assembly";
+            return r;
+        }
+        if (vivoTail != null && !bytesStartsWith(bytes,
+                (int) (finalStillLen + clip.length), vivoTail)) {
+            r.error = "the vivo tail is not after the clip";
             return r;
         }
         if ((bytes[(int) finalStillLen - 2] & 0xFF) != 0xFF

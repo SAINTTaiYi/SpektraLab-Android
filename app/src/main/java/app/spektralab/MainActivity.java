@@ -50675,7 +50675,7 @@ public class MainActivity extends Activity {
             // "no LIVE badge" report has a name on its first upload.
             try {
                 final ContainerInspector.Report check =
-                        ContainerInspector.inspect(out, mp4.length());
+                        ContainerInspector.inspect(out, assembled.clipLength);
                 // `shape` is read back out of the bytes; `liveBlockId()` is what we
                 // meant to write. They must agree -- when they do not, the bug is in
                 // the writer, and that is a different afternoon from a vendor quirk.
@@ -52254,11 +52254,12 @@ public class MainActivity extends Activity {
     // cameras write v1 only. Only the phone in the report can say which shape
     // its gallery and its WeChat accept, so the shape is selectable here and
     // the answer goes back into BuiltinRules as a rule naming that device.
-    private static final String[] LIVE_BLOCK_IDS = {"policy", "v2", "v1", "oplus"};
+    private static final String[] LIVE_BLOCK_IDS = {"policy", "v2", "v1", "oplus", "vivo"};
     private static final String[] LIVE_BLOCK_NAMES = {
             "跟随策略（默认）", "只写 v2（MotionPhoto）",
             "只写 v1（MicroVideo，OPPO 相机那样）",
-            "OPPO / 一加 / realme（Oplus 字段）"};
+            "OPPO / 一加 / realme（Oplus 字段）",
+            "vivo / iQOO（VCamera + vivo 尾盒）"};
 
     private int liveBlockPref() {
         try {
@@ -52284,6 +52285,10 @@ public class MainActivity extends Activity {
             // the OpCamera tokens and the EXIF UserComment, and the MPF whose
             // image size is the entire file. See `LivePhotoSpec.OPLUS_NATIVE`.
             case 3: return app.spektralab.compat.plan.LivePhotoSpec.OPLUS_NATIVE;
+            // The vivo dialect: VCamera fields, a vivo capture-state
+            // UserComment and the terminal vivoMediaExtInfo uuid box. See
+            // `LivePhotoSpec.VIVO_NATIVE`.
+            case 4: return app.spektralab.compat.plan.LivePhotoSpec.VIVO_NATIVE;
             default: return base;
         }
     }

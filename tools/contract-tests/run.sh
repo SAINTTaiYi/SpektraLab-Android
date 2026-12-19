@@ -48,6 +48,7 @@ for c in app.spektralab.compat.LegacyAlbumFileTest \
          app.spektralab.LivePhotoGoldenTest \
          app.spektralab.LivePhotoContractTest \
          app.spektralab.OplusDialectTest \
+         app.spektralab.VivoDialectTest \
          app.spektralab.SourceFilesTest \
          app.spektralab.PhotoWorkTest \
          app.spektralab.NeutralPatchTest \
