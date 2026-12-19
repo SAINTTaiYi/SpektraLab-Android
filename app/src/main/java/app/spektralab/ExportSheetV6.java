@@ -1406,6 +1406,9 @@ final class ExportSheetV6 extends FrameLayout {
     /** The activity re-enters here after the album permission is granted. */
     void beginFromHost() { beginExport(); }
 
+    /** The host's file-size answer landed after the sheet drew: repaint it. */
+    void hostRefreshed() { refresh(false); }
+
     private void beginExport() {
         if (progRunning || host.exporting()) {
             say("正在导出，等这一张写完");

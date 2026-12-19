@@ -232,6 +232,9 @@ public class MainActivity extends Activity {
     private TextView sharePill = null;
     private Bitmap sourceBitmap;
     private Uri sourceUri;
+    /** 导入检查线程顺手读的源文件头（lens EXIF 用）：UI 线程不再为它开 ContentResolver。 */
+    private String sourceHeadCacheUri = null;
+    private byte[] sourceHeadCache = null;
     private Bitmap lastRenderedBitmap;
     /** A chip whose grant was revoked and is waiting for the user to re-pick
      *  the same file: the index that will be repaired, -1 for a normal import. */
@@ -37483,31 +37486,72 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * **The pixels the file actually has.** 原图全尺寸 exports with
-     * `appliedEdge = 0`, so the host decodes the source at its own size -- but
-     * the sheet used to read `importedWidth`, the size the import was cut down
-     * to by the device budget. A 12288x16384 JPEG (201 MP) read as "37 MP"
-     * while the export wrote all 201 of them. Ask the file; fall back to the
-     * frame only when it cannot be measured.
+     * **The pixels the file actually has — measured once per source.**
+     *
+     * <p>原图全尺寸 exports with `appliedEdge = 0`, so the host decodes the
+     * source at its own size -- but the sheet used to read `importedWidth`,
+     * the size the import was cut down to by the device budget. A 12288x16384
+     * JPEG (201 MP) read as "37 MP" while the export wrote all 201 of them.
+     * Ask the file; fall back to the frame only when it cannot be measured.
+     *
+     * <p>The export sheet's progress tick calls {@link #exportFullMp()} every
+     * 64 ms and it used to call `sniffImageSize` — a `ContentResolver` open —
+     * on the UI thread each time. A SAF provider can block for seconds, and
+     * two such ticks became ANRs (SL-261218-1499, SL-261219-5E6C). The first
+     * call now answers from the import's own size while a pool thread
+     * measures the file once; the answer lands here and the sheet repaints.
      */
     private int[] exportSourceDims() {
-        int w = 0, h = 0;
+        final Uri uri = sourceUri;
+        final String raw = rawFilePath;
+        final String key = (uri == null ? "" : uri.toString()) + "|" + (raw == null ? "" : raw);
+        if (exportDims != null && key.equals(exportDimsKey)) return exportDims;
+        if (!key.equals(exportDimsProbeKey)) {
+            exportDimsProbeKey = key;
+            try {
+                exportThumbExec().execute(() -> {
+                    final int[] d = exportSourceDimsProbe(uri, raw);
+                    if (d == null) return;
+                    uiHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        final Uri nowUri = sourceUri;
+                        final String nowRaw = rawFilePath;
+                        final String nowKey = (nowUri == null ? "" : nowUri.toString())
+                                + "|" + (nowRaw == null ? "" : nowRaw);
+                        if (!nowKey.equals(key)) return;
+                        exportDims = d;
+                        exportDimsKey = key;
+                        exportFullBaseSeconds = -1;
+                        if (exportSheet != null) exportSheet.hostRefreshed();
+                    });
+                });
+            } catch (Throwable t) {
+                DebugSink.text("export-size", "probe queue: " + t);
+            }
+        }
+        return exportSourceDimsFallback();
+    }
+
+    /** The cheap answer while the file is measured: the import's own size. */
+    private int[] exportSourceDimsFallback() {
+        return new int[]{importedWidth > 0 ? importedWidth : sourceWidth,
+                importedHeight > 0 ? importedHeight : sourceHeight};
+    }
+
+    /** The measured half; runs on `exportThumbExec`, never on the UI thread. */
+    private int[] exportSourceDimsProbe(Uri uri, String raw) {
         try {
-            if (rawFilePath != null) {
-                final int[] d = SpektraLabEngine.rawDimensions(rawFilePath);
-                if (d != null && d[0] > 0 && d[1] > 0) { w = d[0]; h = d[1]; }
-            } else if (sourceUri != null) {
-                final int[] d = sniffImageSize(sourceUri);
-                if (d != null && d[0] > 0 && d[1] > 0) { w = d[0]; h = d[1]; }
+            if (raw != null) {
+                final int[] d = SpektraLabEngine.rawDimensions(raw);
+                if (d != null && d[0] > 0 && d[1] > 0) return new int[]{d[0], d[1]};
+            } else if (uri != null) {
+                final int[] d = sniffImageSize(uri);
+                if (d != null && d[0] > 0 && d[1] > 0) return new int[]{d[0], d[1]};
             }
         } catch (Throwable t) {
             DebugSink.text("export-size", "probe: " + t);
         }
-        if (w <= 0 || h <= 0) {
-            w = importedWidth > 0 ? importedWidth : sourceWidth;
-            h = importedHeight > 0 ? importedHeight : sourceHeight;
-        }
-        return new int[]{w, h};
+        return null;
     }
 
     /** "24 MP" -- the file's own pixels, nothing else. */
@@ -37587,6 +37631,11 @@ public class MainActivity extends Activity {
 
     /** Measured once per opening: the probe opens the file. */
     private int exportFullBaseSeconds = -1;
+
+    /** The export sheet's file-size answer, measured once per source. */
+    private String exportDimsKey = "";
+    private String exportDimsProbeKey = "";
+    private int[] exportDims = null;
 
     private int exportPerPhotoSeconds(String size) {
         switch (size) {
@@ -41514,6 +41563,7 @@ public class MainActivity extends Activity {
         final boolean raw = byName && looksLikeRaw(uri, path);
         final int[] size = raw ? (askBudget && path != null ? SpektraLabEngine.rawDimensions(path) : null)
                 : sniffImageSize(uri);
+        if (!raw || path == null) prefetchSourceHead(uri);
         return new SourceInspection(true, raw, name, path, null, size);
     }
 
@@ -43532,6 +43582,15 @@ public class MainActivity extends Activity {
             // choice is remembered for the first render.
             showInAppToast("选择一张胶片开始渲染");
             return;
+        }
+        // **推拉显影的档位是每支胶片自己的。** 换卷后上一卷的 +2 档可能不在
+        // 这一卷的推拉表里；不清掉，下一次渲染就得到 host 的
+        // `no +2.0000-stop condition for <stock>`（1.7.8gk fotufilm 渲染
+        // 失败里最多的一类，28 行 / 10 号）。
+        if (isFotuStock(filmStock) && fotuRoot != null && Math.abs(fotuPush) >= 1e-4f
+                && !fotuPushListed(FotuFilm.pushStops(fotuRoot, FotuFilm.idOf(filmStock)), fotuPush)) {
+            fotuPush = 0f;
+            refreshFotuPush();
         }
         // No `applySessionParams()` here any more: it wrote the engine from the
         // UI thread, which both raced the catalogue queue and could park the UI
@@ -47160,6 +47219,18 @@ public class MainActivity extends Activity {
             throw new java.io.IOException("这套胶片没有「" + FotuFilm.mediumLabel(medium)
                     + "」的骨架（cfg/" + id + "/" + medium + "）");
         }
+        // **推拉档位跟着胶片走。** 换卷（或恢复一份别的胶片的 look）后 `fotuPush`
+        // 可能还是上一卷的档位，而这一卷的推拉表没有它 —— host 的
+        // `no +2.0000-stop condition for portra160` 就是它。不存在的档位按
+        // 「不推拉」出片，不要让整张照片为一份不属于它的档位失败。
+        float pushNow = fotuPush;
+        if (Math.abs(pushNow) >= 1e-4f && !fotuPushListed(FotuFilm.pushStops(root, id), pushNow)) {
+            pushNow = 0f;
+            if (fotuPush != 0f) {
+                fotuPush = 0f;
+                runOnUiThread(this::refreshFotuPush);
+            }
+        }
         // **A watermark cannot be painted inside the host's encoder.** With
         // the stamp on, the host writes the lossless PPM instead (the same
         // Display P3 numbers, before any JPEG), `sptvComposePpm` draws the
@@ -47202,7 +47273,7 @@ public class MainActivity extends Activity {
                 id, FotuFilm.mediumBin(medium), maxEdge, FotuFilm.SCREEN.equals(medium),
                 fotuEv, fotuHighlights, fotuShadows, fotuSaturation, fotuVibrance, quality,
                 fotuWarmth, fotuTint, fotuFlare, fotuGradeLift, fotuGradeGain,
-                fotuExpired, fotuBleach, fotuTableCache(), null, fotuPush,
+                fotuExpired, fotuBleach, fotuTableCache(), null, pushNow,
                 fotuSlots(id, root, withGrain, extraSlots,
                         // A thumbnail is not a print: see fotuSlots(boolean).
                         // **And a 16-bit linear TIFF is a master for another
@@ -48481,6 +48552,14 @@ public class MainActivity extends Activity {
         if (fotuPushValue == null) return;
         fotuPushValue.setText(Math.abs(fotuPush) < 1e-4f ? "不推拉"
                 : String.format(java.util.Locale.US, "%+.1f 档", fotuPush));
+    }
+
+    /** 这张胶片自己的推拉档位表里有没有这一档。0 永远算有。 */
+    private static boolean fotuPushListed(float[] stops, float v) {
+        if (Math.abs(v) < 1e-4f) return true;
+        if (stops == null) return false;
+        for (float s : stops) if (Math.abs(s - v) < 1e-4f) return true;
+        return false;
     }
 
     private void resetFotuPanel() {
@@ -53115,6 +53194,16 @@ public class MainActivity extends Activity {
                     || look.filmStock.startsWith("lut:")) {
                 continue;
             }
+            if (look.frameTemplate != null && !look.frameTemplate.isEmpty()) {
+                // **A frame template is a composed card, not a band of JPEG.**
+                // The queue used to build the whole run and then fail one
+                // photo at a time with 「画框模板需单张导出」 (SL-261215-6AF1,
+                // SL-261215-6FB4, SL-261217-12EC, SL-261218-7CFF). Say it
+                // once, before the queue starts: cancel the template or export
+                // single.
+                showInAppToast(Lang.t("画框模板需单张导出"));
+                return;
+            }
             plan.add(new BatchPhoto(f, look));
         }
         if (plan.isEmpty()) {
@@ -53605,7 +53694,21 @@ public class MainActivity extends Activity {
     /** The first `max` bytes of the imported file -- an EXIF header lives there. */
     private byte[] readSourceHead(int max) {
         if (sourceUri == null) return null;
-        try (java.io.InputStream in = getContentResolver().openInputStream(sourceUri)) {
+        // **The inspection thread read it already.** `applyLensfun` runs on the
+        // UI thread while a frame loads; its ContentResolver read could block
+        // behind a SAF provider for over 5 s (SL-261218-B7C0 ANR). Use the
+        // head the import's own background inspection cached; only a call for
+        // another source (or a missing cache) reads here.
+        final byte[] cached = sourceHeadCache;
+        final String su = sourceUri.toString();
+        if (cached != null && su.equals(sourceHeadCacheUri)) {
+            return cached.length <= max ? cached : java.util.Arrays.copyOf(cached, max);
+        }
+        return readUriHead(sourceUri, max);
+    }
+
+    private byte[] readUriHead(Uri uri, int max) {
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null) return null;
             final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             final byte[] buf = new byte[32768];
@@ -53617,6 +53720,34 @@ public class MainActivity extends Activity {
             return out.toByteArray();
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * Read the source head on the inspection thread -- the same bytes
+     * `applyLensfun` would otherwise ask `ContentResolver` for on the UI
+     * thread. The 256 KB / 4 MiB / 2 MiB steps mirror that method.
+     */
+    private void prefetchSourceHead(Uri uri) {
+        if (uri == null || !lensfunOn) return;
+        sourceHeadCacheUri = uri.toString();
+        sourceHeadCache = null;
+        try {
+            byte[] head = readUriHead(uri, 262144);
+            if (head != null) {
+                final app.spektralab.engine.LensExif ex =
+                        app.spektralab.engine.LensExif.fromBytes(head, head.length);
+                if (ex == null || !ex.usable()) {
+                    final int wide = looksLikeIsoBmff(head) ? (4 << 20) : (ex == null ? (2 << 20) : 0);
+                    if (wide > 0) {
+                        final byte[] more = readUriHead(uri, wide);
+                        if (more != null && more.length > head.length) head = more;
+                    }
+                }
+            }
+            sourceHeadCache = head;
+        } catch (Throwable t) {
+            DebugSink.text("lens-db", "head prefetch: " + t);
         }
     }
 
