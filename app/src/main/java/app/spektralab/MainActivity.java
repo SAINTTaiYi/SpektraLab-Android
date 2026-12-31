@@ -239,6 +239,8 @@ public class MainActivity extends Activity {
     /** A chip whose grant was revoked and is waiting for the user to re-pick
      *  the same file: the index that will be repaired, -1 for a normal import. */
     private int repickFrame = -1;
+    private Uri pendingExternalViewUri = null;
+    private boolean openingExternalView = false;
 
     /** The import's float32 RGB frame: a malloc'd native address, 0 = none.
      *  Not a ByteBuffer -- see `SpektraLabEngine.allocPixels`. */
@@ -931,6 +933,8 @@ public class MainActivity extends Activity {
         syncCanvasOverflow();
         uiReady = true;
         pushGlow();
+        pendingExternalViewUri = takeViewIntentUri(getIntent());
+        openingExternalView = pendingExternalViewUri != null;
         // **The expensive half of a cold start, paid once and kept.**
         // The fotufilm tables are pure functions of (stock, medium) and 300-920 ms
         // apiece; nothing else in the app costs that much to produce, and nothing
@@ -959,7 +963,12 @@ public class MainActivity extends Activity {
         // onCreate: re-decoding a 50 MP RAW here would hold the first layout
         // for seconds and read as a hung launch. One empty frame first, then
         // the photograph arrives.
-        new android.os.Handler(android.os.Looper.getMainLooper()).post(this::restoreSessionState);
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            restoreSessionState();
+            final Uri incoming = pendingExternalViewUri;
+            pendingExternalViewUri = null;
+            if (incoming != null) importExternalView(incoming);
+        });
 
         // **The splash tells us when the window is really ready.** Checking
         // before it lifts put a dialog over the plate; checking three seconds
@@ -972,6 +981,20 @@ public class MainActivity extends Activity {
         // of six.
         new android.os.Handler(android.os.Looper.getMainLooper())
                 .postDelayed(this::warmSettingsPage, 900);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        final Uri incoming = takeViewIntentUri(intent);
+        if (incoming == null) return;
+        if (uiReady && !isFinishing() && !isDestroyed()) {
+            importExternalView(incoming);
+        } else {
+            pendingExternalViewUri = incoming;
+            openingExternalView = true;
+        }
     }
 
     /**
@@ -3539,6 +3562,7 @@ public class MainActivity extends Activity {
             // **Bring the frame back the way it was left.** A frame that was
             // parked on 原图 must not come back developed just because it still
             // carries a look -- that is the same jump the chips had.
+            if (pendingExternalViewUri != null) return true;
             loadImage(frames.get(currentFrame).uri, currentFrame);
             return true;
         } catch (Throwable t) {
@@ -41168,14 +41192,62 @@ public class MainActivity extends Activity {
             return;
         }
         // A pick from ＋ is a new photograph, never a chip coming back.
+        importUriPersistentOrCopy(uri);
+    }
+
+    private Uri takeViewIntentUri(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+        final Uri uri = intent.getData();
+        if (uri == null) return null;
+        final String scheme = uri.getScheme();
+        if (!"content".equalsIgnoreCase(scheme) && !"file".equalsIgnoreCase(scheme)) return null;
+        // Consume once so later lifecycle passes do not re-import the same frame.
+        setIntent(new Intent(Intent.ACTION_MAIN));
+        return uri;
+    }
+
+    private void leaveLibraryForExternalView() {
+        if (libraryShown) {
+            hideLibrary();
+        } else if (library != null) {
+            library.setVisibility(View.GONE);
+        }
+        if (lightTable != null) lightTable.setVisibility(View.GONE);
+        if (editorRoot != null) editorRoot.setVisibility(View.VISIBLE);
+        syncRoomBars();
+    }
+
+    private void importExternalView(Uri uri) {
+        if (uri == null || isFinishing() || isDestroyed()) {
+            openingExternalView = false;
+            return;
+        }
+        if (batchExportRunning) {
+            openingExternalView = false;
+            showInAppToast("正在批量导出，请完成后再打开外部照片");
+            return;
+        }
+        CrashTrail.mark(this, "import:external-view");
+        DebugSink.text("import", "external ACTION_VIEW scheme=" + uri.getScheme());
+        openingExternalView = bootSplash != null;
+        leaveLibraryForExternalView();
+        importBudgetAccepted = false;
+        suppressBudgetDialog = false;
+        importUriPersistentOrCopy(uri);
+    }
+
+    private void importUriPersistentOrCopy(Uri uri) {
         boolean persisted = false;
-        try {
-            getContentResolver().takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            persisted = true;
-        } catch (Throwable ignored) {
-            // The provider declined. Expected for GET_CONTENT and for the
-            // ColorOS file manager; not an error the user should see.
+        if ("content".equalsIgnoreCase(uri.getScheme())) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                persisted = true;
+            } catch (Throwable t) {
+                // The provider declined. Expected for GET_CONTENT, ACTION_VIEW
+                // and some file managers; fall back to a private copy below.
+                DebugSink.text("import", "persist declined: " + t.getClass().getSimpleName());
+            }
         }
         if (persisted) { loadImage(uri); return; }
 
@@ -41183,7 +41255,9 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             final Uri copy = privateCopy(uri);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (copy == null) {
+                    openingExternalView = false;
                     showErrorDialog("导入失败", "读取或复制这个文件失败了。请换「从相册选择」再试一次。");
                     return;
                 }
@@ -45911,8 +45985,15 @@ public class MainActivity extends Activity {
             // The plate owned the bars while it was up; hand them back to the
             // room that is now underneath it.
             lightSystemBars();
-            // **The home page is what the splash clears into.**
-            showLibrary();
+            // An external ACTION_VIEW launch opens straight into the editor so
+            // the album desk does not cover the photograph that was just handed in.
+            if (openingExternalView) {
+                openingExternalView = false;
+                leaveLibraryForExternalView();
+            } else {
+                // **The home page is what the splash clears into.**
+                showLibrary();
+            }
             // The plate is gone, so a version card lands on the page rather
             // than on top of the launch animation. `cold` skips the interval.
             UpdateCheck.check(this, false, true);
